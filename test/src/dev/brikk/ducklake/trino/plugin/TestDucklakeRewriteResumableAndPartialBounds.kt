@@ -173,6 +173,55 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
     }
 
     @Test
+    fun probeExhaustionDoesNotBlockPartialSchemaValidationAndAdvancesCursor() {
+        val tableName = "probe_exhaustion_partial_validation"
+        val table = "test_schema.$tableName"
+        val unrelatedName = "unrelated_ddl_for_probe_exhaustion"
+        val unrelatedTable = "test_schema.$unrelatedName"
+        try {
+            val validPairFirstSnapshot = createProbeExhaustionPartialFixture(tableName, unrelatedName)
+            assertFileCount(table, 38)
+
+            withInstrumentedProcedure { harness ->
+                // max_compacted_files=4 gives 16 historical queries and 32 untrusted probes.
+                // Call 1 selects the valid trusted pair (a2 = 0, 2 files), then exhausts all 32
+                // probes on singleton eras (1..16) using only 2/16 historical queries and stops
+                // at group 17. Partial schema validation must still use the remaining query budget
+                // (2 validation queries), compact a2 = 0, and advance the discovery cursor to 17.
+                val call1 = harness.invoke(tableName, partial = true, maxCompactedFiles = 4L)
+                assertThat(call1.historicalColumnQueries).isLessThanOrEqualTo(2)
+                assertThat(call1.validationAllColumnsQueries)
+                        .`as`("partial validation must run with remaining query budget despite probe exhaustion")
+                        .isEqualTo(2)
+                assertThat(call1.commits).`as`("call 1 must compact the valid pair").isEqualTo(1)
+                assertThat(call1.outputFilesCreated).isEqualTo(1)
+                assertThat(harness.cursorCount()).`as`("cursor must advance to probe cutoff").isEqualTo(1)
+                assertFileCount(table, 37)
+
+                // Call 2 proves cursor progressed past groups 1..16: resuming at group 17 reaches
+                // and compacts the untrusted pair in group 18 within a single bounded call.
+                val call2 = harness.invoke(tableName, partial = false, maxCompactedFiles = 4L)
+                assertThat(call2.historicalColumnQueries).isLessThanOrEqualTo(2)
+                assertThat(call2.commits).`as`("call 2 must resume at group 17 and compact group 18 pair").isEqualTo(1)
+                assertThat(call2.outputFilesCreated).isEqualTo(1)
+                assertThat(harness.cursorCount()).`as`("cursor cleared after completing pass").isZero()
+                assertFileCount(table, 36)
+            }
+
+            assertThat(computeScalar("SELECT sum(v) FROM $table WHERE a2 = 0")).isEqualTo(300L)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$table WHERE a2 = 0", 300L)
+            assertThat(computeScalar("SELECT sum(v) FROM $table FOR VERSION AS OF $validPairFirstSnapshot WHERE a2 = 0"))
+                    .isEqualTo(100L)
+            assertThat(computeScalar("SELECT sum(v) FROM $table WHERE a2 = 18")).isEqualTo(700L)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$table WHERE a2 = 18", 700L)
+        }
+        finally {
+            tryDropTable(table)
+            tryDropTable(unrelatedTable)
+        }
+    }
+
+    @Test
     fun partialRewriteSchemaValidationIsBoundedAndPreservesDroppedColumnDetection() {
         val unchangedName = "partial_unchanged_20"
         val unchangedTable = "test_schema.$unchangedName"
@@ -284,6 +333,41 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
                 statement.execute("ALTER TABLE ducklake_db.$table RENAME COLUMN c2 TO c3")
             }
         }
+    }
+
+    private fun createProbeExhaustionPartialFixture(tableName: String, unrelatedName: String): Long {
+        val table = "test_schema.$tableName"
+        var validPairFirstSnapshot = 0L
+        createDuckdbConnection().use { connection ->
+            connection.createStatement().use { statement ->
+                // 17 untrusted coarse groups (1..17) with 2 singleton eras each (z0, z1 -> 34 files),
+                // plus an untrusted pair in group 18 (z1 -> 2 files), plus a valid trusted pair in
+                // a2 = 0 (2 files, written under current schema after final rename). Because paths
+                // under a2=0/ sort before z0=/, a2 = 0 is selected first (2 of 4 files), then 32
+                // probes are spent on groups 1..16 using only 2/16 historical queries, hitting probe
+                // exhaustion at group 17. Unrelated DDL then bumps schema_version so partial mode
+                // must query historical schemas for the selected valid pair.
+                statement.execute("CREATE TABLE ducklake_db.$table (z0 INT, v INT)")
+                statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                        "schema => 'test_schema', table_name => '$tableName')")
+                statement.execute("ALTER TABLE ducklake_db.$table SET PARTITIONED BY (z0)")
+                for (part in 1..17) {
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES ($part, ${10 + part})")
+                }
+                statement.execute("ALTER TABLE ducklake_db.$table RENAME COLUMN z0 TO z1")
+                for (part in 1..17) {
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES ($part, ${100 + part})")
+                }
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (18, 300)")
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (18, 400)")
+                statement.execute("ALTER TABLE ducklake_db.$table RENAME COLUMN z1 TO a2")
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (0, 100)")
+                validPairFirstSnapshot = currentSnapshotId()
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (0, 200)")
+                statement.execute("CREATE TABLE ducklake_db.test_schema.$unrelatedName (x INT)")
+            }
+        }
+        return validPairFirstSnapshot
     }
 
     private fun createUnchangedSingleIntFiles(tableName: String, count: Int): Long {

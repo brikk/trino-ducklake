@@ -195,7 +195,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         val groups: Map<PartitionGroup, List<DucklakeSplit>> = selection.groups
         if (groups.isEmpty()) {
             discoveryCursors.advanceIfUnchanged(tableId, selection.cursorSnapshot, selection.nextCursor)
-            if (selection.discoveryBudget.exhausted) {
+            if (selection.discoveryBudget.discoveryExhausted) {
                 log.info("rewrite_data_files: %s.%s paused untrusted era discovery at per-call budget " +
                         "(%d probes, %d historical queries); call again to resume",
                         schemaArg, tableArg, selection.discoveryBudget.untrustedProbesUsed,
@@ -304,7 +304,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 capped[group] = if (take == sortedSplits.size) sortedSplits else sortedSplits.take(take)
                 budget -= take
             }
-            else if (!discoveryBudget.exhausted) {
+            else if (!discoveryBudget.discoveryExhausted) {
                 val skipThrough = if (index == startIndex) effectiveCursor else null
                 val outcome = selectUntrustedCoarseGroup(
                         coarse, rawSplits, skipThrough, candidatesByPath, eraResolver, discoveryBudget, budget, capped)
@@ -382,7 +382,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         var stoppedOnProbeBudget = false
 
         val iterator = splitsToScan.iterator()
-        while (iterator.hasNext() && remainingBudget > 0L && !discoveryBudget.exhausted) {
+        while (iterator.hasNext() && remainingBudget > 0L && !discoveryBudget.discoveryExhausted) {
             if (!discoveryBudget.tryConsumeProbe()) {
                 stoppedOnProbeBudget = true
             }
@@ -481,12 +481,17 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             private set
         var untrustedProbesUsed: Long = 0L
             private set
-        var exhausted: Boolean = false
+        var probesExhausted: Boolean = false
+            private set
+        var historicalQueriesExhausted: Boolean = false
             private set
 
+        val discoveryExhausted: Boolean
+            get() = probesExhausted || historicalQueriesExhausted
+
         fun tryConsumeProbe(): Boolean {
-            if (exhausted || untrustedProbesUsed >= maxUntrustedProbes) {
-                exhausted = true
+            if (probesExhausted || untrustedProbesUsed >= maxUntrustedProbes) {
+                probesExhausted = true
                 return false
             }
             untrustedProbesUsed++
@@ -494,8 +499,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         }
 
         fun tryConsumeHistoricalQuery(): Boolean {
-            if (exhausted || historicalQueriesUsed >= maxHistoricalQueries) {
-                exhausted = true
+            if (historicalQueriesExhausted || historicalQueriesUsed >= maxHistoricalQueries) {
+                historicalQueriesExhausted = true
                 return false
             }
             historicalQueriesUsed++
@@ -551,11 +556,11 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             recordColumns(currentTopLevelColumns)
         }
 
-        /** Returns the source era key for [file], or `null` when [budget] is exhausted. */
+        /** Returns the source era key for [file], or `null` when [budget] query limit is exhausted. */
         fun tryEraKeyOf(file: DucklakeDataFile): SourceEraKey? {
             val partitionId = file.partitionId ?: return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
             val spec = resolveSpec(partitionId, file.beginSnapshot)
-            if (budget.exhausted) {
+            if (budget.historicalQueriesExhausted) {
                 return null
             }
             if (spec == null || spec.fields.isEmpty()) {

@@ -19,6 +19,7 @@ import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
+import dev.brikk.ducklake.catalog.DucklakePartitionField
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.PartialMergedFile
@@ -180,11 +181,20 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
         val tableHandle = DucklakeTableHandle(schemaArg, tableArg, tableId, snapshotId)
         val matchedSplits: List<DucklakeSplit> = collectCandidateSplits(session, tableHandle, candidatesByPath.keys)
+        val eraColumnsBySnapshot = mutableMapOf<Long, List<DucklakeColumn>>()
+        val eraSpecsBySnapshot = mutableMapOf<Long, List<DucklakePartitionSpec>>()
         // Group splits by partition; only compact groups with >= 2 files (a lone file per partition
         // is nothing to merge). Cross-partition files are never merged.
         val uncappedGroups: Map<PartitionGroup, List<DucklakeSplit>> = matchedSplits
                 .groupBy {
-                    partitionGroupOf(candidatesByPath[it.dataFilePath], partitionValuesByFile, activeSpecsById, topLevelById)
+                    partitionGroupOf(
+                            tableId,
+                            candidatesByPath[it.dataFilePath],
+                            partitionValuesByFile,
+                            activeSpecsById,
+                            topLevelById,
+                            eraColumnsBySnapshot,
+                            eraSpecsBySnapshot)
                 }
                 .filterValues { it.size >= 2 }
         val groups: Map<PartitionGroup, List<DucklakeSplit>> = capSourceFiles(uncappedGroups, maxCompactedFiles)
@@ -192,6 +202,9 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             log.info("rewrite_data_files: %s.%s — no partition has >= 2 compactable files; nothing to compact",
                     schemaArg, tableArg)
             return
+        }
+        if (reclaimSourcesImmediately) {
+            validatePartialRewriteSchemaCompatibility(tableId, groups, allCatalogColumns, candidatesByPath)
         }
 
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
@@ -259,20 +272,112 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 (!partial || (f.partialMax == null && f.deleteFilePath == null && f.dataFileId !in filesWithInlinedDeletes))
         }
 
-    /** Partition group of a candidate file: its source `partition_id`, stored values, and metadata validity. */
+    /** Partition group of a candidate file: its source `partition_id`, stored values, metadata validity, and untrusted era. */
     private fun partitionGroupOf(
+            tableId: Long,
             file: DucklakeDataFile?,
             partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>>,
             activeSpecsById: Map<Long, DucklakePartitionSpec>,
-            topLevelById: Map<Long, DucklakeColumn>): PartitionGroup {
+            topLevelById: Map<Long, DucklakeColumn>,
+            eraColumnsBySnapshot: MutableMap<Long, List<DucklakeColumn>>,
+            eraSpecsBySnapshot: MutableMap<Long, List<DucklakePartitionSpec>>): PartitionGroup {
         if (file == null) {
-            return PartitionGroup(null, emptyMap(), preservePartitionMetadata = false)
+            return PartitionGroup(null, emptyMap(), preservePartitionMetadata = false, untrustedEraKey = null)
         }
         val values: Map<Int, String?> = partitionValuesByFile[file.dataFileId]
                 ?.associate { it.partitionKeyIndex to it.partitionValue }
                 ?: emptyMap()
         val preserve = canPreservePartitionMetadata(file, values, activeSpecsById, topLevelById)
-        return PartitionGroup(file.partitionId, values, preserve)
+        val untrustedEraKey = if (preserve || file.partitionId == null) {
+            null
+        }
+        else {
+            sourceEraKeyOf(tableId, file, activeSpecsById, eraColumnsBySnapshot, eraSpecsBySnapshot)
+        }
+        return PartitionGroup(file.partitionId, values, preserve, untrustedEraKey)
+    }
+
+    /**
+     * Resolves the partition-column schema era active when [file] was written so untrusted
+     * partitioned files from different type/column eras (e.g. pre-promotion FLOAT `"0.1"` vs
+     * post-promotion DOUBLE `"0.1"` after a subsequent rename) never merge into one group.
+     */
+    private fun sourceEraKeyOf(
+            tableId: Long,
+            file: DucklakeDataFile,
+            activeSpecsById: Map<Long, DucklakePartitionSpec>,
+            eraColumnsBySnapshot: MutableMap<Long, List<DucklakeColumn>>,
+            eraSpecsBySnapshot: MutableMap<Long, List<DucklakePartitionSpec>>): SourceEraKey {
+        val partitionId = file.partitionId ?: return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
+        val spec = activeSpecsById[partitionId]
+                ?: eraSpecsBySnapshot.getOrPut(file.beginSnapshot) {
+                    catalog.getPartitionSpecs(tableId, file.beginSnapshot)
+                }.firstOrNull { it.partitionId == partitionId }
+                ?: return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
+        if (spec.fields.isEmpty()) {
+            return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
+        }
+        val orderedFields = spec.fields.sortedBy { it.partitionKeyIndex }
+        val versionsAtBegin = partitionColumnVersionsAt(tableId, file.beginSnapshot, orderedFields, eraColumnsBySnapshot)
+        val partialMax = file.partialMax
+        if (partialMax != null &&
+                partitionColumnVersionsAt(tableId, partialMax, orderedFields, eraColumnsBySnapshot) != versionsAtBegin) {
+            return SourceEraKey.ByFileSnapshot(file.beginSnapshot, partialMax)
+        }
+        return SourceEraKey.ByPartitionColumns(versionsAtBegin)
+    }
+
+    private fun partitionColumnVersionsAt(
+            tableId: Long,
+            snapshotId: Long,
+            orderedFields: List<DucklakePartitionField>,
+            eraColumnsBySnapshot: MutableMap<Long, List<DucklakeColumn>>): List<Triple<Long, Long?, String?>> {
+        val columns = eraColumnsBySnapshot.getOrPut(snapshotId) { catalog.getTableColumns(tableId, snapshotId) }
+        val byId = columns.associateBy { it.columnId }
+        return orderedFields.map { field ->
+            val col = byId[field.columnId]
+            Triple(field.columnId, col?.beginSnapshot, col?.columnType)
+        }
+    }
+
+    /**
+     * Refuses partial (`reclaim_sources_immediately = true`) compaction before writing any file or
+     * retiring any source whenever a selected source file's schema at `begin_snapshot` differs from
+     * the current schema (column promotion, rename, add/drop, or nested field evolution). Partial
+     * outputs are written in the current physical schema and backdated to `min(source.beginSnapshot)`
+     * while immediately deleting sources, so a widened physical column (e.g. DOUBLE) would fail
+     * historical reads (e.g. REAL) and dropped columns would lose historical values.
+     */
+    private fun validatePartialRewriteSchemaCompatibility(
+            tableId: Long,
+            groups: Map<PartitionGroup, List<DucklakeSplit>>,
+            allCatalogColumns: List<DucklakeColumn>,
+            candidatesByPath: Map<String, DucklakeDataFile>) {
+        val currentVersions: Set<Pair<Long, Long>> =
+                allCatalogColumns.mapTo(mutableSetOf()) { it.columnId to it.beginSnapshot }
+        val checkedSnapshots = mutableSetOf<Long>()
+        for (splits in groups.values) {
+            for (split in splits) {
+                val file = candidatesByPath[split.dataFilePath] ?: continue
+                val sourceBegin = file.beginSnapshot
+                if (allCatalogColumns.any { sourceBegin < it.beginSnapshot }) {
+                    throw TrinoException(NOT_SUPPORTED,
+                            "Cannot run rewrite_data_files with reclaim_sources_immediately=true across schema evolution: " +
+                                    "source file ${file.dataFileId} (begin_snapshot=$sourceBegin) predates current column versions; " +
+                                    "run ordinary rewrite_data_files (reclaim_sources_immediately=false) instead")
+                }
+                if (checkedSnapshots.add(sourceBegin)) {
+                    val eraVersions: Set<Pair<Long, Long>> = catalog.getAllColumnsWithParentage(tableId, sourceBegin)
+                            .mapTo(mutableSetOf()) { it.columnId to it.beginSnapshot }
+                    if (eraVersions != currentVersions) {
+                        throw TrinoException(NOT_SUPPORTED,
+                                "Cannot run rewrite_data_files with reclaim_sources_immediately=true across schema evolution: " +
+                                        "source file ${file.dataFileId} (begin_snapshot=$sourceBegin) has a different schema than the current snapshot; " +
+                                        "run ordinary rewrite_data_files (reclaim_sources_immediately=false) instead")
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -358,16 +463,23 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         pageSourceProvider.createPageSource(
                 null, session, split, tableHandle, Optional.empty(), columns, DynamicFilter.EMPTY)
 
+    private sealed interface SourceEraKey {
+        data class ByPartitionColumns(val versions: List<Triple<Long, Long?, String?>>) : SourceEraKey
+        data class ByFileSnapshot(val beginSnapshot: Long, val partialMax: Long?) : SourceEraKey
+    }
+
     /**
      * Identity of a compaction group: the source files' `partition_id` + stored partition values,
-     * and whether those values remain valid to preserve on the output file. Separating stale and
-     * current-era files in the group key prevents merging rows that share identical text across a
-     * type change (e.g. FLOAT `"0.1"` and DOUBLE `"0.1"`).
+     * whether those values remain valid to preserve on the output file, and (for untrusted
+     * partitioned groups) the source partition-column era key. Separating stale and current-era
+     * files — and separating distinct untrusted eras — prevents merging rows that share identical
+     * text across a type change (e.g. FLOAT `"0.1"` and DOUBLE `"0.1"` even after a later rename).
      */
     private data class PartitionGroup(
             val sourcePartitionId: Long?,
             val sourcePartitionValues: Map<Int, String?>,
-            val preservePartitionMetadata: Boolean) {
+            val preservePartitionMetadata: Boolean,
+            val untrustedEraKey: SourceEraKey?) {
         val outputPartitionId: Long? get() = if (preservePartitionMetadata) sourcePartitionId else null
         val outputPartitionValues: Map<Int, String?> get() = if (preservePartitionMetadata) sourcePartitionValues else emptyMap()
     }

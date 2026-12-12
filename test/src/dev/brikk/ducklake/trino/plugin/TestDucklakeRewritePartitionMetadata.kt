@@ -17,7 +17,9 @@ import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
+import io.trino.testing.QueryFailedException
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
@@ -323,6 +325,186 @@ class TestDucklakeRewritePartitionMetadata : AbstractDucklakeCrossEngineTest() {
             tryDropTable(intTable)
             tryDropTable(renameTable)
             tryDropTable(nonPartPromTable)
+        }
+    }
+
+    @Test
+    fun partialRewriteRefusesSourcesPredatingColumnPromotionAndPreservesHistoricalRead() {
+        val promotedName = "partial_prom_refused"
+        val promotedTable = "test_schema.$promotedName"
+        val controlName = "partial_unpromoted_control"
+        val controlTable = "test_schema.$controlName"
+        val postOnlyName = "partial_post_prom_only"
+        val postOnlyTable = "test_schema.$postOnlyName"
+        try {
+            var preSnapshot = 0L
+            var controlSnap1 = 0L
+            var postOnlyPreSnap = 0L
+            var postOnlySnap1 = 0L
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("CREATE TABLE ducklake_db.$promotedTable (c FLOAT, v INT)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => '$promotedName')")
+                    statement.execute("ALTER TABLE ducklake_db.$promotedTable SET PARTITIONED BY (bucket(8, c), c)")
+                    statement.execute("INSERT INTO ducklake_db.$promotedTable VALUES (0.1, 1)")
+                    preSnapshot = currentSnapshotId()
+                    statement.execute("INSERT INTO ducklake_db.$promotedTable VALUES (0.1, 2)")
+                    statement.execute("ALTER TABLE ducklake_db.$promotedTable ALTER c TYPE DOUBLE")
+
+                    // Valid partial control: unpromoted partitioned table
+                    statement.execute("CREATE TABLE ducklake_db.$controlTable (c DOUBLE, v INT)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => '$controlName')")
+                    statement.execute("ALTER TABLE ducklake_db.$controlTable SET PARTITIONED BY (bucket(8, c), c)")
+                    statement.execute("INSERT INTO ducklake_db.$controlTable VALUES (20.5, 1)")
+                    controlSnap1 = currentSnapshotId()
+                    statement.execute("INSERT INTO ducklake_db.$controlTable VALUES (20.5, 2)")
+
+                    // Valid partial control: lone pre-promotion file untouched, two post-promotion files compacted
+                    statement.execute("CREATE TABLE ducklake_db.$postOnlyTable (c FLOAT, v INT)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => '$postOnlyName')")
+                    statement.execute("ALTER TABLE ducklake_db.$postOnlyTable SET PARTITIONED BY (bucket(8, c), c)")
+                    statement.execute("INSERT INTO ducklake_db.$postOnlyTable VALUES (0.1, 1)")
+                    postOnlyPreSnap = currentSnapshotId()
+                    statement.execute("ALTER TABLE ducklake_db.$postOnlyTable ALTER c TYPE DOUBLE")
+                    statement.execute("INSERT INTO ducklake_db.$postOnlyTable VALUES (20.5, 4)")
+                    postOnlySnap1 = currentSnapshotId()
+                    statement.execute("INSERT INTO ducklake_db.$postOnlyTable VALUES (20.5, 8)")
+                }
+            }
+            assertFileCount(promotedTable, 2)
+            assertFileCount(controlTable, 2)
+            assertFileCount(postOnlyTable, 3)
+
+            // Backdating a DOUBLE physical file over pre-promotion FLOAT snapshots would break
+            // historical REAL reads; partial rewrite must refuse BEFORE retiring sources.
+            assertThatThrownBy {
+                computeActual("CALL system.rewrite_data_files(schema_name => 'test_schema', " +
+                        "table_name => '$promotedName', reclaim_sources_immediately => true)")
+            }
+                    .isInstanceOf(QueryFailedException::class.java)
+                    .hasMessageContaining("reclaim_sources_immediately")
+
+            assertFileCount(promotedTable, 2)
+            val historicalRows = computeActual("SELECT c, v FROM $promotedTable FOR VERSION AS OF $preSnapshot")
+                    .materializedRows
+            assertThat(historicalRows).hasSize(1)
+            assertThat(historicalRows.single().getField(0)).isEqualTo(0.1f)
+            assertThat(historicalRows.single().getField(1)).isEqualTo(1)
+            val currentRows = computeActual("SELECT c, v FROM $promotedTable ORDER BY v").materializedRows
+                    .map { it.getField(0) as Double to it.getField(1) as Int }
+            assertThat(currentRows).containsExactly(0.1f.toDouble() to 1, 0.1f.toDouble() to 2)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$promotedTable WHERE c = CAST(0.1::FLOAT AS DOUBLE)", 3L)
+
+            // Valid partial control on unpromoted table succeeds with partition metadata intact.
+            computeActual("CALL system.rewrite_data_files(schema_name => 'test_schema', " +
+                    "table_name => '$controlName', reclaim_sources_immediately => true)")
+            assertFileCount(controlTable, 1)
+            assertScan("SELECT sum(v) FROM $controlTable WHERE c = DOUBLE '20.5'", expectedScalar = 3L, expectedSplits = 1L)
+            assertThat(computeScalar("SELECT sum(v) FROM $controlTable FOR VERSION AS OF $controlSnap1"))
+                    .isEqualTo(1L)
+            val controlMeta = filePartitionMetadata(controlName)
+            assertThat(controlMeta).hasSize(1)
+            assertThat(controlMeta.single().partitionId).isNotNull()
+            assertThat(controlMeta.single().partitionValues[1]).isEqualTo("20.5")
+
+            // Valid partial control when only post-promotion files form a compactable group.
+            computeActual("CALL system.rewrite_data_files(schema_name => 'test_schema', " +
+                    "table_name => '$postOnlyName', reclaim_sources_immediately => true)")
+            assertFileCount(postOnlyTable, 2)
+            val postOnlyHistorical = computeActual("SELECT c, v FROM $postOnlyTable FOR VERSION AS OF $postOnlyPreSnap")
+                    .materializedRows
+            assertThat(postOnlyHistorical).hasSize(1)
+            assertThat(postOnlyHistorical.single().getField(0)).isEqualTo(0.1f)
+            assertThat(computeScalar("SELECT sum(v) FROM $postOnlyTable FOR VERSION AS OF $postOnlySnap1"))
+                    .isEqualTo(5L)
+            assertThat(computeScalar("SELECT sum(v) FROM $postOnlyTable")).isEqualTo(13L)
+        }
+        finally {
+            tryDropTable(promotedTable)
+            tryDropTable(controlTable)
+            tryDropTable(postOnlyTable)
+        }
+    }
+
+    @Test
+    fun untrustedGroupsFromDifferentColumnErasAfterPromotionAndRenameNeverMerge() {
+        val singlePerEraName = "prom_rename_single_per_era"
+        val singlePerEraTable = "test_schema.$singlePerEraName"
+        val twoPerEraName = "prom_rename_two_per_era"
+        val twoPerEraTable = "test_schema.$twoPerEraName"
+        try {
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    // Subcase A: 1 FLOAT "0.1" file + promote + 1 DOUBLE "0.1" file + rename
+                    statement.execute("CREATE TABLE ducklake_db.$singlePerEraTable (c FLOAT, v INT)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => '$singlePerEraName')")
+                    statement.execute("ALTER TABLE ducklake_db.$singlePerEraTable SET PARTITIONED BY (c)")
+                    statement.execute("INSERT INTO ducklake_db.$singlePerEraTable VALUES (0.1, 1)")
+                    statement.execute("ALTER TABLE ducklake_db.$singlePerEraTable ALTER c TYPE DOUBLE")
+                    statement.execute("INSERT INTO ducklake_db.$singlePerEraTable VALUES (0.1, 2)")
+                    statement.execute("ALTER TABLE ducklake_db.$singlePerEraTable RENAME COLUMN c TO c2")
+
+                    // Subcase B: 2 FLOAT "0.1" files + promote + 2 DOUBLE "0.1" files + rename
+                    statement.execute("CREATE TABLE ducklake_db.$twoPerEraTable (c FLOAT, v INT)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => '$twoPerEraName')")
+                    statement.execute("ALTER TABLE ducklake_db.$twoPerEraTable SET PARTITIONED BY (c)")
+                    statement.execute("INSERT INTO ducklake_db.$twoPerEraTable VALUES (0.1, 1)")
+                    statement.execute("INSERT INTO ducklake_db.$twoPerEraTable VALUES (0.1, 2)")
+                    statement.execute("ALTER TABLE ducklake_db.$twoPerEraTable ALTER c TYPE DOUBLE")
+                    statement.execute("INSERT INTO ducklake_db.$twoPerEraTable VALUES (0.1, 4)")
+                    statement.execute("INSERT INTO ducklake_db.$twoPerEraTable VALUES (0.1, 8)")
+                    statement.execute("ALTER TABLE ducklake_db.$twoPerEraTable RENAME COLUMN c TO c2")
+                }
+            }
+            assertFileCount(singlePerEraTable, 2)
+            assertFileCount(twoPerEraTable, 4)
+
+            computeActual("CALL system.rewrite_data_files(schema_name => 'test_schema', table_name => '$singlePerEraName')")
+            computeActual("CALL system.rewrite_data_files(schema_name => 'test_schema', table_name => '$twoPerEraName')")
+
+            // Distinct column eras sharing text "0.1" must never be merged even when both are untrusted.
+            assertFileCount(singlePerEraTable, 2)
+            val singleEraRows = computeActual("SELECT c2, v FROM $singlePerEraTable ORDER BY v").materializedRows
+                    .map { it.getField(0) as Double to it.getField(1) as Int }
+            assertThat(singleEraRows).containsExactly(0.1f.toDouble() to 1, 0.1 to 2)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$singlePerEraTable WHERE c2 = CAST(0.1::FLOAT AS DOUBLE)", 1L)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$singlePerEraTable WHERE c2 = 0.1::DOUBLE", 2L)
+
+            // Within each era, 2 files still compact to 1, yielding 2 separate files (never 1).
+            assertFileCount(twoPerEraTable, 2)
+            assertScan("SELECT sum(v) FROM $twoPerEraTable WHERE c2 = CAST(REAL '0.1' AS DOUBLE)",
+                    expectedScalar = 3L, expectedSplits = 1L)
+            assertScan("SELECT sum(v) FROM $twoPerEraTable WHERE c2 = DOUBLE '0.1'",
+                    expectedScalar = 12L, expectedSplits = 1L)
+            val twoEraMeta = filePartitionMetadata(twoPerEraName)
+            assertThat(twoEraMeta).allSatisfy { file ->
+                assertThat(file.partitionId).isNull()
+                assertThat(file.partitionValues).isEmpty()
+            }
+
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$twoPerEraTable WHERE c2 = CAST(0.1::FLOAT AS DOUBLE)", 3L)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$twoPerEraTable WHERE c2 = 0.1::DOUBLE", 12L)
+        }
+        finally {
+            tryDropTable(singlePerEraTable)
+            tryDropTable(twoPerEraTable)
+        }
+    }
+
+    private fun currentSnapshotId(): Long {
+        val isolated = getIsolatedCatalog()
+        val config = DucklakeConfig()
+                .setCatalogDatabaseUrl(isolated.jdbcUrl)
+                .setCatalogDatabaseUser(isolated.user)
+                .setCatalogDatabasePassword(isolated.password)
+                .setDataPath(isolated.dataDir.toAbsolutePath().toString())
+        JdbcDucklakeCatalog(config.toCatalogConfig()).use { catalog: DucklakeCatalog ->
+            return catalog.currentSnapshotId
         }
     }
 

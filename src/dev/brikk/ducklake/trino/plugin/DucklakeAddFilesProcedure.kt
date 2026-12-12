@@ -723,6 +723,11 @@ class DucklakeAddFilesProcedure @Inject constructor(
                         "Malformed parquet statistics $location: invalid null_count=${stats.null_count} " +
                                 "for num_values=${meta.num_values}")
             }
+            if (stats.isSetNull_count() && descriptor.maxDefinitionLevel == 0 && stats.null_count > 0) {
+                malformedFooter(
+                        "Malformed parquet statistics $location: required column has non-zero " +
+                                "null_count=${stats.null_count}")
+            }
             val nanCount = DucklakeTrinoApi.parquetStatNanCount(stats)
             if (nanCount != null && (nanCount < 0 || nanCount > meta.num_values)) {
                 malformedFooter(

@@ -661,6 +661,39 @@ internal class TestDucklakeStatsExtractor {
                 .isTrue()
     }
 
+    @Test
+    fun positiveNullCountOnRequiredLeafMarksRowGroupPushdownUnsafe() {
+        val requiredSchema = Types.buildMessage()
+                .addField(Types.required(PrimitiveTypeName.INT32).named("v"))
+                .named("root")
+        val optionalStructSchema = Types.buildMessage()
+                .addField(Types.optionalGroup()
+                        .addField(Types.required(PrimitiveTypeName.INT32).named("v"))
+                        .named("s"))
+                .named("root")
+        val requiredDescriptor = requiredSchema.columns.single()
+        val nestedRequiredInOptionalDescriptor = optionalStructSchema.columns.single()
+        assertThat(requiredDescriptor.maxDefinitionLevel).isEqualTo(0)
+        assertThat(nestedRequiredInOptionalDescriptor.maxDefinitionLevel).isEqualTo(1)
+
+        val allNullChunk = column(Type.INT32, intBytes(1), intBytes(50), 10L)
+        val oneNullChunk = column(Type.INT32, intBytes(1), intBytes(50), 1L)
+        val zeroNullChunk = column(Type.INT32, intBytes(1), intBytes(50), 0L)
+
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, allNullChunk)), requiredDescriptor, 0, BIGINT))
+                .isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, oneNullChunk)), requiredDescriptor, 0, BIGINT))
+                .isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, zeroNullChunk)), requiredDescriptor, 0, BIGINT))
+                .isTrue()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, allNullChunk)), nestedRequiredInOptionalDescriptor, 0, BIGINT))
+                .isTrue()
+    }
+
     companion object {
         private val INT_TYPE: Type = Type.INT32
         private val BYTE_ARRAY_TYPE: Type = Type.BYTE_ARRAY

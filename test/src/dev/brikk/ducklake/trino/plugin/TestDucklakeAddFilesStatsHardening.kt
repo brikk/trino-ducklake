@@ -37,6 +37,7 @@ import org.apache.parquet.format.DictionaryPageHeader
 import org.apache.parquet.format.Encoding
 import org.apache.parquet.format.EncryptionWithColumnKey
 import org.apache.parquet.format.EncryptionWithFooterKey
+import org.apache.parquet.format.FieldRepetitionType
 import org.apache.parquet.format.FileMetaData
 import org.apache.parquet.format.PageHeader
 import org.apache.parquet.format.PageType
@@ -312,6 +313,54 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
             tryDropTable(flatTable)
             tryDropTable(structTable)
             tryDropTable(arrayTable)
+        }
+    }
+
+    @Test
+    fun requiredLeafWithPositiveNullCountIsRejectedOnImportAndSafeOnFilteredRead() {
+        val dir = outputDir("required_leaf_null_count")
+        val validRequired = writeRequiredInt32Parquet(dir.resolve("valid_required.parquet"), listOf(10, 20))
+        val validFooter = readParquetFooter(validRequired)
+        assertThat(validFooter.schema[1].repetition_type).isEqualTo(FieldRepetitionType.REQUIRED)
+        val allNullContradiction = rewriteFooter(validRequired, dir.resolve("required_all_null.parquet")) { metadata ->
+            metadata.row_groups[0].columns[0].meta_data.statistics.setNull_count(2L)
+        }
+        val partialNullContradiction = rewriteFooter(
+                validRequired, dir.resolve("required_partial_null.parquet")) { metadata ->
+            metadata.row_groups[0].columns[0].meta_data.statistics.setNull_count(1L)
+        }
+
+        val table = "test_schema.add_files_required_null_count"
+        computeActual("CREATE TABLE $table (v BIGINT)")
+        try {
+            val before = catalogCounts("add_files_required_null_count")
+            for (badFile in listOf(allNullContradiction, partialNullContradiction)) {
+                assertTrinoExceptionThrownBy {
+                    addFiles("add_files_required_null_count", validRequired, badFile)
+                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                assertThat(catalogCounts("add_files_required_null_count")).isEqualTo(before)
+            }
+
+            // Simulate an already-registered Parquet file carrying the required-leaf null_count == num_values
+            // contradiction: register a clean copy, then rewrite its footer null_count 0 -> 2 in place
+            // (identical file size and footer size in Thrift compact varint encoding).
+            val registeredCopy = dir.resolve("registered_required.parquet")
+            Files.copy(validRequired, registeredCopy)
+            addFiles("add_files_required_null_count", registeredCopy)
+            val originalSize = Files.size(registeredCopy)
+            rewriteFooter(registeredCopy, registeredCopy) { metadata ->
+                metadata.row_groups[0].columns[0].meta_data.statistics.setNull_count(2L)
+            }
+            assertThat(Files.size(registeredCopy)).isEqualTo(originalSize)
+
+            assertThat(computeActual("SELECT v FROM $table WHERE v = BIGINT '10'").materializedRows.map {
+                it.getField(0) as Long
+            }).containsExactly(10L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v IS NOT NULL")).isEqualTo(2L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v >= BIGINT '10'")).isEqualTo(2L)
+        }
+        finally {
+            tryDropTable(table)
         }
     }
 
@@ -821,6 +870,31 @@ private fun writeRootOnlyParquet(target: Path, rowGroupRows: Long?): Path {
     out.write(magic)
     Files.write(target, out.toByteArray())
     return target.toAbsolutePath()
+}
+
+private fun writeRequiredInt32Parquet(path: Path, values: List<Int>): Path {
+    val absolute = path.toAbsolutePath()
+    val schema = Types.buildMessage()
+            .addField(Types.required(PrimitiveTypeName.INT32).named("v"))
+            .named("root")
+    val blockBuilder = INTEGER.createBlockBuilder(null, values.size)
+    for (v in values) {
+        INTEGER.writeInt(blockBuilder, v)
+    }
+    Files.newOutputStream(absolute).use { out ->
+        ParquetWriter(
+                out,
+                schema,
+                mapOf(listOf("v") to INTEGER),
+                ParquetWriterOptions.builder().build(),
+                CompressionCodec.UNCOMPRESSED,
+                "test",
+                Optional.empty(),
+                Optional.empty()).use { writer ->
+            writer.write(Page(blockBuilder.build()))
+        }
+    }
+    return absolute
 }
 
 private fun writeInt32ParquetWithBloomFilter(path: Path, values: IntRange): Path {

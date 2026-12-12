@@ -452,7 +452,7 @@ internal class DucklakeParquetPageSourceFactory(
                 val primitiveIO = resolvedColumnIO[columnHandle] as? PrimitiveColumnIO ?: continue
                 val descriptor = primitiveIO.columnDescriptor
                 if (DucklakeStatsExtractor.hasSafeRowGroupBounds(
-                        rawMetadata, descriptor.primitiveType, primitiveIO.id, domain.type)) {
+                        rawMetadata, descriptor, primitiveIO.id, domain.type)) {
                     predicate.put(descriptor, domain)
                 }
             }

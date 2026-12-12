@@ -208,11 +208,28 @@ object DucklakeStatsExtractor {
 
     /**
      * Whether Trino's `TupleDomainParquetPredicate` can safely evaluate [targetType] predicates
+     * against the Parquet row-group statistics of [descriptor] at [leafIndex].
+     */
+    internal fun hasSafeRowGroupBounds(
+            fileMetaData: FileMetaData,
+            descriptor: org.apache.parquet.column.ColumnDescriptor,
+            leafIndex: Int,
+            targetType: Type): Boolean =
+        hasSafeRowGroupBounds(
+                fileMetaData,
+                descriptor.primitiveType,
+                leafIndex,
+                targetType,
+                fullyRequired = descriptor.maxDefinitionLevel == 0)
+
+    /**
+     * Whether Trino's `TupleDomainParquetPredicate` can safely evaluate [targetType] predicates
      * against the Parquet row-group statistics of [leaf] at [leafIndex]. Returns `false` for:
      *  - unsafe physical-to-target widenings (`FLOAT -> DOUBLE`, where `TupleDomainParquetPredicate`
      *    casts `Float` bounds to `Double`, and unsigned integer leaves under signed domains),
      *  - physical-width mismatches on chunks carrying a Parquet Bloom filter (e.g. `INT32 -> BIGINT`,
      *    where `checkInBloomFilter` hashes 8-byte `BIGINT` values against a 4-byte `INT32` filter),
+     *  - contradictory positive `null_count` on a fully required leaf (`maxDefinitionLevel == 0`),
      *  - any row group with missing chunk metadata, invalid `null_count`, explicitly inexact bounds
      *    (`is_*_value_exact = false`), undecodable/`NaN` bounds, or inverted `min > max`.
      *
@@ -223,7 +240,8 @@ object DucklakeStatsExtractor {
             fileMetaData: FileMetaData,
             leaf: PrimitiveType,
             leafIndex: Int,
-            targetType: Type): Boolean {
+            targetType: Type,
+            fullyRequired: Boolean = false): Boolean {
         if (targetType is DoubleType && leaf.primitiveTypeName == PrimitiveType.PrimitiveTypeName.FLOAT) {
             return false
         }
@@ -238,12 +256,18 @@ object DucklakeStatsExtractor {
             if (bloomWidthMismatch && columnMeta.isSetBloom_filter_offset()) {
                 return false
             }
+            if (fullyRequired && hasPositiveNullCount(columnMeta)) {
+                return false
+            }
             if (!isRowGroupChunkStatsSafe(columnMeta, leafType, timeUnit, targetType)) {
                 return false
             }
         }
         return true
     }
+
+    private fun hasPositiveNullCount(columnMeta: org.apache.parquet.format.ColumnMetaData): Boolean =
+        columnMeta.isSetStatistics && columnMeta.statistics.isSetNull_count && columnMeta.statistics.null_count > 0
 
     private fun hasBloomFilterPhysicalMismatch(leaf: PrimitiveType, targetType: Type): Boolean = when (targetType) {
         is BigintType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT64

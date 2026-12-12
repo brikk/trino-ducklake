@@ -16,7 +16,6 @@ package dev.brikk.ducklake.trino.plugin
 import io.airlift.json.JsonCodec
 import io.airlift.slice.Slice
 import com.google.common.collect.ImmutableList
-import com.google.common.collect.ImmutableList.toImmutableList
 import com.google.common.collect.ImmutableMap
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeColumn
@@ -192,44 +191,44 @@ class DucklakeMetadata(
 
         val ducklakeTableHandle = tableHandle as DucklakeTableHandle
 
-        val columns: List<DucklakeColumn> = catalog.getTableColumns(
-                ducklakeTableHandle.tableId,
-                ducklakeTableHandle.snapshotId)
-        val allColumns = catalog.getAllColumnsWithParentage(
-                ducklakeTableHandle.tableId,
-                ducklakeTableHandle.snapshotId)
-        val columnComments: Map<Long, String> = catalog.getColumnComments(
-                ducklakeTableHandle.tableId,
-                ducklakeTableHandle.snapshotId)
+        return catalog.queryReadSession(session.queryId) {
+            val (columns, allColumns) = DucklakeTableColumns.load(
+                    catalog,
+                    ducklakeTableHandle.tableId,
+                    ducklakeTableHandle.snapshotId)
+            val columnComments: Map<Long, String> = catalog.getColumnComments(
+                    ducklakeTableHandle.tableId,
+                    ducklakeTableHandle.snapshotId)
 
-        val columnMetadata: ImmutableList.Builder<ColumnMetadata> = ImmutableList.builder()
-        for (column in columns) {
-            columnMetadata.add(ColumnMetadata.builder()
-                    .setName(column.columnName)
-                    .setType(typeConverter.toTrinoType(column, allColumns))
-                    .setNullable(column.nullsAllowed)
-                    .setComment(Optional.ofNullable(columnComments[column.columnId]))
-                    .build())
-        }
-        // Hidden virtual columns must be present here (with hidden=true) to be resolvable by
-        // name — the hidden flag is what keeps them out of SELECT * / DESCRIBE, not their
-        // absence. Keep this list in lockstep with getColumnHandles.
-        for (kind in EXPOSED_VIRTUAL_COLUMNS) {
-            columnMetadata.add(ColumnMetadata.builder()
-                    .setName(kind.columnName)
-                    .setType(kind.columnType)
-                    .setNullable(true)
-                    .setHidden(true)
-                    .build())
-        }
+            val columnMetadata: ImmutableList.Builder<ColumnMetadata> = ImmutableList.builder()
+            for (column in columns) {
+                columnMetadata.add(ColumnMetadata.builder()
+                        .setName(column.columnName)
+                        .setType(typeConverter.toTrinoType(column, allColumns))
+                        .setNullable(column.nullsAllowed)
+                        .setComment(Optional.ofNullable(columnComments[column.columnId]))
+                        .build())
+            }
+            // Hidden virtual columns must be present here (with hidden=true) to be resolvable by
+            // name — the hidden flag is what keeps them out of SELECT * / DESCRIBE, not their
+            // absence. Keep this list in lockstep with getColumnHandles.
+            for (kind in EXPOSED_VIRTUAL_COLUMNS) {
+                columnMetadata.add(ColumnMetadata.builder()
+                        .setName(kind.columnName)
+                        .setType(kind.columnType)
+                        .setNullable(true)
+                        .setHidden(true)
+                        .build())
+            }
 
-        return ConnectorTableMetadata(
-                ducklakeTableHandle.getSchemaTableName(),
-                columnMetadata.build(),
-                mapOf(),
-                Optional.ofNullable(catalog.getTableComment(
-                        ducklakeTableHandle.tableId,
-                        ducklakeTableHandle.snapshotId)))
+            ConnectorTableMetadata(
+                    ducklakeTableHandle.getSchemaTableName(),
+                    columnMetadata.build(),
+                    mapOf(),
+                    Optional.ofNullable(catalog.getTableComment(
+                            ducklakeTableHandle.tableId,
+                            ducklakeTableHandle.snapshotId)))
+        }
     }
 
     override fun getTableProperties(session: ConnectorSession, table: ConnectorTableHandle): ConnectorTableProperties
@@ -286,30 +285,30 @@ class DucklakeMetadata(
 
         val ducklakeTableHandle = tableHandle as DucklakeTableHandle
 
-        val columns: List<DucklakeColumn> = catalog.getTableColumns(
-                ducklakeTableHandle.tableId,
-                ducklakeTableHandle.snapshotId)
-        val allColumns = catalog.getAllColumnsWithParentage(
-                ducklakeTableHandle.tableId,
-                ducklakeTableHandle.snapshotId)
+        return catalog.queryReadSession(session.queryId) {
+            val (columns, allColumns) = DucklakeTableColumns.load(
+                    catalog,
+                    ducklakeTableHandle.tableId,
+                    ducklakeTableHandle.snapshotId)
 
-        val columnHandles: ImmutableMap.Builder<String, ColumnHandle> = ImmutableMap.builder()
-        for (column in columns) {
-            columnHandles.put(
-                    column.columnName,
-                    DucklakeColumnHandle(
-                            column.columnId,
-                            column.columnName,
-                            typeConverter.toTrinoType(column, allColumns),
-                            column.nullsAllowed,
-                            // Rows predating an ADD COLUMN ... DEFAULT must project the
-                            // initial default, not NULL (upstream issue 1135 semantics).
-                            column.initialDefault))
+            val columnHandles: ImmutableMap.Builder<String, ColumnHandle> = ImmutableMap.builder()
+            for (column in columns) {
+                columnHandles.put(
+                        column.columnName,
+                        DucklakeColumnHandle(
+                                column.columnId,
+                                column.columnName,
+                                typeConverter.toTrinoType(column, allColumns),
+                                column.nullsAllowed,
+                                // Rows predating an ADD COLUMN ... DEFAULT must project the
+                                // initial default, not NULL (upstream issue 1135 semantics).
+                                column.initialDefault))
+            }
+            for (kind in EXPOSED_VIRTUAL_COLUMNS) {
+                columnHandles.put(kind.columnName, kind.columnHandle())
+            }
+            columnHandles.buildOrThrow()
         }
-        for (kind in EXPOSED_VIRTUAL_COLUMNS) {
-            columnHandles.put(kind.columnName, kind.columnHandle())
-        }
-        return columnHandles.buildOrThrow()
     }
 
     override fun getColumnMetadata(
@@ -328,7 +327,14 @@ class DucklakeMetadata(
     }
 
     override fun getTableStatistics(session: ConnectorSession, tableHandle: ConnectorTableHandle): TableStatistics =
-            statistics.getTableStatistics(tableHandle) { getColumnHandles(session, tableHandle) }
+            if (tableHandle is DucklakeTableHandle) {
+                catalog.queryReadSession(session.queryId) {
+                    statistics.getTableStatistics(tableHandle) { getColumnHandles(session, tableHandle) }
+                }
+            }
+            else {
+                statistics.getTableStatistics(tableHandle) { getColumnHandles(session, tableHandle) }
+            }
 
     override fun getStatisticsCollectionMetadata(
             session: ConnectorSession,
@@ -386,45 +392,11 @@ class DucklakeMetadata(
 
     override fun listTableColumns(
             session: ConnectorSession,
-            prefix: SchemaTablePrefix): Map<SchemaTableName, List<ColumnMetadata>>
-    {
-        val snapshotId = snapshotResolver.resolveSnapshotId(session)
-        val columns: ImmutableMap.Builder<SchemaTableName, List<ColumnMetadata>> = ImmutableMap.builder()
-
-        val tables: List<SchemaTableName> = prefix.table
-                .map { listOf(prefix.toSchemaTableName()) }
-                .orElseGet { listTables(session, prefix.schema) }
-
-        for (tableName in tables) {
-            val metadataTable: MetadataTableName? = parseMetadataTableName(tableName)
-            if (metadataTable != null) {
-                val baseTable = SchemaTableName(tableName.schemaName, metadataTable.baseTableName)
-                if (catalog.getTable(baseTable.schemaName, baseTable.tableName, snapshotId) != null) {
-                    columns.put(tableName, getMetadataColumns(metadataTable.metadataTableType))
-                }
-                continue
+            prefix: SchemaTablePrefix): Map<SchemaTableName, List<ColumnMetadata>> =
+            catalog.queryReadSession(session.queryId) {
+                val snapshotId = snapshotResolver.resolveSnapshotId(session)
+                DucklakeTableColumns.listTableColumns(catalog, typeConverter, snapshotId, prefix)
             }
-
-            val table: DucklakeTable? = catalog.getTable(tableName.schemaName, tableName.tableName, snapshotId)
-            if (table != null) {
-                val tableColumns: List<DucklakeColumn> = catalog.getTableColumns(table.tableId, snapshotId)
-                val allColumns = catalog.getAllColumnsWithParentage(table.tableId, snapshotId)
-                columns.put(
-                        tableName,
-                        tableColumns.stream()
-                                .map { column ->
-                                    ColumnMetadata.builder()
-                                            .setName(column.columnName)
-                                            .setType(typeConverter.toTrinoType(column, allColumns))
-                                            .setNullable(column.nullsAllowed)
-                                            .build()
-                                }
-                                .collect(toImmutableList()))
-            }
-        }
-
-        return columns.buildOrThrow()
-    }
 
     override fun createSchema(session: ConnectorSession, schemaName: String, properties: Map<String, Any?>, owner: TrinoPrincipal)
     {
@@ -602,7 +574,7 @@ class DucklakeMetadata(
 
         rejectVirtualColumnWrites(columns)
 
-        return writes.beginInsert(handle, columns.map { it as DucklakeColumnHandle })
+        return writes.beginInsert(handle, columns.map { it as DucklakeColumnHandle }, session.queryId)
     }
 
     override fun finishInsert(
@@ -631,7 +603,7 @@ class DucklakeMetadata(
         if (replace) {
             throw TrinoException(NOT_SUPPORTED, "This connector does not support replacing tables")
         }
-        return writes.beginCreateTable(tableMetadata)
+        return writes.beginCreateTable(tableMetadata, session.queryId)
     }
 
     override fun finishCreateTable(
@@ -704,7 +676,7 @@ class DucklakeMetadata(
 
         updateCaseColumns.values.forEach { rejectVirtualColumnWrites(it) }
 
-        return writes.beginMerge(handle)
+        return writes.beginMerge(handle, session.queryId)
     }
 
     override fun finishDucklakeMerge(

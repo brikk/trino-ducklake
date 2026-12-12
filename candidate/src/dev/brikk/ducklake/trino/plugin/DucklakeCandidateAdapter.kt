@@ -175,12 +175,22 @@ internal class PagedDucklakeCatalog(
             var parent: DucklakeColumn? = row
             while (parent != null) {
                 budget().work()
-                if (!seen.add(parent.columnId) || seen.size > 64) refuse("column cycle/depth budget")
+                if (!seen.add(parent.columnId) || seen.size - 1 > 64) refuse("column cycle/depth budget")
                 parent = parent.parentColumn?.let { byId[it] ?: refuse("missing column parent $it") }
             }
         }
-        rows.groupBy { it.parentColumn }.values.forEach { siblings ->
+        val byParent = rows.groupBy { it.parentColumn }
+        byParent.values.forEach { siblings ->
             if (siblings.map { it.columnOrder }.toSet().size != siblings.size) refuse("duplicate sibling column order")
+        }
+        for (row in rows) {
+            val nested = byParent[row.columnId].orEmpty()
+            when (row.columnType.lowercase(Locale.ROOT)) {
+                "list" -> if (nested.size != 1) refuse("LIST must have one child")
+                "map" -> if (nested.size != 2) refuse("MAP must have two children")
+                "struct" -> Unit
+                else -> if (nested.isNotEmpty()) refuse("scalar column has children")
+            }
         }
     }
 
@@ -268,6 +278,18 @@ internal class PagedDucklakeCatalog(
         return budget().attempt { jdbc.getMissingFileColumnDefaultDecoded(tableId, columnId, snapshot) }.also { budget().value(it) }
     }
 
+    override fun chargePlanningText(text: String) {
+        if (paged()) {
+            budget().text(text)
+        }
+    }
+
+    override fun refusePlanning(reason: String) {
+        if (paged()) {
+            refuse(reason)
+        }
+    }
+
     override fun getDeletionsBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeChangeFeedDeletion> =
         if (!paged()) jdbc.getDeletionsBetween(tableId, startSnapshot, endSnapshot)
         else drain<DucklakeDeletionCursor, DucklakeDeletionPageEntry>({ after, limit ->
@@ -346,7 +368,7 @@ internal class PagedDucklakeCatalog(
             val seen = mutableSetOf<Long>()
             while (parent != null) {
                 budget().work()
-                if (!seen.add(parent.mappingColumnId) || seen.size > 64) refuse("name mapping cycle/depth budget")
+                if (!seen.add(parent.mappingColumnId) || seen.size - 1 > 64) refuse("name mapping cycle/depth budget")
                 parent = parent.parentMappingColumnId?.let { byId[it] ?: refuse("missing mapping parent $it") }
             }
             if (row.isPartition == null) refuse("unknown name mapping partition flag")

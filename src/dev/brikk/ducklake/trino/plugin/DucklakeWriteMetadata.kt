@@ -145,8 +145,10 @@ internal class DucklakeWriteMetadata(
         return TableColumnSpec.leaf(name, ducklakeType, nullable)
     }
 
-    fun beginInsert(handle: DucklakeTableHandle, ducklakeColumns: List<DucklakeColumnHandle>): DucklakeWritableTableHandle
-    {
+    fun beginInsert(
+            handle: DucklakeTableHandle,
+            ducklakeColumns: List<DucklakeColumnHandle>,
+            queryId: String? = null): DucklakeWritableTableHandle = catalog.queryReadSession(queryId) {
         val allCatalogColumns: List<DucklakeColumn> = catalog.getAllColumnsWithParentage(handle.tableId, handle.snapshotId)
 
         val partitionSpecs: List<DucklakePartitionSpec> = catalog.getPartitionSpecs(handle.tableId, handle.snapshotId)
@@ -156,7 +158,7 @@ internal class DucklakeWriteMetadata(
 
         val fileFormat: String = DucklakeSessionProperties.FORMAT_PARQUET
 
-        return DucklakeWritableTableHandle(
+        DucklakeWritableTableHandle(
                 handle.schemaName,
                 handle.tableName,
                 handle.tableId,
@@ -222,57 +224,57 @@ internal class DucklakeWriteMetadata(
         }
     }
 
-    fun beginCreateTable(tableMetadata: ConnectorTableMetadata): DucklakeWritableTableHandle
+    fun beginCreateTable(tableMetadata: ConnectorTableMetadata, queryId: String? = null): DucklakeWritableTableHandle
     {
         val tableName: SchemaTableName = tableMetadata.table
 
         createTable(tableMetadata)
 
-        val snapshotId: Long = catalog.currentSnapshotId
-        val table: DucklakeTable = catalog.getTable(tableName.schemaName, tableName.tableName, snapshotId)
-            ?: throw TrinoException(GENERIC_INTERNAL_ERROR, "Table was not created: $tableName")
-        unpublishedCreatedTables[table.tableId] = tableName
+        return catalog.queryReadSession(queryId) {
+            val snapshotId: Long = catalog.currentSnapshotId
+            val table: DucklakeTable = catalog.getTable(tableName.schemaName, tableName.tableName, snapshotId)
+                ?: throw TrinoException(GENERIC_INTERNAL_ERROR, "Table was not created: $tableName")
+            unpublishedCreatedTables[table.tableId] = tableName
 
-        // The write handle carries the types of the blocks the CTAS streams. getSupportedType
-        // widens TIMESTAMP WITH TIME ZONE below precision 6 to the stored micros, but a longer
-        // precision keeps its declared type although the catalog reports timestamptz as precision
-        // 6; the Parquet writer then refuses it instead of rounding the streamed values.
-        val declaredTstzByName: Map<String, Type> = tableMetadata.columns
-                .filter { containsTimestampWithTimeZone(it.type) }
-                .associate { it.name to it.type }
-        val catalogColumns: List<DucklakeColumn> = catalog.getTableColumns(table.tableId, snapshotId)
-        val allCatalogColumns: List<DucklakeColumn> = catalog.getAllColumnsWithParentage(table.tableId, snapshotId)
-        val columnHandles: List<DucklakeColumnHandle> = catalogColumns
-                .filter { col -> col.parentColumn == null }
-                .map { col -> DucklakeColumnHandle(
-                        col.columnId,
-                        col.columnName,
-                        declaredTstzByName[col.columnName] ?: typeConverter.toTrinoType(col, allCatalogColumns),
-                        col.nullsAllowed) }
+            // The write handle carries the types of the blocks the CTAS streams. getSupportedType
+            // widens TIMESTAMP WITH TIME ZONE below precision 6 to the stored micros, but a longer
+            // precision keeps its declared type although the catalog reports timestamptz as precision
+            // 6; the Parquet writer then refuses it instead of rounding the streamed values.
+            val declaredTstzByName: Map<String, Type> = tableMetadata.columns
+                    .filter { containsTimestampWithTimeZone(it.type) }
+                    .associate { it.name to it.type }
+            val (catalogColumns, allCatalogColumns) = DucklakeTableColumns.load(catalog, table.tableId, snapshotId)
+            val columnHandles: List<DucklakeColumnHandle> = catalogColumns
+                    .map { col -> DucklakeColumnHandle(
+                            col.columnId,
+                            col.columnName,
+                            declaredTstzByName[col.columnName] ?: typeConverter.toTrinoType(col, allCatalogColumns),
+                            col.nullsAllowed) }
 
-        val partitionSpecs: List<DucklakePartitionSpec> = catalog.getPartitionSpecs(table.tableId, snapshotId)
-        val activePartitionSpec: Optional<DucklakePartitionSpec> = activePartitionSpecOf(partitionSpecs)
+            val partitionSpecs: List<DucklakePartitionSpec> = catalog.getPartitionSpecs(table.tableId, snapshotId)
+            val activePartitionSpec: Optional<DucklakePartitionSpec> = activePartitionSpecOf(partitionSpecs)
 
-        val tableDataPath: String = resolveTableDataPath(tableName.schemaName, tableName.tableName, snapshotId)
+            val tableDataPath: String = resolveTableDataPath(tableName.schemaName, table, snapshotId)
 
-        val fileFormat: String = DucklakeSessionProperties.FORMAT_PARQUET
+            val fileFormat: String = DucklakeSessionProperties.FORMAT_PARQUET
 
-        return DucklakeWritableTableHandle(
-                tableName.schemaName,
-                tableName.tableName,
-                table.tableId,
-                columnHandles,
-                allCatalogColumns,
-                tableDataPath,
-                activePartitionSpec,
-                temporalPartitionEncoding,
-                fileFormat,
-                // A freshly-created table generally has no sort spec yet (Trino has no
-                // `sorted_by` property; DuckDB's SET SORTED BY runs post-create), so this is
-                // normally empty — but resolving here keeps CTAS consistent with INSERT for the
-                // rare case a sort spec is already visible at this snapshot.
-                resolveWriteSortColumns(
-                        table.tableId, snapshotId, columnHandles, activePartitionSpec, fileFormat))
+            DucklakeWritableTableHandle(
+                    tableName.schemaName,
+                    tableName.tableName,
+                    table.tableId,
+                    columnHandles,
+                    allCatalogColumns,
+                    tableDataPath,
+                    activePartitionSpec,
+                    temporalPartitionEncoding,
+                    fileFormat,
+                    // A freshly-created table generally has no sort spec yet (Trino has no
+                    // `sorted_by` property; DuckDB's SET SORTED BY runs post-create), so this is
+                    // normally empty — but resolving here keeps CTAS consistent with INSERT for the
+                    // rare case a sort spec is already visible at this snapshot.
+                    resolveWriteSortColumns(
+                            table.tableId, snapshotId, columnHandles, activePartitionSpec, fileFormat))
+        }
     }
 
     private fun containsTimestampWithTimeZone(type: Type): Boolean = when (type) {
@@ -358,16 +360,20 @@ internal class DucklakeWriteMetadata(
 
     private fun resolveTableDataPath(schemaName: String, tableName: String, snapshotId: Long): String
     {
-        val schema: DucklakeSchema = catalog.getSchema(schemaName, snapshotId)
-            ?: throw TrinoException(SCHEMA_NOT_FOUND, "Cannot resolve data path: schema not found: $schemaName")
         val table: DucklakeTable = catalog.getTable(schemaName, tableName, snapshotId)
             ?: throw TrinoException(TABLE_NOT_FOUND, "Cannot resolve data path: table not found: $schemaName.$tableName")
+        return resolveTableDataPath(schemaName, table, snapshotId)
+    }
 
+    private fun resolveTableDataPath(schemaName: String, table: DucklakeTable, snapshotId: Long): String
+    {
+        val schema: DucklakeSchema = catalog.getSchema(schemaName, snapshotId)
+            ?: throw TrinoException(SCHEMA_NOT_FOUND, "Cannot resolve data path: schema not found: $schemaName")
         return pathResolver.resolveTableDataPath(schema, table)
     }
 
-    fun beginMerge(handle: DucklakeTableHandle): DucklakeMergeTableHandle
-    {
+    fun beginMerge(handle: DucklakeTableHandle, queryId: String? = null): DucklakeMergeTableHandle =
+            catalog.queryReadSession(queryId) {
         // Gate DELETE/UPDATE/MERGE on tables that still hold live inlined rows. The merge scan
         // requests the $row_id of every scanned row, but inlined rows have no data file / file
         // position, and this connector's merge sink only writes positional deletes
@@ -384,9 +390,8 @@ internal class DucklakeWriteMetadata(
                             "data_inlining_row_limit = 0).")
         }
 
-        val allCatalogColumns: List<DucklakeColumn> = catalog.getAllColumnsWithParentage(handle.tableId, handle.snapshotId)
-        val ducklakeColumns: List<DucklakeColumnHandle> = catalog.getTableColumns(handle.tableId, handle.snapshotId)
-                .filter { col -> col.parentColumn == null }
+        val (topLevelColumns, allCatalogColumns) = DucklakeTableColumns.load(catalog, handle.tableId, handle.snapshotId)
+        val ducklakeColumns: List<DucklakeColumnHandle> = topLevelColumns
                 .map { col -> DucklakeColumnHandle(
                         col.columnId,
                         col.columnName,
@@ -409,7 +414,7 @@ internal class DucklakeWriteMetadata(
                 temporalPartitionEncoding,
                 DucklakeSessionProperties.FORMAT_PARQUET)
 
-        return DucklakeMergeTableHandle(handle, insertHandle, dataFileRanges(handle, tableDataPath))
+        DucklakeMergeTableHandle(handle, insertHandle, dataFileRanges(handle, tableDataPath))
     }
 
     /**

@@ -14,7 +14,6 @@
 package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
-import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeSnapshot
 import dev.brikk.ducklake.catalog.DucklakeTable
@@ -91,8 +90,7 @@ abstract class AbstractChangeFeedTableFunction(
         val table: DucklakeTable = catalog.getTable(schemaName, tableName, endSnapshot)
                 ?: invalidArgument("Table not found at snapshot $endSnapshot: $schemaName.$tableName")
 
-        val columns: List<DucklakeColumn> = catalog.getTableColumns(table.tableId, endSnapshot)
-        val allColumns: List<DucklakeColumn> = catalog.getAllColumnsWithParentage(table.tableId, endSnapshot)
+        val (columns, allColumns) = DucklakeTableColumns.load(catalog, table.tableId, endSnapshot)
         accessControl.checkCanSelectFromColumns(
                 null,
                 SchemaTableName(schemaName, tableName),

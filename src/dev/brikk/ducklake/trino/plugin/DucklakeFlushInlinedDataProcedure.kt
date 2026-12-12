@@ -115,17 +115,20 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
     @Suppress("unused") // invoked via MethodHandle
     fun flushInlinedData(session: ConnectorSession, schemaName: String?, tableName: String?) {
         requireSchemaForTable(schemaName, tableName)
-        val snapshotId = catalog.currentSnapshotId
         val explicitSingle = !schemaName.isNullOrEmpty() && !tableName.isNullOrEmpty()
-        val targets: List<Pair<DucklakeSchema, DucklakeTable>> = when {
-            explicitSingle -> listOf(resolveTable(catalog, schemaName, tableName, snapshotId))
-            !schemaName.isNullOrEmpty() -> {
-                val schema = resolveSchema(catalog, schemaName, snapshotId)
-                catalog.listTables(schema.schemaId, snapshotId).map { schema to it }
+        val (snapshotId, targets) = catalog.queryReadSession(session.queryId) {
+            val resolvedSnapshot = catalog.currentSnapshotId
+            val resolvedTargets: List<Pair<DucklakeSchema, DucklakeTable>> = when {
+                explicitSingle -> listOf(resolveTable(catalog, schemaName, tableName, resolvedSnapshot))
+                !schemaName.isNullOrEmpty() -> {
+                    val schema = resolveSchema(catalog, schemaName, resolvedSnapshot)
+                    catalog.listTables(schema.schemaId, resolvedSnapshot).map { schema to it }
+                }
+                else -> catalog.listSchemas(resolvedSnapshot).flatMap { schema ->
+                    catalog.listTables(schema.schemaId, resolvedSnapshot).map { schema to it }
+                }
             }
-            else -> catalog.listSchemas(snapshotId).flatMap { schema ->
-                catalog.listTables(schema.schemaId, snapshotId).map { schema to it }
-            }
+            resolvedSnapshot to resolvedTargets
         }
 
         var flushed = 0
@@ -138,6 +141,22 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             log.info("flush_inlined_data: flushed %d table(s) with inlined rows", flushed)
         }
     }
+
+    private data class LoadedTableFlush(
+            val tableDataPath: String,
+            val versions: List<VersionRows>,
+            val existingFileDeletes: List<ExistingFileDeletePlan>)
+
+    private data class ExistingDeleteSource(
+            val dataFile: dev.brikk.ducklake.catalog.DucklakeDataFile,
+            val deleteFilePath: String,
+            val beginSnapshot: Long)
+
+    private data class ExistingFileDeletePlan(
+            val dataFileId: Long,
+            val primary: dev.brikk.ducklake.catalog.DucklakeDataFile,
+            val existingDelete: ExistingDeleteSource?,
+            val newDeletes: List<DucklakeInlinedFileDelete>)
 
     /**
      * Flushes one table's inlined rows to a Parquet file. Returns true if a file was written.
@@ -153,32 +172,36 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             failOnPartitioned: Boolean,
     ): Boolean {
         val tableId = table.tableId
-        val infos = catalog.getInlinedDataInfos(tableId, snapshotId)
-        checkLiveRowBudget(schema, table, infos, snapshotId)
-        val versions = infos.mapNotNull { loadVersionRows(tableId, snapshotId, it) }
-        val inlinedFileDeletes = catalog.getInlinedFileDeletesBetween(tableId, 0L, snapshotId)
-        if (versions.isEmpty() && inlinedFileDeletes.isEmpty()) {
-            return false
-        }
-
-        // Inlined DATA rows carry no partition assignment to write into a hive-style file. File
-        // deletion rows already target partitioned files and can be flushed independently.
-        if (versions.isNotEmpty() && catalog.getPartitionSpecs(tableId, snapshotId).isNotEmpty()) {
-            if (failOnPartitioned) {
-                throw TrinoException(NOT_SUPPORTED,
-                        "flush_inlined_data does not support partitioned tables yet: ${schema.schemaName}.${table.tableName}")
+        val loaded = catalog.queryReadSession(session.queryId) {
+            val infos = catalog.getInlinedDataInfos(tableId, snapshotId)
+            checkLiveRowBudget(schema, table, infos, snapshotId)
+            val versions = infos.mapNotNull { loadVersionRows(tableId, snapshotId, it) }
+            val inlinedFileDeletes = catalog.getInlinedFileDeletesBetween(tableId, 0L, snapshotId)
+            if (versions.isEmpty() && inlinedFileDeletes.isEmpty()) {
+                return@queryReadSession null
             }
-            log.info("flush_inlined_data: skipping partitioned table %s.%s (unsupported)",
-                    schema.schemaName, table.tableName)
-            return false
-        }
+
+            // Inlined DATA rows carry no partition assignment to write into a hive-style file. File
+            // deletion rows already target partitioned files and can be flushed independently.
+            if (versions.isNotEmpty() && catalog.getPartitionSpecs(tableId, snapshotId).isNotEmpty()) {
+                if (failOnPartitioned) {
+                    throw TrinoException(NOT_SUPPORTED,
+                            "flush_inlined_data does not support partitioned tables yet: ${schema.schemaName}.${table.tableName}")
+                }
+                log.info("flush_inlined_data: skipping partitioned table %s.%s (unsupported)",
+                        schema.schemaName, table.tableName)
+                return@queryReadSession null
+            }
+            val existingDeletePlans = planExistingFileDeletes(tableId, snapshotId, inlinedFileDeletes)
+            val tableDataPath: String = pathResolver.resolveTableDataPath(schema, table)
+            LoadedTableFlush(tableDataPath, versions, existingDeletePlans)
+        } ?: return false
 
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
-        val tableDataPath: String = pathResolver.resolveTableDataPath(schema, table)
         val deleteWriter = DucklakeFlushDeleteFileWriter(fileSystem, writerOptions, trinoVersion)
-        val files = versions.map { version -> materializeVersion(fileSystem, deleteWriter, tableDataPath, version) }
+        val files = loaded.versions.map { version -> materializeVersion(fileSystem, deleteWriter, loaded.tableDataPath, version) }
         val existingFileDeletes = materializeExistingFileDeletes(
-                fileSystem, deleteWriter, tableDataPath, tableId, snapshotId, inlinedFileDeletes)
+                fileSystem, deleteWriter, loaded.tableDataPath, loaded.existingFileDeletes)
 
         translatingCatalogExceptions { catalog.flushInlinedDataWithSnapshots(tableId, files, existingFileDeletes, snapshotId) }
         return true
@@ -217,9 +240,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         val schemaSnapshot = catalog.resolveSchemaVersionSnapshot(tableId, info.schemaVersion, readSnapshotId)
             ?: throw TrinoException(GENERIC_INTERNAL_ERROR,
                     "Cannot resolve schema version ${info.schemaVersion} for inlined table $tableId")
-        val sourceColumns = catalog.getTableColumns(tableId, schemaSnapshot)
-                .filter { it.parentColumn == null }
-        val allColumns = catalog.getAllColumnsWithParentage(tableId, schemaSnapshot)
+        val (sourceColumns, allColumns) = DucklakeTableColumns.load(catalog, tableId, schemaSnapshot)
         val handles = sourceColumns.map { column ->
             DucklakeColumnHandle(
                     column.columnId,
@@ -276,17 +297,13 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
     }
 
     /**
-     * Fold metadata-resident deletes of existing data files into snapshot-tagged replacements.
-     * Existing cumulative delete positions retain their original snapshots; newly inlined
-     * positions already carry the exact snapshot in [DucklakeInlinedFileDelete].
+     * Resolve and validate all catalog metadata for existing-file deletes inside the read session
+     * BEFORE any Parquet output file is written, so catalog errors never leave orphan outputs.
      */
-    private fun materializeExistingFileDeletes(
-            fileSystem: TrinoFileSystem,
-            writer: DucklakeFlushDeleteFileWriter,
-            tableDataPath: String,
+    private fun planExistingFileDeletes(
             tableId: Long,
             readSnapshotId: Long,
-            inlinedDeletes: List<DucklakeInlinedFileDelete>): List<DucklakeDeleteFragment> {
+            inlinedDeletes: List<DucklakeInlinedFileDelete>): List<ExistingFileDeletePlan> {
         if (inlinedDeletes.isEmpty()) {
             return emptyList()
         }
@@ -304,20 +321,43 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             check(activeDeleteRows.size <= 1) {
                 "data_file_id $dataFileId has ${activeDeleteRows.size} active delete files"
             }
-            val merged = TreeMap<Long, Long>()
-            activeDeleteRows.singleOrNull()?.let { (dataFile, deleteFilePath) ->
+            val existingDelete = activeDeleteRows.singleOrNull()?.let { (dataFile, deleteFilePath) ->
                 val beginSnapshot = deleteBeginByPath[deleteFilePath]
                     ?: throw TrinoException(GENERIC_INTERNAL_ERROR,
                             "Cannot resolve begin snapshot for delete file $deleteFilePath")
-                readExistingDeletePositions(fileSystem, tableDataPath, dataFile, deleteFilePath, beginSnapshot)
+                ExistingDeleteSource(dataFile, deleteFilePath, beginSnapshot)
+            }
+            ExistingFileDeletePlan(dataFileId, primary, existingDelete, newDeletes)
+        }
+    }
+
+    /**
+     * Fold metadata-resident deletes of existing data files into snapshot-tagged replacements.
+     * Existing cumulative delete positions retain their original snapshots; newly inlined
+     * positions already carry the exact snapshot in [DucklakeInlinedFileDelete].
+     */
+    private fun materializeExistingFileDeletes(
+            fileSystem: TrinoFileSystem,
+            writer: DucklakeFlushDeleteFileWriter,
+            tableDataPath: String,
+            plans: List<ExistingFileDeletePlan>): List<DucklakeDeleteFragment> {
+        if (plans.isEmpty()) {
+            return emptyList()
+        }
+        return plans.map { plan ->
+            val merged = TreeMap<Long, Long>()
+            plan.existingDelete?.let { existing ->
+                readExistingDeletePositions(
+                        fileSystem, tableDataPath, existing.dataFile, existing.deleteFilePath, existing.beginSnapshot)
                         .forEach { (position, snapshot) -> merged.merge(position, snapshot, ::minOf) }
             }
-            newDeletes.forEach { deletion -> merged.merge(deletion.position, deletion.snapshotId, ::minOf) }
-            val resolvedDataPath = pathResolver.resolveFilePath(primary.path, primary.pathIsRelative, tableDataPath)
+            plan.newDeletes.forEach { deletion -> merged.merge(deletion.position, deletion.snapshotId, ::minOf) }
+            val resolvedDataPath = pathResolver.resolveFilePath(
+                    plan.primary.path, plan.primary.pathIsRelative, tableDataPath)
             writer.write(
                     tableDataPath,
                     resolvedDataPath,
-                    dataFileId,
+                    plan.dataFileId,
                     merged.map { (position, snapshot) ->
                         DucklakeFlushDeleteFileWriter.DeletedPosition(position, snapshot)
                     })

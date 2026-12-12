@@ -149,99 +149,111 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         val threshold: Long = parseDataSize(fileSizeThreshold, "file_size_threshold", "100MB")
         val targetSize: Long = parseDataSize(targetFileSize, "target_file_size", "512MB")
 
-        val snapshotId = catalog.currentSnapshotId
-        val (schema, table) = resolveTable(catalog, schemaArg, tableArg, snapshotId)
-        val tableId = table.tableId
-        val tableDataPath: String = pathResolver.resolveTableDataPath(schema, table)
+        val plan = catalog.queryReadSession(session.queryId) {
+            val snapshotId = catalog.currentSnapshotId
+            val (schema, table) = resolveTable(catalog, schemaArg, tableArg, snapshotId)
+            val tableId = table.tableId
+            val tableDataPath: String = pathResolver.resolveTableDataPath(schema, table)
 
-        // Upstream merge_adjacent refuses partial/back-dated rewrites of sources carrying any
-        // deletion state. Physically dropping tombstoned rows and back-dating that result makes
-        // those rows disappear from snapshots where they were still live. Ordinary (non-partial)
-        // rewrite is safe because sources remain available to older snapshots.
-        val filesWithInlinedDeletes = filesWithInlinedDeletes(tableId, snapshotId, reclaimSourcesImmediately)
-        val candidates: List<DucklakeDataFile> = selectCandidates(
-                catalog.getDataFiles(tableId, snapshotId),
-                threshold,
-                reclaimSourcesImmediately,
-                filesWithInlinedDeletes)
-        if (candidates.size < 2) {
-            log.info("rewrite_data_files: %s.%s has %d compactable file(s) below %d bytes — nothing to compact",
-                    schemaArg, tableArg, candidates.size, threshold)
-            return
-        }
-        // A basename is not an identity: add_files/hive layouts can register
-        // `region=US/data.parquet` and `region=EU/data.parquet`. Key by the same resolved path the
-        // split carries, or one candidate overwrites the other and the rewrite retires only one
-        // source while writing both files' rows.
-        val candidatesByPath: Map<String, DucklakeDataFile> = candidates.associateBy { file ->
-            pathResolver.resolveFilePath(file.path, file.pathIsRelative, tableDataPath)
-        }
-
-        val topLevelColumns: List<DucklakeColumn> = catalog.getTableColumns(tableId, snapshotId)
-                .filter { it.parentColumn == null }
-        val allCatalogColumns: List<DucklakeColumn> = catalog.getAllColumnsWithParentage(tableId, snapshotId)
-        val columnHandles: List<DucklakeColumnHandle> = topLevelColumns.map { col ->
-            DucklakeColumnHandle(col.columnId, col.columnName, typeConverter.toTrinoType(col, allCatalogColumns), col.nullsAllowed)
-        }
-        val columnTypes: List<Type> = columnHandles.map { it.columnType }
-        val activeSpecsById: Map<Long, DucklakePartitionSpec> =
-                catalog.getPartitionSpecs(tableId, snapshotId).associateBy { it.partitionId }
-        val partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>> =
-                if (activeSpecsById.isEmpty() && candidates.none { it.partitionId != null }) emptyMap()
-                else catalog.getFilePartitionValues(tableId, snapshotId)
-
-        val tableHandle = DucklakeTableHandle(schemaArg, tableArg, tableId, snapshotId)
-        val matchedSplits: List<DucklakeSplit> = collectCandidateSplits(session, tableHandle, candidatesByPath.keys)
-        // Group splits by coarse partition first and apply max_compacted_files + per-call
-        // discovery budget lazily so historical column/spec lookups stay strictly bounded and
-        // resumable across repeated invocations.
-        val selection: SelectionResult = selectCappedGroups(
-                tableId,
-                matchedSplits,
-                candidatesByPath,
-                partitionValuesByFile,
-                activeSpecsById,
-                topLevelColumns,
-                maxCompactedFiles)
-        val groups: Map<PartitionGroup, List<DucklakeSplit>> = selection.groups
-        if (groups.isEmpty()) {
-            selection.cursorSnapshot?.let { discoveryCursors.advanceIfUnchanged(tableId, it, selection.nextCursor) }
-            if (selection.discoveryBudget.discoveryExhausted) {
-                log.info("rewrite_data_files: %s.%s paused untrusted era discovery at per-call budget " +
-                        "(%d probes, %d historical queries); call again to resume",
-                        schemaArg, tableArg, selection.discoveryBudget.untrustedProbesUsed,
-                        selection.discoveryBudget.historicalQueriesUsed)
+            // Upstream merge_adjacent refuses partial/back-dated rewrites of sources carrying any
+            // deletion state. Physically dropping tombstoned rows and back-dating that result makes
+            // those rows disappear from snapshots where they were still live. Ordinary (non-partial)
+            // rewrite is safe because sources remain available to older snapshots.
+            val filesWithInlinedDeletes = filesWithInlinedDeletes(tableId, snapshotId, reclaimSourcesImmediately)
+            val candidates: List<DucklakeDataFile> = selectCandidates(
+                    catalog.getDataFiles(tableId, snapshotId),
+                    threshold,
+                    reclaimSourcesImmediately,
+                    filesWithInlinedDeletes)
+            if (candidates.size < 2) {
+                log.info("rewrite_data_files: %s.%s has %d compactable file(s) below %d bytes — nothing to compact",
+                        schemaArg, tableArg, candidates.size, threshold)
+                return@queryReadSession null
             }
-            else {
-                log.info("rewrite_data_files: %s.%s — no partition has >= 2 compactable files; nothing to compact",
-                        schemaArg, tableArg)
+            // A basename is not an identity: add_files/hive layouts can register
+            // `region=US/data.parquet` and `region=EU/data.parquet`. Key by the same resolved path the
+            // split carries, or one candidate overwrites the other and the rewrite retires only one
+            // source while writing both files' rows.
+            val candidatesByPath: Map<String, DucklakeDataFile> = candidates.associateBy { file ->
+                pathResolver.resolveFilePath(file.path, file.pathIsRelative, tableDataPath)
             }
-            return
-        }
-        if (reclaimSourcesImmediately) {
-            validatePartialRewriteSchemaCompatibility(
-                    tableId, snapshotId, groups, allCatalogColumns, candidatesByPath,
-                    eraDiscoveryBudgetFor(maxCompactedFiles))
-        }
+
+            val (topLevelColumns, allCatalogColumns) = DucklakeTableColumns.load(catalog, tableId, snapshotId)
+            val columnHandles: List<DucklakeColumnHandle> = topLevelColumns.map { col ->
+                DucklakeColumnHandle(col.columnId, col.columnName, typeConverter.toTrinoType(col, allCatalogColumns), col.nullsAllowed)
+            }
+            val columnTypes: List<Type> = columnHandles.map { it.columnType }
+            val activeSpecsById: Map<Long, DucklakePartitionSpec> =
+                    catalog.getPartitionSpecs(tableId, snapshotId).associateBy { it.partitionId }
+            val partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>> =
+                    if (activeSpecsById.isEmpty() && candidates.none { it.partitionId != null }) emptyMap()
+                    else catalog.getFilePartitionValues(tableId, snapshotId)
+
+            val tableHandle = DucklakeTableHandle(schemaArg, tableArg, tableId, snapshotId)
+            val matchedSplits: List<DucklakeSplit> = collectCandidateSplits(session, tableHandle, candidatesByPath.keys)
+            // Group splits by coarse partition first and apply max_compacted_files + per-call
+            // discovery budget lazily so historical column/spec lookups stay strictly bounded and
+            // resumable across repeated invocations.
+            val selection: SelectionResult = selectCappedGroups(
+                    tableId,
+                    matchedSplits,
+                    candidatesByPath,
+                    partitionValuesByFile,
+                    activeSpecsById,
+                    topLevelColumns,
+                    maxCompactedFiles)
+            val groups: Map<PartitionGroup, List<DucklakeSplit>> = selection.groups
+            if (groups.isEmpty()) {
+                selection.cursorSnapshot?.let { discoveryCursors.advanceIfUnchanged(tableId, it, selection.nextCursor) }
+                if (selection.discoveryBudget.discoveryExhausted) {
+                    log.info("rewrite_data_files: %s.%s paused untrusted era discovery at per-call budget " +
+                            "(%d probes, %d historical queries); call again to resume",
+                            schemaArg, tableArg, selection.discoveryBudget.untrustedProbesUsed,
+                            selection.discoveryBudget.historicalQueriesUsed)
+                }
+                else {
+                    log.info("rewrite_data_files: %s.%s — no partition has >= 2 compactable files; nothing to compact",
+                            schemaArg, tableArg)
+                }
+                return@queryReadSession null
+            }
+            if (reclaimSourcesImmediately) {
+                validatePartialRewriteSchemaCompatibility(
+                        tableId, snapshotId, groups, allCatalogColumns,
+                        candidatesByPath, eraDiscoveryBudgetFor(maxCompactedFiles))
+            }
+
+            RewritePlan(
+                    snapshotId,
+                    tableId,
+                    tableHandle,
+                    tableDataPath,
+                    candidatesByPath,
+                    allCatalogColumns,
+                    columnHandles,
+                    columnTypes,
+                    selection)
+        } ?: return
 
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
         val pageSourceProvider: DucklakePageSourceProvider = pageSourceProviderFactory.createPageSourceProvider()
         val outputs = mutableListOf<MergedOutput>()
         val sourceIds = mutableSetOf<Long>()
-        for ((group, splits) in groups) {
-            outputs += GroupWriter(fileSystem, tableDataPath, tableHandle, columnHandles, allCatalogColumns,
-                    columnTypes, reclaimSourcesImmediately, targetSize, group).write(session, pageSourceProvider, splits)
-            sourceIds += splits.mapNotNull { candidatesByPath[it.dataFilePath]?.dataFileId }
+        for ((group, splits) in plan.selection.groups) {
+            outputs += GroupWriter(fileSystem, plan.tableDataPath, plan.tableHandle, plan.columnHandles,
+                    plan.allCatalogColumns, plan.columnTypes, reclaimSourcesImmediately, targetSize, group)
+                    .write(session, pageSourceProvider, splits)
+            sourceIds += splits.mapNotNull { plan.candidatesByPath[it.dataFilePath]?.dataFileId }
         }
 
         val nonEmpty = outputs.filter { it.fragment.recordCount > 0L }
         if (nonEmpty.isEmpty()) {
-            selection.cursorSnapshot?.let { discoveryCursors.advanceIfUnchanged(tableId, it, selection.nextCursor) }
+            plan.selection.cursorSnapshot?.let { discoveryCursors.advanceIfUnchanged(plan.tableId, it, plan.selection.nextCursor) }
             log.info("rewrite_data_files: %s.%s merged to 0 live rows — skipping (no file written)", schemaArg, tableArg)
             return
         }
-        commitRewrite(tableId, sourceIds, nonEmpty, snapshotId, reclaimSourcesImmediately, schemaArg, tableArg)
-        discoveryCursors.updateAfterCompaction(tableId, selection.nextCursor)
+        commitRewrite(plan.tableId, sourceIds, nonEmpty, plan.snapshotId, reclaimSourcesImmediately, schemaArg, tableArg)
+        discoveryCursors.updateAfterCompaction(plan.tableId, plan.selection.nextCursor)
     }
 
     private fun filesWithInlinedDeletes(tableId: Long, snapshotId: Long, partial: Boolean): Set<Long> =
@@ -252,6 +264,17 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         else {
             emptySet()
         }
+
+    private data class RewritePlan(
+            val snapshotId: Long,
+            val tableId: Long,
+            val tableHandle: DucklakeTableHandle,
+            val tableDataPath: String,
+            val candidatesByPath: Map<String, DucklakeDataFile>,
+            val allCatalogColumns: List<DucklakeColumn>,
+            val columnHandles: List<DucklakeColumnHandle>,
+            val columnTypes: List<Type>,
+            val selection: SelectionResult)
 
     private data class SelectionResult(
             val groups: Map<PartitionGroup, List<DucklakeSplit>>,

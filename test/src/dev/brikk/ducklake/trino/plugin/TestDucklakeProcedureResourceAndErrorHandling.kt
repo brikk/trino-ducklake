@@ -488,6 +488,9 @@ class TestDucklakeProcedureResourceAndErrorHandling {
 
     private fun proxyCatalog(handler: (String, Array<out Any?>?) -> Any?): DucklakeCatalog =
         Proxy.newProxyInstance(DucklakeCatalog::class.java.classLoader, arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
+            if (method.name == "readSession") {
+                return@newProxyInstance (args!![0] as java.util.function.Supplier<*>).get()
+            }
             handler(method.name, args)
         } as DucklakeCatalog
 }

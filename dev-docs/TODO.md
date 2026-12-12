@@ -168,8 +168,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Risks to reproduce before fixing
 
-- [ ] [A-02](REVIEW-quality-2026-12-11-astra.md): verify CREATE OR REPLACE and DROP against
-  hidden DuckDB views. Preserve listed but undecodable Trino variants' intended drop behavior.
 - [ ] [A-03](REVIEW-quality-2026-12-11-astra.md): feed descriptors can contain duplicate
   `snapshot_id`, `rowid` or `change_type` names but the handle map keeps only the last.
   Test analysis, planning, named and positional projections.
@@ -313,6 +311,9 @@ Unsupported capability that fails loudly, missing work bounds, or missing covera
 
 APIs or fixes needed in `ducklake-catalog` before the connector can close an item.
 
+- [ ] A-02 follow-up: deterministic current-owner view guards are in 1b51ee2, but drop,
+  rename and replacement still need catalog identity/version preconditions to close a
+  cross-engine drop-and-recreate race. View-comment CAS is separately under review.
 - [ ] RV-11a: publish CTAS atomically. Needs a create-table-with-data call (column ids returned
   before publication, table and first fragments in one snapshot) or a public write transaction
   spanning several calls. Until then CTAS is two snapshots; see CRUTCHES "Non-atomic CTAS".

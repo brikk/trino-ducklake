@@ -32,6 +32,7 @@ import io.trino.spi.type.UuidType
 import io.trino.spi.type.VarbinaryType
 import io.trino.spi.type.VarcharType
 import org.apache.parquet.format.FileMetaData
+import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation
@@ -65,18 +66,27 @@ object DucklakeStatsExtractor {
     fun extractStats(
             fileMetaData: FileMetaData,
             leafTargets: List<LeafStatsTarget>,
-            parquetSchema: MessageType? = null): List<DucklakeFileColumnStats> {
+            parquetSchema: MessageType? = null,
+            footerNanCounts: List<List<Long?>>? = null): List<DucklakeFileColumnStats> {
         val physicalLeaves = parquetSchema?.let { primitiveLeaves(it) }.orEmpty()
+        val nanCountsDecoded = DucklakeTrinoApi.supportsParquetStatNanCount || footerNanCounts != null
         return leafTargets.map { target ->
-            val accumulator = StatsAccumulator(target, physicalLeaves.getOrNull(target.parquetColumnIndex))
-            fileMetaData.getRow_groups().forEach(accumulator::add)
+            val accumulator = StatsAccumulator(
+                    target,
+                    physicalLeaves.getOrNull(target.parquetColumnIndex),
+                    nanCountsDecoded)
+            fileMetaData.getRow_groups().orEmpty().forEachIndexed { rgIndex, rowGroup ->
+                val decodedNanCount = footerNanCounts?.getOrNull(rgIndex)?.getOrNull(target.parquetColumnIndex)
+                accumulator.add(rowGroup, decodedNanCount)
+            }
             accumulator.result()
         }
     }
 
     private class StatsAccumulator(
             private val target: LeafStatsTarget,
-            private val physicalLeaf: PrimitiveType?) {
+            private val physicalLeaf: PrimitiveType?,
+            private val nanCountsDecoded: Boolean) {
         private var totalCompressedSize = 0L
         private var totalValueCount = 0L
         private var totalNullCount = 0L
@@ -85,12 +95,15 @@ object DucklakeStatsExtractor {
         private var maxValue: String? = null
         private var hasBounds = false
         private var boundsKnown = true
+        private var anyNanSeen = false
+        private var nanCountKnown = true
 
-        fun add(rowGroup: org.apache.parquet.format.RowGroup) {
-            val columnMeta = rowGroup.columns.getOrNull(target.parquetColumnIndex)?.meta_data
+        fun add(rowGroup: org.apache.parquet.format.RowGroup, decodedNanCount: Long? = null) {
+            val columnMeta = rowGroup.columns?.getOrNull(target.parquetColumnIndex)?.meta_data
             if (columnMeta == null) {
                 countsKnown = false
                 boundsKnown = false
+                nanCountKnown = false
                 return
             }
             totalCompressedSize += columnMeta.total_compressed_size
@@ -99,38 +112,99 @@ object DucklakeStatsExtractor {
                 statistics.null_count
             else
                 null
-            if (nullCount == null) {
+            if (nullCount == null || nullCount < 0 || nullCount > columnMeta.num_values) {
                 countsKnown = false
                 boundsKnown = false
+                nanCountKnown = false
+                return
+            }
+            val valueCount = columnMeta.num_values - nullCount
+            val nanCount = DucklakeTrinoApi.parquetStatNanCount(statistics) ?: decodedNanCount
+            if (nanCount != null && (nanCount < 0 || nanCount > valueCount)) {
+                countsKnown = false
+                boundsKnown = false
+                nanCountKnown = false
+                return
+            }
+            if (valueCount == 0L && hasAnyStatBounds(statistics)) {
+                countsKnown = false
+                boundsKnown = false
+                nanCountKnown = false
+                return
+            }
+            if (!nanCountsDecoded && isAllNullNonEmptyFloatChunk(columnMeta, statistics, target.leafType)) {
+                // Parquet format 1.17.1 (Trino 483) drops Statistics.nan_count on deserialize when
+                // raw footer bytes were not scanned. Leave both counts unknown as well as
+                // contains_nan = true so neither Trino nor DuckDB prunes IS NOT NULL on a
+                // potentially contradictory zero value_count.
+                countsKnown = false
+                boundsKnown = false
+                nanCountKnown = false
                 return
             }
             totalNullCount += nullCount
-            val valueCount = columnMeta.num_values - nullCount
             totalValueCount += valueCount
+            if (isFloatTrinoType(target.leafType) && valueCount > 0) {
+                recordNanCount(nanCount, valueCount)
+            }
+            if (valueCount == 0L) {
+                return
+            }
             if (!hasMinMax(columnMeta)) {
-                if (valueCount > 0) {
-                    boundsKnown = false
-                }
+                boundsKnown = false
+                return
+            }
+            if (hasInexactBounds(statistics)) {
+                boundsKnown = false
                 return
             }
             mergeBounds(columnMeta, statistics.getMin_value(), statistics.getMax_value())
+        }
+
+        private fun recordNanCount(nanCount: Long?, valueCount: Long) {
+            if (nanCount == null || nanCount < 0 || nanCount > valueCount) {
+                nanCountKnown = false
+                return
+            }
+            if (nanCount > 0) {
+                anyNanSeen = true
+            }
         }
 
         private fun mergeBounds(
                 columnMeta: org.apache.parquet.format.ColumnMetaData,
                 minBytes: ByteArray,
                 maxBytes: ByteArray) {
-            val physicalType = physicalType(physicalLeaf, columnMeta)
+            val leafType = physicalType(physicalLeaf)
+            val chunkType = if (columnMeta.isSetType) columnMeta.getType() else null
+            if (leafType != null && chunkType != null && leafType != chunkType) {
+                boundsKnown = false
+                return
+            }
+            val physicalType = leafType ?: chunkType
             val timeUnit = temporalUnit(physicalLeaf, target.leafType)
-            val groupMin = convertStatValue(minBytes, target.leafType, physicalType, timeUnit)
-            val groupMax = convertStatValue(maxBytes, target.leafType, physicalType, timeUnit)
+            val unsignedInt = isUnsignedIntLeaf(physicalLeaf)
+            val groupMin = convertStatValue(minBytes, target.leafType, physicalType, timeUnit, unsignedInt)
+            val groupMax = convertStatValue(maxBytes, target.leafType, physicalType, timeUnit, unsignedInt)
             if (groupMin == null || groupMax == null) {
                 boundsKnown = false
                 return
             }
-            val numeric = isNumericTrinoType(target.leafType)
-            minValue = minValue?.let { DucklakeStatTypes.min(it, groupMin, numeric) } ?: groupMin
-            maxValue = maxValue?.let { DucklakeStatTypes.max(it, groupMax, numeric) } ?: groupMax
+            val order = compareBounds(target.leafType, groupMin, groupMax)
+            if (order == null || order > 0) {
+                boundsKnown = false
+                return
+            }
+            val currentMin = minValue
+            val currentMax = maxValue
+            val mergedMin = if (currentMin == null) groupMin else mergeBound(target.leafType, currentMin, groupMin, takeMin = true)
+            val mergedMax = if (currentMax == null) groupMax else mergeBound(target.leafType, currentMax, groupMax, takeMin = false)
+            if (mergedMin == null || mergedMax == null) {
+                boundsKnown = false
+                return
+            }
+            minValue = mergedMin
+            maxValue = mergedMax
             hasBounds = true
         }
 
@@ -141,7 +215,163 @@ object DucklakeStatsExtractor {
                 if (countsKnown) totalNullCount else null,
                 if (boundsKnown && hasBounds) minValue else null,
                 if (boundsKnown && hasBounds) maxValue else null,
-                null) // Parquet footer has no NaN flag; writers that inspect values overwrite it.
+                containsNan())
+
+        /**
+         * DuckDB treats SQL-NULL `contains_nan` on float/double columns as "no NaN" and can prune
+         * `<>` / `>` against finite bounds even when NaN is present. Without scanning data pages,
+         * `false` is emitted only when every non-empty row group explicitly reports `nan_count = 0`
+         * or when zero non-null values exist; otherwise `true` is persisted conservatively.
+         * Non-float columns must keep `null` (DuckDB rejects boolean `contains_nan` on non-floats).
+         */
+        private fun containsNan(): Boolean? {
+            if (!isFloatTrinoType(target.leafType)) {
+                return null
+            }
+            if (anyNanSeen) {
+                return true
+            }
+            if (countsKnown && totalValueCount == 0L) {
+                return false
+            }
+            return !nanCountKnown
+        }
+    }
+
+    /**
+     * Whether Trino's `TupleDomainParquetPredicate` can safely evaluate [targetType] predicates
+     * against the Parquet row-group statistics of [descriptor] at [leafIndex].
+     */
+    internal fun hasSafeRowGroupBounds(
+            fileMetaData: FileMetaData,
+            descriptor: org.apache.parquet.column.ColumnDescriptor,
+            leafIndex: Int,
+            targetType: Type): Boolean =
+        hasSafeRowGroupBounds(
+                fileMetaData,
+                descriptor.primitiveType,
+                leafIndex,
+                targetType,
+                fullyRequired = descriptor.maxDefinitionLevel == 0)
+
+    /**
+     * Whether Trino's `TupleDomainParquetPredicate` can safely evaluate [targetType] predicates
+     * against the Parquet row-group statistics of [leaf] at [leafIndex]. Returns `false` for:
+     *  - unsafe physical-to-target widenings (`FLOAT -> DOUBLE`, where `TupleDomainParquetPredicate`
+     *    casts `Float` bounds to `Double`, and unsigned integer leaves under signed domains),
+     *  - physical-width mismatches on chunks carrying a Parquet Bloom filter (e.g. `INT32 -> BIGINT`,
+     *    where `checkInBloomFilter` hashes 8-byte `BIGINT` values against a 4-byte `INT32` filter),
+     *  - contradictory positive `null_count` on a fully required leaf (`maxDefinitionLevel == 0`),
+     *  - any row group with missing chunk metadata, invalid `null_count`, explicitly inexact bounds
+     *    (`is_*_value_exact = false`), undecodable/`NaN` bounds, or inverted `min > max`.
+     *
+     * Callers omit only that column from the worker Parquet predicate so Trino's residual filter
+     * evaluates the predicate on decoded rows without swallowing I/O or corrupt-page errors.
+     */
+    internal fun hasSafeRowGroupBounds(
+            fileMetaData: FileMetaData,
+            leaf: PrimitiveType,
+            leafIndex: Int,
+            targetType: Type,
+            fullyRequired: Boolean = false): Boolean {
+        if (targetType is DoubleType && leaf.primitiveTypeName == PrimitiveType.PrimitiveTypeName.FLOAT) {
+            return false
+        }
+        if (isUnsignedIntLeaf(leaf)) {
+            return false
+        }
+        val bloomWidthMismatch = hasBloomFilterPhysicalMismatch(leaf, targetType)
+        val leafType = physicalType(leaf)
+        val timeUnit = temporalUnit(leaf, targetType)
+        for (rowGroup in fileMetaData.getRow_groups().orEmpty()) {
+            val columnMeta = rowGroup.columns?.getOrNull(leafIndex)?.meta_data ?: return false
+            if (bloomWidthMismatch && columnMeta.isSetBloom_filter_offset()) {
+                return false
+            }
+            if (fullyRequired && hasPositiveNullCount(columnMeta)) {
+                return false
+            }
+            if (!isRowGroupChunkStatsSafe(columnMeta, leafType, timeUnit, targetType)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun hasPositiveNullCount(columnMeta: org.apache.parquet.format.ColumnMetaData): Boolean =
+        columnMeta.isSetStatistics && columnMeta.statistics.isSetNull_count && columnMeta.statistics.null_count > 0
+
+    internal fun hasAnyStatBounds(statistics: org.apache.parquet.format.Statistics): Boolean {
+        if (statistics.isSetMin_value || statistics.isSetMax_value) {
+            return true
+        }
+        return statistics.isSetMin || statistics.isSetMax
+    }
+
+    private fun isAllNullNonEmptyFloatChunk(
+            columnMeta: org.apache.parquet.format.ColumnMetaData,
+            statistics: org.apache.parquet.format.Statistics,
+            targetType: Type): Boolean =
+        isFloatTrinoType(targetType) &&
+                columnMeta.num_values > 0 &&
+                statistics.isSetNull_count &&
+                statistics.null_count == columnMeta.num_values
+
+    private fun hasBloomFilterPhysicalMismatch(leaf: PrimitiveType, targetType: Type): Boolean = when (targetType) {
+        is BigintType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT64
+        is DoubleType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.DOUBLE
+        is TinyintType, is SmallintType, is IntegerType ->
+            leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT32
+        is RealType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.FLOAT
+        else -> false
+    }
+
+    private fun isRowGroupChunkStatsSafe(
+            columnMeta: org.apache.parquet.format.ColumnMetaData,
+            leafType: org.apache.parquet.format.Type?,
+            timeUnit: TimeUnit?,
+            targetType: Type): Boolean {
+        if (!columnMeta.isSetStatistics) {
+            return true
+        }
+        val statistics = columnMeta.statistics
+        if (statistics.isSetNull_count && (statistics.null_count < 0 || statistics.null_count > columnMeta.num_values)) {
+            return false
+        }
+        val nanCount = DucklakeTrinoApi.parquetStatNanCount(statistics)
+        val maxNanCount = if (statistics.isSetNull_count) columnMeta.num_values - statistics.null_count else columnMeta.num_values
+        if (nanCount != null && (nanCount < 0 || nanCount > maxNanCount)) {
+            return false
+        }
+        if (!DucklakeTrinoApi.supportsParquetStatNanCount &&
+                isAllNullNonEmptyFloatChunk(columnMeta, statistics, targetType)) {
+            return false
+        }
+        if (statistics.isSetNull_count && statistics.null_count == columnMeta.num_values && hasAnyStatBounds(statistics)) {
+            return false
+        }
+        val chunkType = if (columnMeta.isSetType) columnMeta.getType() else null
+        if (leafType != null && chunkType != null && leafType != chunkType) {
+            return false
+        }
+        val bounds = when {
+            hasMinMax(columnMeta) -> {
+                if (hasInexactBounds(statistics)) {
+                    return false
+                }
+                statistics.getMin_value() to statistics.getMax_value()
+            }
+            statistics.isSetMin && statistics.isSetMax -> statistics.getMin() to statistics.getMax()
+            else -> return true
+        }
+        if (targetType is VarbinaryType) {
+            return java.util.Arrays.compareUnsigned(bounds.first, bounds.second) <= 0
+        }
+        val physicalType = leafType ?: chunkType
+        val groupMin = convertStatValue(bounds.first, targetType, physicalType, timeUnit) ?: return false
+        val groupMax = convertStatValue(bounds.second, targetType, physicalType, timeUnit) ?: return false
+        val order = compareBounds(targetType, groupMin, groupMax)
+        return order != null && order <= 0
     }
 
     internal fun convertStatValue(value: ByteArray?, type: Type): String? {
@@ -156,18 +386,20 @@ object DucklakeStatsExtractor {
             value: ByteArray?,
             type: Type,
             physicalType: org.apache.parquet.format.Type?,
-            temporalUnit: TimeUnit?): String? {
+            temporalUnit: TimeUnit?,
+            unsignedInt: Boolean = false): String? {
         if (value == null || value.isEmpty()) {
             return null
         }
         return try {
             when (type) {
-                is DateType -> LocalDate.ofEpochDay(littleEndianInt(value).toLong()).toString()
+                is DateType -> convertDate(value, physicalType)
                 is TimestampType -> convertTimestamp(value, type, physicalType, temporalUnit)
                 is TimestampWithTimeZoneType -> convertTimestampTz(value, physicalType, temporalUnit)
                 is TimeType -> temporalUnit?.let { convertTime(value, physicalType, it) }
-                is DecimalType -> BigDecimal(decodeDecimalUnscaled(value, physicalType), type.scale).toPlainString()
-                else -> convertBasic(value, type)
+                is DecimalType -> decodeDecimalUnscaled(value, physicalType)
+                        ?.let { BigDecimal(it, type.scale).toPlainString() }
+                else -> convertBasic(value, type, physicalType, unsignedInt)
             }
         }
         catch (e: RuntimeException) {
@@ -175,17 +407,75 @@ object DucklakeStatsExtractor {
         }
     }
 
-    private fun convertBasic(value: ByteArray, type: Type): String? = when {
-        type is BooleanType -> if (value[0].toInt() != 0) "true" else "false"
-        type is TinyintType || type is SmallintType || type is IntegerType -> littleEndianInt(value).toString()
-        type is BigintType -> littleEndianLong(value).toString()
-        type is RealType -> littleEndianFloat(value).takeUnless { it.isNaN() }?.toString()
-        type is DoubleType -> littleEndianDouble(value).takeUnless { it.isNaN() }?.toString()
-        type is VarcharType -> String(value, Charsets.UTF_8)
-        type is UuidType -> if (value.size == UUID_BYTES) uuidText(value) else null
-        type is VarbinaryType -> null
+    private fun convertBasic(
+            value: ByteArray,
+            type: Type,
+            physicalType: org.apache.parquet.format.Type?,
+            unsignedInt: Boolean): String? = when (type) {
+        is BooleanType -> convertBoolean(value, physicalType)
+        is TinyintType, is SmallintType, is IntegerType -> convertInt32(value, physicalType, unsignedInt)
+        is BigintType -> convertBigint(value, physicalType, unsignedInt)
+        is RealType -> convertReal(value, physicalType)
+        is DoubleType -> convertDouble(value, physicalType)
+        is VarcharType -> String(value, Charsets.UTF_8)
+        is UuidType -> if (value.size == UUID_BYTES) uuidText(value) else null
+        is VarbinaryType -> null
         else -> null
     }
+
+    private fun convertBoolean(value: ByteArray, physicalType: org.apache.parquet.format.Type?): String? {
+        if (physicalType != null && physicalType != org.apache.parquet.format.Type.BOOLEAN) {
+            return null
+        }
+        return if (value.size == 1) (if (value[0].toInt() != 0) "true" else "false") else null
+    }
+
+    private fun convertDate(value: ByteArray, physicalType: org.apache.parquet.format.Type?): String? {
+        if (physicalType != null && physicalType != org.apache.parquet.format.Type.INT32) {
+            return null
+        }
+        return littleEndianIntOrNull(value)?.let { LocalDate.ofEpochDay(it.toLong()).toString() }
+    }
+
+    private fun convertInt32(
+            value: ByteArray,
+            physicalType: org.apache.parquet.format.Type?,
+            unsignedInt: Boolean): String? {
+        if (unsignedInt || (physicalType != null && physicalType != org.apache.parquet.format.Type.INT32)) {
+            return null
+        }
+        return littleEndianIntOrNull(value)?.toString()
+    }
+
+    private fun convertBigint(
+            value: ByteArray,
+            physicalType: org.apache.parquet.format.Type?,
+            unsignedInt: Boolean): String? {
+        if (unsignedInt) {
+            return null
+        }
+        return when (physicalType) {
+            org.apache.parquet.format.Type.INT32 -> littleEndianIntOrNull(value)?.toLong()?.toString()
+            org.apache.parquet.format.Type.INT64, null -> littleEndianLongOrNull(value)?.toString()
+            else -> null
+        }
+    }
+
+    private fun convertReal(value: ByteArray, physicalType: org.apache.parquet.format.Type?): String? {
+        if (physicalType != null && physicalType != org.apache.parquet.format.Type.FLOAT) {
+            return null
+        }
+        return littleEndianFloatOrNull(value)?.takeUnless { it.isNaN() }?.toString()
+    }
+
+    private fun convertDouble(value: ByteArray, physicalType: org.apache.parquet.format.Type?): String? =
+        when (physicalType) {
+            org.apache.parquet.format.Type.FLOAT ->
+                littleEndianFloatOrNull(value)?.takeUnless { it.isNaN() }?.toDouble()?.toString()
+            org.apache.parquet.format.Type.DOUBLE, null ->
+                littleEndianDoubleOrNull(value)?.takeUnless { it.isNaN() }?.toString()
+            else -> null
+        }
 
     private fun convertTimestamp(
             value: ByteArray,
@@ -195,7 +485,8 @@ object DucklakeStatsExtractor {
         if (physicalType == org.apache.parquet.format.Type.INT96) {
             return null
         }
-        val instant = timestampInstant(littleEndianLong(value), unit ?: inferredTimestampUnit(type))
+        val raw = littleEndianLongOrNull(value) ?: return null
+        val instant = timestampInstant(raw, unit ?: inferredTimestampUnit(type))
         return formatTimestamp(LocalDateTime.ofInstant(instant, ZoneOffset.UTC))
     }
 
@@ -206,17 +497,18 @@ object DucklakeStatsExtractor {
         if (physicalType == org.apache.parquet.format.Type.INT96) {
             return null
         }
-        val instant = timestampInstant(littleEndianLong(value), unit ?: TimeUnit.MICROS)
+        val raw = littleEndianLongOrNull(value) ?: return null
+        val instant = timestampInstant(raw, unit ?: TimeUnit.MICROS)
         return formatTimestamp(LocalDateTime.ofInstant(instant, ZoneOffset.UTC)) + "+00"
     }
 
     /** DuckDB `Time::ToString`: mandatory seconds, trimmed fraction. */
     private fun convertTime(value: ByteArray, physicalType: org.apache.parquet.format.Type?, unit: TimeUnit): String? {
         val units = when (physicalType) {
-            org.apache.parquet.format.Type.INT32 -> littleEndianInt(value).toLong()
-            org.apache.parquet.format.Type.INT64 -> littleEndianLong(value)
-            else -> return null
-        }
+            org.apache.parquet.format.Type.INT32 -> littleEndianIntOrNull(value)?.toLong()
+            org.apache.parquet.format.Type.INT64 -> littleEndianLongOrNull(value)
+            else -> null
+        } ?: return null
         val nanosPerUnit = when (unit) {
             TimeUnit.MILLIS -> 1_000_000L
             TimeUnit.MICROS -> 1_000L
@@ -233,17 +525,17 @@ object DucklakeStatsExtractor {
         return UUID(buffer.getLong(), buffer.getLong()).toString()
     }
 
-    private fun littleEndianInt(value: ByteArray): Int =
-        ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getInt()
+    private fun littleEndianIntOrNull(value: ByteArray): Int? =
+        if (value.size == Int.SIZE_BYTES) ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getInt() else null
 
-    private fun littleEndianLong(value: ByteArray): Long =
-        ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getLong()
+    private fun littleEndianLongOrNull(value: ByteArray): Long? =
+        if (value.size == Long.SIZE_BYTES) ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getLong() else null
 
-    private fun littleEndianFloat(value: ByteArray): Float =
-        ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getFloat()
+    private fun littleEndianFloatOrNull(value: ByteArray): Float? =
+        if (value.size == Float.SIZE_BYTES) ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getFloat() else null
 
-    private fun littleEndianDouble(value: ByteArray): Double =
-        ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getDouble()
+    private fun littleEndianDoubleOrNull(value: ByteArray): Double? =
+        if (value.size == Double.SIZE_BYTES) ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getDouble() else null
 
     /**
      * Parquet stores DECIMAL statistics in different byte orders depending on the
@@ -253,18 +545,18 @@ object DucklakeStatsExtractor {
      * big-endian (`new BigInteger(byte[])`) silently corrupts min/max for
      * low-precision decimals.
      */
-    private fun decodeDecimalUnscaled(value: ByteArray, physicalType: org.apache.parquet.format.Type?): BigInteger {
+    private fun decodeDecimalUnscaled(value: ByteArray, physicalType: org.apache.parquet.format.Type?): BigInteger? {
         if (physicalType == org.apache.parquet.format.Type.INT32) {
-            return BigInteger.valueOf(ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getInt().toLong())
+            return littleEndianIntOrNull(value)?.let { BigInteger.valueOf(it.toLong()) }
         }
         if (physicalType == org.apache.parquet.format.Type.INT64) {
-            return BigInteger.valueOf(ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getLong())
+            return littleEndianLongOrNull(value)?.let { BigInteger.valueOf(it) }
         }
         // FIXED_LEN_BYTE_ARRAY / BINARY (and the unknown/test path): big-endian two's complement.
         return BigInteger(value)
     }
 
-    private fun primitiveLeaves(schema: MessageType): List<PrimitiveType> {
+    internal fun primitiveLeaves(schema: MessageType): List<PrimitiveType> {
         val leaves = mutableListOf<PrimitiveType>()
         fun visit(type: org.apache.parquet.schema.Type) {
             if (type.isPrimitive) {
@@ -278,22 +570,27 @@ object DucklakeStatsExtractor {
         return leaves
     }
 
-    private fun physicalType(
-            leaf: PrimitiveType?,
-            columnMeta: org.apache.parquet.format.ColumnMetaData?): org.apache.parquet.format.Type? {
-        if (leaf != null) {
-            return when (leaf.primitiveTypeName) {
-                PrimitiveType.PrimitiveTypeName.BINARY -> org.apache.parquet.format.Type.BYTE_ARRAY
-                else -> runCatching { org.apache.parquet.format.Type.valueOf(leaf.primitiveTypeName.name) }.getOrNull()
-            }
+    internal fun physicalType(leaf: PrimitiveType?): org.apache.parquet.format.Type? {
+        if (leaf == null) {
+            return null
         }
-        return if (columnMeta?.isSetType == true) columnMeta.getType() else null
+        return when (leaf.primitiveTypeName) {
+            PrimitiveType.PrimitiveTypeName.BINARY -> org.apache.parquet.format.Type.BYTE_ARRAY
+            else -> runCatching { org.apache.parquet.format.Type.valueOf(leaf.primitiveTypeName.name) }.getOrNull()
+        }
     }
+
+    private fun isUnsignedIntLeaf(leaf: PrimitiveType?): Boolean =
+        (leaf?.logicalTypeAnnotation as? IntLogicalTypeAnnotation)?.isSigned == false
 
     private fun hasMinMax(columnMeta: org.apache.parquet.format.ColumnMetaData): Boolean =
         columnMeta.isSetStatistics &&
                 columnMeta.statistics.isSetMin_value &&
                 columnMeta.statistics.isSetMax_value
+
+    private fun hasInexactBounds(statistics: org.apache.parquet.format.Statistics): Boolean =
+        (statistics.isSetIs_min_value_exact() && !statistics.isIs_min_value_exact()) ||
+                (statistics.isSetIs_max_value_exact() && !statistics.isIs_max_value_exact())
 
     private fun temporalUnit(leaf: PrimitiveType?, type: Type): TimeUnit? =
         when (val annotation = leaf?.logicalTypeAnnotation) {
@@ -334,6 +631,55 @@ object DucklakeStatsExtractor {
     }
 
     private const val UUID_BYTES = 16
+
+    private fun compareBounds(type: Type, left: String, right: String): Int? = when (type) {
+        is RealType, is DoubleType -> compareFloatBounds(left, right)
+        is TinyintType, is SmallintType, is IntegerType, is BigintType, is DecimalType ->
+            runCatching { BigDecimal(left).compareTo(BigDecimal(right)) }.getOrNull()
+        is BooleanType -> (left == "true").compareTo(right == "true")
+        is DateType -> DucklakeStatTypes.compareOrNull(left, right, "date")
+        is TimeType -> DucklakeStatTypes.compareOrNull(left, right, "time")
+        is TimestampType -> DucklakeStatTypes.compareOrNull(left, right, "timestamp")
+        is TimestampWithTimeZoneType -> DucklakeStatTypes.compareOrNull(left, right, "timestamptz")
+        is VarcharType, is UuidType -> DucklakeStatTypes.compare(left, right, numeric = false)
+        else -> null
+    }
+
+    private fun compareFloatBounds(left: String, right: String): Int? {
+        val a = left.toDoubleOrNull() ?: return null
+        val b = right.toDoubleOrNull() ?: return null
+        if (a.isNaN() || b.isNaN()) {
+            return null
+        }
+        return if (a == b) 0 else a.compareTo(b)
+    }
+
+    private fun mergeBound(type: Type, current: String, incoming: String, takeMin: Boolean): String? =
+        when (type) {
+            is RealType, is DoubleType -> mergeFloatBound(current, incoming, takeMin)
+            else -> {
+                val numeric = isNumericTrinoType(type)
+                if (takeMin) DucklakeStatTypes.min(current, incoming, numeric)
+                else DucklakeStatTypes.max(current, incoming, numeric)
+            }
+        }
+
+    /**
+     * Compares IEEE-754 float/double stat text numerically instead of falling back to lexical
+     * order for non-finite values (`"-Infinity"` sorts after `"-1.0"` lexically).
+     */
+    private fun mergeFloatBound(current: String, incoming: String, takeMin: Boolean): String? {
+        val left = current.toDoubleOrNull() ?: return null
+        val right = incoming.toDoubleOrNull() ?: return null
+        if (left.isNaN() || right.isNaN()) {
+            return null
+        }
+        val cmp = left.compareTo(right)
+        return if (takeMin) (if (cmp <= 0) current else incoming) else (if (cmp >= 0) current else incoming)
+    }
+
+    private fun isFloatTrinoType(type: Type): Boolean =
+        type is RealType || type is DoubleType
 
     private fun isNumericTrinoType(type: Type): Boolean {
         return type is TinyintType

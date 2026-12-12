@@ -47,6 +47,7 @@ import io.trino.spi.type.ArrayType
 import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.VarcharType.VARCHAR
 import java.io.IOException
+import java.util.Locale
 import java.util.Optional
 import java.util.OptionalLong
 
@@ -209,7 +210,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     parquetReaderOptions,
                     memoryContext,
                     fileFormatDataSourceStats)
-            val (parquetMetadata: ParquetMetadata, footerSize: Long) = readFooter(dataSource)
+            val (parquetMetadata: ParquetMetadata, footerSize: Long, footerNanCounts: List<List<Long?>>?) = readFooter(dataSource)
             val fileMetadata: FileMetadata = parquetMetadata.fileMetaData
 
             val mapper = DucklakeAddFilesNameMapper(
@@ -221,14 +222,17 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     "$schemaName.$tableName")
             val result: DucklakeAddFilesNameMapper.Result = mapColumns(mapper, fileMetadata, allColumns, topLevelColumns)
 
-            // Convert the trimmed Trino-side ParquetMetadata to the legacy
-            // org.apache.parquet.format.FileMetaData thrift shape that our extractor
-            // consumes. (The extractor walks RowGroup.columns positionally and decodes
-            // min/max bytes against the leaf's Trino target type.)
-            val thriftMetadata: org.apache.parquet.format.FileMetaData = toThriftFileMetaData(parquetMetadata)
+            // Use the raw Thrift FileMetaData directly instead of ParquetMetadata.blocks:
+            // getBlocks() eagerly decodes column statistics via ParquetMetadataConverter /
+            // BytesUtils, which throws on truncated bounds (<4/8 bytes) and silently truncates
+            // oversized bounds (>4/8 bytes). Validate fixed-width footer statistics atomically
+            // before commit so unreadable/corrupt footers are refused cleanly.
+            val thriftMetadata: org.apache.parquet.format.FileMetaData = parquetMetadata.parquetMetadata
+            val dataEnd = fileSize - footerSize - POST_SCRIPT_SIZE
+            validateFooterStatistics(thriftMetadata, fileMetadata.schema, dataEnd, filePath, footerNanCounts)
 
             val stats: List<DucklakeFileColumnStats> = DucklakeStatsExtractor.extractStats(
-                    thriftMetadata, result.leafStatsTargets, fileMetadata.schema)
+                    thriftMetadata, result.leafStatsTargets, fileMetadata.schema, footerNanCounts)
 
             val recordCount = aggregateRecordCount(thriftMetadata)
 
@@ -247,6 +251,9 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     result.nameMap)
         }
         catch (e: IOException) {
+            throw TrinoException(INVALID_PROCEDURE_ARGUMENT, "Failed to read parquet footer: $filePath", e)
+        }
+        catch (e: org.apache.parquet.ParquetRuntimeException) {
             throw TrinoException(INVALID_PROCEDURE_ARGUMENT, "Failed to read parquet footer: $filePath", e)
         }
         finally {
@@ -279,14 +286,21 @@ class DucklakeAddFilesProcedure @Inject constructor(
      * the single-shot prefetch wrapper (which falls through to the delegate if the footer is
      * larger than this read), saving an object-store round trip per file.
      */
+    private data class FooterReadResult(
+            val parquetMetadata: ParquetMetadata,
+            val footerSize: Long,
+            val nanCounts: List<List<Long?>>?)
+
     @Throws(IOException::class)
-    private fun readFooter(dataSource: ParquetDataSource): Pair<ParquetMetadata, Long> {
+    private fun readFooter(dataSource: ParquetDataSource): FooterReadResult {
         val tailReadSize = minOf(dataSource.estimatedSize, parquetReaderOptions.footerReadSize.toBytes())
         var footerSize = 0L
+        var prefetchedTail: io.airlift.slice.Slice? = null
         var footerSource: ParquetDataSource = dataSource
         if (tailReadSize >= POST_SCRIPT_SIZE) {
             val tail: io.airlift.slice.Slice = dataSource.readTail(tailReadSize.toInt())
             footerSize = footerLengthFromPostScript(tail)
+            prefetchedTail = tail
             footerSource = FooterPrefetchingParquetDataSource.wrapWithPrefetchedTail(dataSource, tail)
         }
 
@@ -295,7 +309,30 @@ class DucklakeAddFilesProcedure @Inject constructor(
                 parquetReaderOptions,
                 Optional.empty(),
                 Optional.empty())
-        return parquetMetadata to footerSize
+        val nanCounts = if (!DucklakeTrinoApi.supportsParquetStatNanCount && footerSize > 0) {
+            val footerBytes = extractRawFooterBytes(dataSource, prefetchedTail, footerSize)
+            DucklakeTrinoApi.readFooterNanCounts(footerBytes)
+        }
+        else {
+            null
+        }
+        return FooterReadResult(parquetMetadata, footerSize, nanCounts)
+    }
+
+    @Throws(IOException::class)
+    private fun extractRawFooterBytes(
+            dataSource: ParquetDataSource,
+            prefetchedTail: io.airlift.slice.Slice?,
+            footerSize: Long): ByteArray {
+        val totalTailNeeded = footerSize + POST_SCRIPT_SIZE
+        val tail = if (prefetchedTail != null && prefetchedTail.length().toLong() >= totalTailNeeded) {
+            prefetchedTail
+        }
+        else {
+            dataSource.readTail(Math.toIntExact(totalTailNeeded))
+        }
+        val footerLength = Math.toIntExact(footerSize)
+        return tail.getBytes(tail.length() - POST_SCRIPT_SIZE - footerLength, footerLength)
     }
 
     private fun mapColumns(
@@ -378,8 +415,9 @@ class DucklakeAddFilesProcedure @Inject constructor(
         private fun aggregateRecordCount(thriftMetadata: org.apache.parquet.format.FileMetaData): Long =
             thriftMetadata.getNum_rows()
 
-        // Post-script size: 4-byte LE FileMetaData length + 4-byte magic. Mirrors Trino's
-        // MetadataReader.POST_SCRIPT_SIZE.
+        // Leading 4-byte "PAR1" magic and trailing 8-byte post-script (4-byte LE FileMetaData length
+        // + 4-byte magic). Mirrors Trino's MetadataReader.MAGIC / POST_SCRIPT_SIZE.
+        private const val MAGIC_SIZE: Long = 4L
         private const val POST_SCRIPT_SIZE: Int = 8
 
         /**
@@ -469,63 +507,319 @@ class DucklakeAddFilesProcedure @Inject constructor(
             return out
         }
 
+        private const val INT96_BYTES: Int = 12
+
         /**
-         * Adapter from Trino's [ParquetMetadata] to the legacy thrift
-         * [org.apache.parquet.format.FileMetaData] consumed by
-         * [DucklakeStatsExtractor]. Trino's view exposes the per-row-group block
-         * metadata but the existing extractor needs the thrift form; this rebuilds the
-         * pieces the extractor actually reads (row_groups[].columns[].meta_data with
-         * statistics) and leaves unused fields default-initialized.
+         * Refuses Parquet files whose footer has malformed fixed-width statistics or mismatched
+         * column chunk metadata before `add_files` commits any catalog state. Trino's Parquet
+         * reader decodes row-group statistics eagerly via `BytesUtils`, which fails on short
+         * bounds and silently truncates oversized bounds.
          */
-        @Throws(IOException::class)
-        private fun toThriftFileMetaData(metadata: ParquetMetadata): org.apache.parquet.format.FileMetaData {
-            val thrift = org.apache.parquet.format.FileMetaData()
-            var numRows: Long = 0
-            val rowGroups: MutableList<org.apache.parquet.format.RowGroup> = mutableListOf()
-            for (block in metadata.blocks) {
-                val rg = org.apache.parquet.format.RowGroup()
-                rg.setNum_rows(block.rowCount())
-                rg.setColumns(block.columns().map { column -> toThriftColumnChunk(column) })
-                rowGroups.add(rg)
-                numRows += block.rowCount()
+        private fun validateFooterStatistics(
+                thriftMetadata: org.apache.parquet.format.FileMetaData,
+                parquetSchema: org.apache.parquet.schema.MessageType,
+                dataEnd: Long,
+                filePath: String,
+                footerNanCounts: List<List<Long?>>?) {
+            if (dataEnd < MAGIC_SIZE) {
+                malformedFooter(
+                        "Malformed parquet footer in '$filePath': invalid data region end=$dataEnd")
             }
-            thrift.setRow_groups(rowGroups)
-            thrift.setNum_rows(numRows)
-            return thrift
+            if (!thriftMetadata.isSetNum_rows() || thriftMetadata.getNum_rows() < 0) {
+                malformedFooter(
+                        "Malformed parquet footer in '$filePath': invalid file num_rows=${thriftMetadata.getNum_rows()}")
+            }
+            val descriptors = parquetSchema.columns
+            var rowGroupRowsSum = 0L
+            for ((rgIndex, rowGroup) in thriftMetadata.getRow_groups().orEmpty().withIndex()) {
+                if (!rowGroup.isSetNum_rows() || rowGroup.getNum_rows() < 0) {
+                    malformedFooter(
+                            "Malformed parquet footer in '$filePath': row group $rgIndex has invalid " +
+                                    "num_rows=${rowGroup.getNum_rows()}")
+                }
+                rowGroupRowsSum = try {
+                    Math.addExact(rowGroupRowsSum, rowGroup.getNum_rows())
+                }
+                catch (_: ArithmeticException) {
+                    malformedFooter("Malformed parquet footer in '$filePath': row-group num_rows sum overflows Long")
+                }
+                val columns = rowGroup.columns
+                    ?: malformedFooter("Malformed parquet footer in '$filePath': row group $rgIndex is missing columns")
+                if (columns.isEmpty()) {
+                    malformedFooter("Malformed parquet footer in '$filePath': row group $rgIndex has no column chunks")
+                }
+                if (columns.size != descriptors.size) {
+                    malformedFooter(
+                            "Malformed parquet footer in '$filePath': row group $rgIndex has ${columns.size} " +
+                                    "columns, expected ${descriptors.size}")
+                }
+                val rowGroupFilePath = columns.firstOrNull()?.getFile_path()
+                for ((colIndex, chunk) in columns.withIndex()) {
+                    val location = "in '$filePath' (row group $rgIndex column $colIndex)"
+                    if (chunk.getFile_path() != rowGroupFilePath) {
+                        malformedFooter(
+                                "Malformed parquet footer $location: all column chunks of the same row group " +
+                                        "must be in the same file (expected $rowGroupFilePath, got ${chunk.getFile_path()})")
+                    }
+                    if (chunk.isSetCrypto_metadata() || chunk.isSetEncrypted_column_metadata()) {
+                        malformedFooter(
+                                "Malformed parquet footer $location: encrypted column chunks are not supported " +
+                                        "without a decryption context")
+                    }
+                    val meta = chunk.takeIf { it.isSetMeta_data() }?.meta_data
+                        ?: malformedFooter("Malformed parquet footer $location: missing column chunk metadata")
+                    validateColumnChunkOffsets(chunk, meta, rowGroup.getNum_rows(), dataEnd, location)
+                    val decodedNanCount = footerNanCounts?.getOrNull(rgIndex)?.getOrNull(colIndex)
+                    validateColumnChunkStats(descriptors[colIndex], meta, rowGroup.getNum_rows(), decodedNanCount, location)
+                }
+            }
+            if (rowGroupRowsSum != thriftMetadata.getNum_rows()) {
+                malformedFooter(
+                        "Malformed parquet footer in '$filePath': num_rows=${thriftMetadata.getNum_rows()} " +
+                                "does not match row-group sum $rowGroupRowsSum")
+            }
         }
 
-        private fun toThriftColumnChunk(column: io.trino.parquet.metadata.ColumnChunkMetadata): org.apache.parquet.format.ColumnChunk {
-            val chunk = org.apache.parquet.format.ColumnChunk()
-            val meta = org.apache.parquet.format.ColumnMetaData()
-            meta.setType(toThriftPhysicalType(column.primitiveType.primitiveTypeName))
-            meta.setNum_values(column.valueCount)
-            meta.setTotal_compressed_size(column.totalSize)
-            val nativeStats: org.apache.parquet.column.statistics.Statistics<*>? = column.statistics
-            if (nativeStats != null) {
-                meta.setStatistics(toThriftStatistics(nativeStats))
+        private fun validateColumnChunkOffsets(
+                chunk: org.apache.parquet.format.ColumnChunk,
+                meta: org.apache.parquet.format.ColumnMetaData,
+                rowGroupNumRows: Long,
+                dataEnd: Long,
+                location: String) {
+            if (!meta.isSetNum_values() || meta.num_values < 0) {
+                malformedFooter("Malformed parquet footer $location: invalid num_values=${meta.num_values}")
             }
-            chunk.setMeta_data(meta)
-            return chunk
+            if (!meta.isSetTotal_uncompressed_size() || meta.total_uncompressed_size < 0) {
+                malformedFooter(
+                        "Malformed parquet footer $location: invalid total_uncompressed_size=${meta.total_uncompressed_size}")
+            }
+            if (!meta.isSetTotal_compressed_size() || meta.total_compressed_size < 0) {
+                malformedFooter(
+                        "Malformed parquet footer $location: invalid total_compressed_size=${meta.total_compressed_size}")
+            }
+            val compressedSize = meta.total_compressed_size
+            if (rowGroupNumRows > 0 && compressedSize == 0L) {
+                malformedFooter(
+                        "Malformed parquet footer $location: non-empty row group ($rowGroupNumRows rows) has zero compressed size")
+            }
+            if (!meta.isSetData_page_offset() || meta.data_page_offset < 0) {
+                malformedFooter("Malformed parquet footer $location: invalid data_page_offset=${meta.data_page_offset}")
+            }
+            val dataPageOffset = meta.data_page_offset
+            val dictPageOffset = if (meta.isSetDictionary_page_offset()) meta.dictionary_page_offset else 0L
+            if (dictPageOffset < 0) {
+                malformedFooter("Malformed parquet footer $location: invalid dictionary_page_offset=$dictPageOffset")
+            }
+            if (dictPageOffset > 0 && dictPageOffset !in MAGIC_SIZE until dataEnd) {
+                malformedFooter(
+                        "Malformed parquet footer $location: dictionary_page_offset=$dictPageOffset out of range [$MAGIC_SIZE, $dataEnd)")
+            }
+            val isEmptyChunk = rowGroupNumRows == 0L && meta.num_values == 0L
+            if (isEmptyChunk && dataPageOffset == 0L) {
+                // PyArrow writes 0-row / 0-value dictionary-encoded chunks with data_page_offset = 0,
+                // dictionary_page_offset >= 4, and total_compressed_size covering the dictionary page.
+                if (dictPageOffset > 0L) {
+                    validateBoundedRange(dictPageOffset, compressedSize, dataEnd, "dictionary_page", location)
+                }
+                else if (compressedSize > 0L) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: empty chunk has $compressedSize bytes " +
+                                    "with zero data_page_offset and dictionary_page_offset")
+                }
+            }
+            else {
+                val hasChunkBytes = !isEmptyChunk || compressedSize > 0L
+                if (hasChunkBytes && dataPageOffset !in MAGIC_SIZE until dataEnd) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: data_page_offset=$dataPageOffset out of range [$MAGIC_SIZE, $dataEnd)")
+                }
+                if (!hasChunkBytes && dataPageOffset > dataEnd) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: data_page_offset=$dataPageOffset exceeds data region end=$dataEnd")
+                }
+                val startingPos = if (dictPageOffset > 0 && dictPageOffset < dataPageOffset) dictPageOffset else dataPageOffset
+                val chunkEnd = try {
+                    Math.addExact(startingPos, compressedSize)
+                }
+                catch (_: ArithmeticException) {
+                    malformedFooter("Malformed parquet footer $location: chunk range overflows Long")
+                }
+                if (chunkEnd > dataEnd) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: chunk range [$startingPos, $chunkEnd) exceeds data region end=$dataEnd")
+                }
+                if (hasChunkBytes && dataPageOffset >= chunkEnd) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: data_page_offset=$dataPageOffset falls outside chunk range [$startingPos, $chunkEnd)")
+                }
+            }
+            validateOptionalChunkRanges(chunk, meta, dataEnd, location)
         }
 
-        private fun toThriftStatistics(nativeStats: org.apache.parquet.column.statistics.Statistics<*>): org.apache.parquet.format.Statistics {
-            val statistics = org.apache.parquet.format.Statistics()
-            if (!nativeStats.isEmpty) {
-                nativeStats.minBytes?.let { statistics.setMin_value(it) }
-                nativeStats.maxBytes?.let { statistics.setMax_value(it) }
+        private fun validateOptionalChunkRanges(
+                chunk: org.apache.parquet.format.ColumnChunk,
+                meta: org.apache.parquet.format.ColumnMetaData,
+                dataEnd: Long,
+                location: String) {
+            if (meta.isSetIndex_page_offset()) {
+                val offset = meta.index_page_offset
+                if (offset < 0) {
+                    malformedFooter("Malformed parquet footer $location: invalid index_page_offset=$offset")
+                }
+                if (offset > 0 && offset !in MAGIC_SIZE until dataEnd) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: index_page_offset=$offset out of range [$MAGIC_SIZE, $dataEnd)")
+                }
             }
-            if (nativeStats.numNulls >= 0) {
-                statistics.setNull_count(nativeStats.numNulls)
+            if (meta.isSetBloom_filter_length() && meta.bloom_filter_length < 0) {
+                malformedFooter(
+                        "Malformed parquet footer $location: invalid bloom_filter_length=${meta.bloom_filter_length}")
             }
-            return statistics
+            if (meta.isSetBloom_filter_offset()) {
+                val offset = meta.bloom_filter_offset
+                if (offset < 0) {
+                    malformedFooter("Malformed parquet footer $location: invalid bloom_filter_offset=$offset")
+                }
+                if (offset > 0) {
+                    val length = if (meta.isSetBloom_filter_length()) meta.bloom_filter_length.toLong() else 0L
+                    validateBoundedRange(offset, length, dataEnd, "bloom_filter", location)
+                }
+            }
+            if (chunk.isSetColumn_index_length() && chunk.column_index_length < 0) {
+                malformedFooter(
+                        "Malformed parquet footer $location: invalid column_index_length=${chunk.column_index_length}")
+            }
+            if (chunk.isSetColumn_index_offset()) {
+                val length = if (chunk.isSetColumn_index_length()) chunk.column_index_length.toLong() else 0L
+                validateBoundedRange(chunk.column_index_offset, length, dataEnd, "column_index", location)
+            }
+            if (chunk.isSetOffset_index_length() && chunk.offset_index_length < 0) {
+                malformedFooter(
+                        "Malformed parquet footer $location: invalid offset_index_length=${chunk.offset_index_length}")
+            }
+            if (chunk.isSetOffset_index_offset()) {
+                val length = if (chunk.isSetOffset_index_length()) chunk.offset_index_length.toLong() else 0L
+                validateBoundedRange(chunk.offset_index_offset, length, dataEnd, "offset_index", location)
+            }
         }
 
-        private fun toThriftPhysicalType(
-                type: org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName): org.apache.parquet.format.Type =
-            when (type) {
-                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY ->
-                    org.apache.parquet.format.Type.BYTE_ARRAY
-                else -> org.apache.parquet.format.Type.valueOf(type.name)
+        private fun validateBoundedRange(
+                offset: Long,
+                length: Long,
+                dataEnd: Long,
+                label: String,
+                location: String) {
+            if (offset < MAGIC_SIZE || offset >= dataEnd) {
+                malformedFooter(
+                        "Malformed parquet footer $location: ${label}_offset=$offset out of range [$MAGIC_SIZE, $dataEnd)")
             }
+            val rangeEnd = try {
+                Math.addExact(offset, length)
+            }
+            catch (_: ArithmeticException) {
+                malformedFooter("Malformed parquet footer $location: $label range overflows Long")
+            }
+            if (rangeEnd > dataEnd) {
+                malformedFooter(
+                        "Malformed parquet footer $location: $label range [$offset, $rangeEnd) exceeds data region end=$dataEnd")
+            }
+        }
+
+        private fun validateColumnChunkStats(
+                descriptor: org.apache.parquet.column.ColumnDescriptor,
+                meta: org.apache.parquet.format.ColumnMetaData,
+                rowGroupNumRows: Long,
+                decodedNanCount: Long?,
+                location: String) {
+            val leaf = descriptor.primitiveType
+            val actualPath = if (meta.isSetPath_in_schema()) meta.path_in_schema else null
+            if (!pathsMatch(descriptor.path, actualPath)) {
+                malformedFooter(
+                        "Malformed parquet footer $location: chunk path $actualPath, " +
+                                "expected ${descriptor.path.toList()}")
+            }
+            if (descriptor.maxRepetitionLevel == 0 && meta.num_values != rowGroupNumRows) {
+                malformedFooter(
+                        "Malformed parquet footer $location: non-repeated column has num_values=${meta.num_values}, " +
+                                "expected row group num_rows=$rowGroupNumRows")
+            }
+            val expectedPhysical = DucklakeStatsExtractor.physicalType(leaf)
+            if (meta.isSetType() && expectedPhysical != null && meta.getType() != expectedPhysical) {
+                malformedFooter("Malformed parquet footer $location: chunk type ${meta.getType()}, expected $expectedPhysical")
+            }
+            if (!meta.isSetStatistics()) {
+                return
+            }
+            val stats = meta.statistics
+            if (stats.isSetNull_count() && (stats.null_count < 0 || stats.null_count > meta.num_values)) {
+                malformedFooter(
+                        "Malformed parquet statistics $location: invalid null_count=${stats.null_count} " +
+                                "for num_values=${meta.num_values}")
+            }
+            if (stats.isSetNull_count() && descriptor.maxDefinitionLevel == 0 && stats.null_count > 0) {
+                malformedFooter(
+                        "Malformed parquet statistics $location: required column has non-zero " +
+                                "null_count=${stats.null_count}")
+            }
+            val nanCount = DucklakeTrinoApi.parquetStatNanCount(stats) ?: decodedNanCount
+            val maxNanCount = if (stats.isSetNull_count()) meta.num_values - stats.null_count else meta.num_values
+            if (nanCount != null && (nanCount < 0 || nanCount > maxNanCount)) {
+                malformedFooter(
+                        "Malformed parquet statistics $location: invalid nan_count=$nanCount " +
+                                "for non-null values=$maxNanCount (num_values=${meta.num_values})")
+            }
+            if (stats.isSetNull_count() && stats.null_count == meta.num_values &&
+                    DucklakeStatsExtractor.hasAnyStatBounds(stats)) {
+                malformedFooter(
+                        "Malformed parquet statistics $location: all-null chunk " +
+                                "(null_count=${stats.null_count}, num_values=${meta.num_values}) " +
+                                "must not carry min/max bounds")
+            }
+            val expectedWidth = expectedFixedStatWidth(leaf) ?: return
+            if (stats.isSetMin_value()) {
+                checkStatWidth(stats.getMin_value(), "min_value", expectedWidth, location)
+            }
+            if (stats.isSetMax_value()) {
+                checkStatWidth(stats.getMax_value(), "max_value", expectedWidth, location)
+            }
+            if (stats.isSetMin()) {
+                checkStatWidth(stats.getMin(), "min", expectedWidth, location)
+            }
+            if (stats.isSetMax()) {
+                checkStatWidth(stats.getMax(), "max", expectedWidth, location)
+            }
+        }
+
+        private fun pathsMatch(expectedPath: Array<String>, actualPath: List<String>?): Boolean {
+            if (actualPath == null || actualPath.size != expectedPath.size) {
+                return false
+            }
+            // Match Trino ParquetMetadata.getPath / readParquetSchema normalization (Locale.ENGLISH lowercase).
+            return actualPath.indices.all { actualPath[it].lowercase(Locale.ENGLISH) == expectedPath[it] }
+        }
+
+        private fun checkStatWidth(bytes: ByteArray?, fieldName: String, expectedWidth: Int, location: String) {
+            val actualWidth = bytes?.size ?: 0
+            if (actualWidth != expectedWidth) {
+                malformedFooter(
+                        "Malformed parquet statistics $location: $fieldName has $actualWidth bytes, " +
+                                "expected $expectedWidth")
+            }
+        }
+
+        private fun expectedFixedStatWidth(leaf: org.apache.parquet.schema.PrimitiveType): Int? =
+            when (leaf.primitiveTypeName) {
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BOOLEAN -> 1
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32 -> Int.SIZE_BYTES
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64 -> Long.SIZE_BYTES
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96 -> INT96_BYTES
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FLOAT -> Float.SIZE_BYTES
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.DOUBLE -> Double.SIZE_BYTES
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY,
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY -> null
+            }
+
+        private fun malformedFooter(message: String): Nothing =
+            throw TrinoException(INVALID_PROCEDURE_ARGUMENT, message)
     }
 }

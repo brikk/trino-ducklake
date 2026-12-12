@@ -27,7 +27,14 @@ import io.trino.spi.connector.ConnectorTableHandle
 import io.trino.spi.connector.ConnectorTransactionHandle
 import io.trino.spi.statistics.ComputedStatistics
 import io.trino.spi.type.Type
+import org.apache.parquet.format.Statistics
 import org.apache.parquet.io.ColumnIO
+import shaded.parquet.org.apache.thrift.TException
+import shaded.parquet.org.apache.thrift.protocol.TCompactProtocol
+import shaded.parquet.org.apache.thrift.protocol.TProtocolUtil
+import shaded.parquet.org.apache.thrift.transport.TIOStreamTransport
+import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.util.Optional
 
 /** Compile-time adapters: only the selected server's SPI is present in the plugin. */
@@ -62,4 +69,166 @@ abstract class DucklakePageSourceProviderFactorySpi : ConnectorPageSourceProvide
 internal object DucklakeTrinoApi {
     @Suppress("UnusedParameter") // 484's equivalent helper needs the logical element type.
     fun arrayElementColumn(elementType: Type, column: ColumnIO): ColumnIO = ParquetTypeUtils.getArrayElementColumn(column)
+
+    /** Parquet format 1.17.1 (Trino 483 BOM) does not expose Statistics.nan_count. */
+    const val supportsParquetStatNanCount: Boolean = false
+
+    @Suppress("UnusedParameter", "FunctionOnlyReturningConstant") // 484 reads Statistics.nan_count (1.18+).
+    fun parquetStatNanCount(statistics: Statistics): Long? = null
+
+    private const val THRIFT_STOP: Byte = 0
+    private const val THRIFT_I64: Byte = 10
+    private const val THRIFT_STRUCT: Byte = 12
+    private const val THRIFT_LIST: Byte = 15
+    private const val FILE_METADATA_ROW_GROUPS_FIELD_ID: Short = 4
+    private const val ROW_GROUP_COLUMNS_FIELD_ID: Short = 1
+    private const val COLUMN_CHUNK_META_DATA_FIELD_ID: Short = 3
+    private const val COLUMN_META_DATA_STATISTICS_FIELD_ID: Short = 12
+    private const val STATISTICS_NAN_COUNT_FIELD_ID: Short = 9
+    private const val DEFAULT_THRIFT_MAX_MESSAGE_SIZE: Int = 104_857_600
+
+    /**
+     * Parquet format 1.17.1 drops `Statistics.nan_count` (Thrift field 9) when deserializing
+     * `FileMetaData`. Walk the raw Thrift Compact footer bytes to extract `nan_count` per
+     * `[rowGroupIndex][columnIndex]` so `add_files` validates and extracts Parquet 1.18+
+     * `nan_count` identically to Trino 484.
+     */
+    @Throws(IOException::class)
+    fun readFooterNanCounts(footerBytes: ByteArray): List<List<Long?>>? {
+        try {
+            val transport = TIOStreamTransport(ByteArrayInputStream(footerBytes))
+            transport.configuration.maxMessageSize = maxOf(footerBytes.size, DEFAULT_THRIFT_MAX_MESSAGE_SIZE)
+            transport.updateKnownMessageSize(0L)
+            return readFileMetaDataNanCounts(TCompactProtocol(transport))
+        }
+        catch (e: TException) {
+            throw IOException("Failed to decode parquet footer nan_count metadata", e)
+        }
+    }
+
+    private fun readFileMetaDataNanCounts(protocol: TCompactProtocol): List<List<Long?>> {
+        var rowGroups: List<List<Long?>> = emptyList()
+        protocol.readStructBegin()
+        while (true) {
+            val field = protocol.readFieldBegin()
+            if (field.type == THRIFT_STOP) {
+                break
+            }
+            if (field.id == FILE_METADATA_ROW_GROUPS_FIELD_ID && field.type == THRIFT_LIST) {
+                rowGroups = readRowGroupsNanCounts(protocol)
+            }
+            else {
+                TProtocolUtil.skip(protocol, field.type)
+            }
+            protocol.readFieldEnd()
+        }
+        protocol.readStructEnd()
+        return rowGroups
+    }
+
+    private fun readRowGroupsNanCounts(protocol: TCompactProtocol): List<List<Long?>> {
+        val list = protocol.readListBegin()
+        val result = if (list.elemType == THRIFT_STRUCT) {
+            List(list.size) { readRowGroupNanCounts(protocol) }
+        }
+        else {
+            repeat(list.size) { TProtocolUtil.skip(protocol, list.elemType) }
+            emptyList()
+        }
+        protocol.readListEnd()
+        return result
+    }
+
+    private fun readRowGroupNanCounts(protocol: TCompactProtocol): List<Long?> {
+        var columns: List<Long?> = emptyList()
+        protocol.readStructBegin()
+        while (true) {
+            val field = protocol.readFieldBegin()
+            if (field.type == THRIFT_STOP) {
+                break
+            }
+            if (field.id == ROW_GROUP_COLUMNS_FIELD_ID && field.type == THRIFT_LIST) {
+                columns = readColumnsNanCounts(protocol)
+            }
+            else {
+                TProtocolUtil.skip(protocol, field.type)
+            }
+            protocol.readFieldEnd()
+        }
+        protocol.readStructEnd()
+        return columns
+    }
+
+    private fun readColumnsNanCounts(protocol: TCompactProtocol): List<Long?> {
+        val list = protocol.readListBegin()
+        val result = if (list.elemType == THRIFT_STRUCT) {
+            List(list.size) { readColumnChunkNanCount(protocol) }
+        }
+        else {
+            repeat(list.size) { TProtocolUtil.skip(protocol, list.elemType) }
+            emptyList()
+        }
+        protocol.readListEnd()
+        return result
+    }
+
+    private fun readColumnChunkNanCount(protocol: TCompactProtocol): Long? {
+        var nanCount: Long? = null
+        protocol.readStructBegin()
+        while (true) {
+            val field = protocol.readFieldBegin()
+            if (field.type == THRIFT_STOP) {
+                break
+            }
+            if (field.id == COLUMN_CHUNK_META_DATA_FIELD_ID && field.type == THRIFT_STRUCT) {
+                nanCount = readColumnMetaDataNanCount(protocol)
+            }
+            else {
+                TProtocolUtil.skip(protocol, field.type)
+            }
+            protocol.readFieldEnd()
+        }
+        protocol.readStructEnd()
+        return nanCount
+    }
+
+    private fun readColumnMetaDataNanCount(protocol: TCompactProtocol): Long? {
+        var nanCount: Long? = null
+        protocol.readStructBegin()
+        while (true) {
+            val field = protocol.readFieldBegin()
+            if (field.type == THRIFT_STOP) {
+                break
+            }
+            if (field.id == COLUMN_META_DATA_STATISTICS_FIELD_ID && field.type == THRIFT_STRUCT) {
+                nanCount = readStatisticsNanCount(protocol)
+            }
+            else {
+                TProtocolUtil.skip(protocol, field.type)
+            }
+            protocol.readFieldEnd()
+        }
+        protocol.readStructEnd()
+        return nanCount
+    }
+
+    private fun readStatisticsNanCount(protocol: TCompactProtocol): Long? {
+        var nanCount: Long? = null
+        protocol.readStructBegin()
+        while (true) {
+            val field = protocol.readFieldBegin()
+            if (field.type == THRIFT_STOP) {
+                break
+            }
+            if (field.id == STATISTICS_NAN_COUNT_FIELD_ID && field.type == THRIFT_I64) {
+                nanCount = protocol.readI64()
+            }
+            else {
+                TProtocolUtil.skip(protocol, field.type)
+            }
+            protocol.readFieldEnd()
+        }
+        protocol.readStructEnd()
+        return nanCount
+    }
 }

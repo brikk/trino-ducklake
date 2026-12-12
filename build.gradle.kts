@@ -24,8 +24,9 @@ require(r07CatalogCandidate == null || r07CatalogCandidate in setOf("", catalogV
 }
 kotlin.sourceSets.main { kotlin.srcDir("trino-$trinoVersion/src") }
 kotlin.sourceSets.test { kotlin.srcDir("trino-$trinoVersion/test") }
+val connectorVersion = "0.5.4"
 // <trino-version>-<our-release>: never label a 484 build as compatible with 483.
-version = "$trinoVersion-0.5.4" + if (r07CatalogCandidate != null) "-r07" else ""
+version = "$trinoVersion-$connectorVersion" + if (r07CatalogCandidate != null) "-r07" else ""
 
 // Idiomatic-Kotlin quality gate (detekt 2.0 runs on the JDK 25 daemon; jvmTarget is read
 // from the Kotlin compilerOptions). Custom src/test layout, so point detekt at it explicitly.
@@ -107,6 +108,36 @@ val verifyR07Candidate by tasks.registering {
     description = "Checks experimental planning selection and attests its released catalog artifacts."
     dependsOn(verifyCatalogRelease)
     doFirst { check(r07CatalogCandidate != null) { "Set -Pr07CatalogCandidate to select experimental planning" } }
+}
+val verifyReleaseTag by tasks.registering {
+    group = "verification"
+    description = "Verifies that -PreleaseTag=v<version> agrees with this build's Trino target and connector version."
+    val releaseTag = providers.gradleProperty("releaseTag")
+    val expectedConnectorVersion = connectorVersion
+    val expectedTrinoVersion = trinoVersion
+    val actualProjectVersion = project.version.toString()
+    val experimentalCandidate = r07CatalogCandidate
+    doLast {
+        val tag = releaseTag.orNull
+        check(!tag.isNullOrEmpty()) {
+            "Set -PreleaseTag=v<version> to verify release tag/version agreement"
+        }
+        check(experimentalCandidate == null) {
+            "Refusing release verification with -Pr07CatalogCandidate enabled (version $actualProjectVersion)"
+        }
+        check(tag.startsWith("v") && tag.length > 1 && !tag.any { it.isWhitespace() || it == '/' }) {
+            "Release tag '$tag' must be a bare v<version> tag (expected v$expectedConnectorVersion)"
+        }
+        val expectedTag = "v$expectedConnectorVersion"
+        check(tag == expectedTag) {
+            "Release tag '$tag' does not match build connector version '$expectedConnectorVersion' (expected $expectedTag)"
+        }
+        val expectedProjectVersion = "$expectedTrinoVersion-${tag.removePrefix("v")}"
+        check(actualProjectVersion == expectedProjectVersion) {
+            "Project version '$actualProjectVersion' does not match release tag '$tag' for Trino $expectedTrinoVersion (expected $expectedProjectVersion)"
+        }
+        println("RELEASE TAG OK $tag -> $actualProjectVersion")
+    }
 }
 if (r07CatalogCandidate != null) {
     kotlin.sourceSets.test { kotlin.srcDir("qualification/src") }

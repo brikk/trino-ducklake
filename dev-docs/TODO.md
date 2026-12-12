@@ -26,6 +26,12 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Values, history and transactions
 
+- [ ] Q-01 (December review): a session or catalog read pin can bind mutation planning to
+  historical state. Test evolved layouts and replaced names across DML, DDL and views;
+  preserve pinned reads without publishing stale definitions or targeting another object.
+- [ ] [A-01](REVIEW-quality-2026-12-11-astra.md): a view or column comment copies the
+  entire definition before the catalog write transaction. Barrier-test concurrent replacement
+  without a pin. Preserve unrelated SQL and tags or report a conflict.
 - [ ] RV-07: `rewrite_data_files` builds column handles without `initialDefault`, so files from
   before `ADD COLUMN ... DEFAULT` are rewritten with NULL. Pass the default; add a cross-engine
   test with files from before and after the ADD.
@@ -75,6 +81,14 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
   (`DECIMAL(10,2)` unscaled `12345` imported as `DECIMAL(12,4)` gives `1.2345`).
 - [ ] RV-20c: BCE and five-digit-year temporal bounds compare lexically. Add a test; compare
   chronologically.
+- [ ] Q-06: `add_files` decodes INT32/FLOAT bounds at the widened BIGINT/DOUBLE width.
+  Recover bounds from the physical leaf, preserving counts and conservative unknowns.
+- [ ] S-01: identity followed by bucket on the same column admits all its transforms to
+  pruning. DuckDB UTINYINT 1 hashes to bucket 3 of 8, the widened value to 4. Check both
+  orders against real files and keep matching rows independent of catalog stats.
+- [ ] S-02: identity timestamp formatting writes year of era without an era (year 0000
+  becomes 0001). Verify BCE text in both engines, including zoned values and old files;
+  equality must not exclude a matching file. Separate from RV-20c.
 - [ ] RV-21a-c: bucket partitions hash microseconds for every timestamp precision and the
   widened signed value of unsigned types; DuckLake hashes the stored
   representation (`ducklake_murmur3.cpp`). Match per storage type and verify against DuckDB.
@@ -154,6 +168,17 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Risks to reproduce before fixing
 
+- [ ] [A-02](REVIEW-quality-2026-12-11-astra.md): verify CREATE OR REPLACE and DROP against
+  hidden DuckDB views. Preserve listed but undecodable Trino variants' intended drop behavior.
+- [ ] [A-03](REVIEW-quality-2026-12-11-astra.md): feed descriptors can contain duplicate
+  `snapshot_id`, `rowid` or `change_type` names but the handle map keeps only the last.
+  Test analysis, planning, named and positional projections.
+- [ ] Q-08: compare 1.0 `table_insertions` with upstream for same-snapshot partial deletes.
+  Verify actual 1.1 physical reads against the final estimate; limit checks are stateless.
+- [ ] Q-07: exercise malformed list quotes, boolean text, decimal precision overflow and
+  nested MAP key identity through supported inline paths. Preserve valid NULL and empty values.
+- [ ] Q-05: verify absolute local paths, `file:/` and `file://` through actual read, write
+  and maintenance filesystem dispatch; check object keys before changing join semantics.
 - [ ] trino-parquet lowercases file schema names, so a Parquet file with two columns that differ
   only in case (`A`, `a`) resolves both catalog names to one child. Reproduce with a DuckDB
   `add_files` of such a file and refuse ambiguous names instead of binding one.

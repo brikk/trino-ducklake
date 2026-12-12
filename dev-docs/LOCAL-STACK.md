@@ -13,19 +13,22 @@ From the repository root, with JDK 25 and Docker/Podman Compose available:
 ```sh
 ./gradlew pluginAssemble -PtrinoVersion=483
 cd compose
-PLUGIN_VERSION=483-0.5.4 TRINO_VERSION=483 DUCKDB_VERSION=1.5.6 docker compose config
+PLUGIN_VERSION=483-0.5.4 TRINO_VERSION=483 DUCKDB_VERSION=2.0.1 docker compose config
 # After checking the rendered configuration and required checkout paths:
-PLUGIN_VERSION=483-0.5.4 TRINO_VERSION=483 DUCKDB_VERSION=1.5.6 docker compose up -d
+PLUGIN_VERSION=483-0.5.4 TRINO_VERSION=483 DUCKDB_VERSION=2.0.1 docker compose up -d
 ```
 
-Use 484 in both the build target and container/plugin values for that target. These
-overrides matter: the checked-in `.env` contains older `PLUGIN_VERSION` and native
-producer defaults. `PLUGIN_VERSION` must equal the actual assembled directory name,
-not simply the server version. Do not silently select candidate artifacts.
+Use 484 in both the build target and container/plugin values for that target. Check
+`compose/.env` before starting (`DUCKDB_VERSION=2.0.1` is the default); `PLUGIN_VERSION`
+must equal the actual assembled directory name, not simply the server version. Do not
+silently select candidate artifacts.
 
 The stack includes PostgreSQL, MinIO, a bucket initializer, native DuckDB bootstrap,
-Quack and Trino. Bootstrap initializes PostgreSQL metadata and optional TPC-H tables.
-Health checks/container startup do not establish connector read/write correctness.
+Quack and Trino. Bootstrap (`compose/bootstrap/init_ducklake.py`, shared with Doris)
+initializes/attaches PostgreSQL metadata with `DUCKLAKE_VERSION '1.0', AUTOMATIC_MIGRATION FALSE`
+and verifies that the stored `ducklake_metadata` version is `1.0` so DuckDB 2.0.1 cannot
+default-create or auto-migrate the catalog to 1.1. Health checks/container startup do not
+establish connector read/write correctness.
 
 ## Access
 

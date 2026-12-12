@@ -729,10 +729,11 @@ class DucklakeAddFilesProcedure @Inject constructor(
                                 "null_count=${stats.null_count}")
             }
             val nanCount = DucklakeTrinoApi.parquetStatNanCount(stats)
-            if (nanCount != null && (nanCount < 0 || nanCount > meta.num_values)) {
+            val maxNanCount = if (stats.isSetNull_count()) meta.num_values - stats.null_count else meta.num_values
+            if (nanCount != null && (nanCount < 0 || nanCount > maxNanCount)) {
                 malformedFooter(
                         "Malformed parquet statistics $location: invalid nan_count=$nanCount " +
-                                "for num_values=${meta.num_values}")
+                                "for non-null values=$maxNanCount (num_values=${meta.num_values})")
             }
             val expectedWidth = expectedFixedStatWidth(leaf) ?: return
             if (stats.isSetMin_value()) {

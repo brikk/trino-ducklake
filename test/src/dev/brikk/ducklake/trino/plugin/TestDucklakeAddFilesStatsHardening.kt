@@ -758,13 +758,13 @@ internal fun queryStoredStats(
     }
 }
 
-private data class CatalogCounts(
+internal data class CatalogCounts(
         val snapshotCount: Long,
         val dataFileCount: Long,
         val columnStatsCount: Long,
         val columnMappingCount: Long)
 
-private fun queryCatalogCounts(
+internal fun queryCatalogCounts(
         isolated: DucklakeCatalogGenerator.IsolatedCatalog,
         tableName: String): CatalogCounts {
     DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { connection ->
@@ -939,6 +939,31 @@ internal fun writeInt64Parquet(
 
 internal fun writeRequiredInt64Parquet(path: Path, values: List<Long>): Path =
     writeInt64Parquet(path, "v", values, required = true)
+
+internal fun writeOptionalDoubleParquet(path: Path, columnName: String, values: List<Double>): Path {
+    val absolute = path.toAbsolutePath()
+    val schema = Types.buildMessage()
+            .addField(Types.optional(PrimitiveTypeName.DOUBLE).named(columnName))
+            .named("root")
+    val blockBuilder = DOUBLE.createBlockBuilder(null, values.size)
+    for (v in values) {
+        DOUBLE.writeDouble(blockBuilder, v)
+    }
+    Files.newOutputStream(absolute).use { out ->
+        ParquetWriter(
+                out,
+                schema,
+                mapOf(listOf(columnName) to DOUBLE),
+                ParquetWriterOptions.builder().build(),
+                CompressionCodec.UNCOMPRESSED,
+                "test",
+                Optional.empty(),
+                Optional.empty()).use { writer ->
+            writer.write(Page(blockBuilder.build()))
+        }
+    }
+    return absolute
+}
 
 private fun writeInt32ParquetWithBloomFilter(path: Path, values: IntRange): Path {
     val absolute = path.toAbsolutePath()

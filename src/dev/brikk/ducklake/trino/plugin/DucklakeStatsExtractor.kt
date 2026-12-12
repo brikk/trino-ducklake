@@ -110,6 +110,13 @@ object DucklakeStatsExtractor {
                 return
             }
             val valueCount = columnMeta.num_values - nullCount
+            val nanCount = DucklakeTrinoApi.parquetStatNanCount(statistics)
+            if (nanCount != null && (nanCount < 0 || nanCount > valueCount)) {
+                countsKnown = false
+                boundsKnown = false
+                nanCountKnown = false
+                return
+            }
             if (valueCount == 0L && hasAnyStatBounds(statistics)) {
                 countsKnown = false
                 boundsKnown = false
@@ -302,6 +309,11 @@ object DucklakeStatsExtractor {
         }
         val statistics = columnMeta.statistics
         if (statistics.isSetNull_count && (statistics.null_count < 0 || statistics.null_count > columnMeta.num_values)) {
+            return false
+        }
+        val nanCount = DucklakeTrinoApi.parquetStatNanCount(statistics)
+        val maxNanCount = if (statistics.isSetNull_count) columnMeta.num_values - statistics.null_count else columnMeta.num_values
+        if (nanCount != null && (nanCount < 0 || nanCount > maxNanCount)) {
             return false
         }
         if (statistics.isSetNull_count && statistics.null_count == columnMeta.num_values && hasAnyStatBounds(statistics)) {

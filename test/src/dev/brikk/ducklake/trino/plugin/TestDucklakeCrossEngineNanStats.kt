@@ -13,10 +13,25 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
+import io.trino.spi.type.DoubleType.DOUBLE
+import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
+import org.apache.parquet.format.ColumnChunk
+import org.apache.parquet.format.ColumnMetaData
+import org.apache.parquet.format.CompressionCodec
+import org.apache.parquet.format.Encoding
+import org.apache.parquet.format.FileMetaData
+import org.apache.parquet.format.RowGroup
+import org.apache.parquet.format.SchemaElement
+import org.apache.parquet.format.Statistics
+import org.apache.parquet.format.Type as ParquetType
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
+import org.apache.parquet.schema.Types
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
+import java.nio.file.Files
 import java.sql.DriverManager
 
 /**
@@ -104,6 +119,121 @@ internal class TestDucklakeCrossEngineNanStats : AbstractDucklakeCrossEngineTest
         finally {
             tryDropTable("test_schema.nan_trino")
         }
+    }
+
+    @Test
+    fun nanCountExceedingNonNullValuesInvalidatesStatsAndMarksPushdownUnsafe() {
+        val optionalDoubleSchema = Types.buildMessage()
+                .addField(Types.optional(PrimitiveTypeName.DOUBLE).named("v"))
+                .named("root")
+        val descriptor = optionalDoubleSchema.columns.single()
+
+        val contradictory = doubleChunkFile(numValues = 1L, nullCount = 1L, nanCount = 1L)
+        val validOneNullOneNan = doubleChunkFile(numValues = 2L, nullCount = 1L, nanCount = 1L)
+        val validAllNullZeroNan = doubleChunkFile(numValues = 1L, nullCount = 1L, nanCount = 0L)
+
+        val validOneNullStats = DucklakeStatsExtractor.extractStats(
+                validOneNullOneNan, listOf(LeafStatsTarget(1L, DOUBLE, 0)), optionalDoubleSchema).single()
+        assertThat(validOneNullStats.valueCount).isEqualTo(1L)
+        assertThat(validOneNullStats.nullCount).isEqualTo(1L)
+        assertThat(validOneNullStats.containsNan).isTrue()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(validOneNullOneNan, descriptor, 0, DOUBLE)).isTrue()
+
+        val validAllNullStats = DucklakeStatsExtractor.extractStats(
+                validAllNullZeroNan, listOf(LeafStatsTarget(1L, DOUBLE, 0)), optionalDoubleSchema).single()
+        assertThat(validAllNullStats.valueCount).isEqualTo(0L)
+        assertThat(validAllNullStats.nullCount).isEqualTo(1L)
+        assertThat(validAllNullStats.containsNan).isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(validAllNullZeroNan, descriptor, 0, DOUBLE)).isTrue()
+
+        if (DucklakeTrinoApi.supportsParquetStatNanCount) {
+            val badStats = DucklakeStatsExtractor.extractStats(
+                    contradictory, listOf(LeafStatsTarget(1L, DOUBLE, 0)), optionalDoubleSchema).single()
+            assertThat(badStats.valueCount).isNull()
+            assertThat(badStats.nullCount).isNull()
+            assertThat(badStats.minValue).isNull()
+            assertThat(badStats.maxValue).isNull()
+            assertThat(badStats.containsNan).isTrue()
+            assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(contradictory, descriptor, 0, DOUBLE)).isFalse()
+        }
+    }
+
+    @Test
+    fun nanCountExceedingNonNullValuesIsRejectedAtImportAndSafeOnWorkerRead() {
+        val dir = getIsolatedCatalog().dataDir.parent.resolve("nan_exceeds_non_null")
+        Files.createDirectories(dir)
+        val validNan = writeOptionalDoubleParquet(dir.resolve("valid_nan.parquet"), "c", listOf(Double.NaN))
+        val badNan = rewriteFooter(validNan, dir.resolve("bad_nan_all_null.parquet")) { metadata ->
+            val stats = metadata.row_groups[0].columns[0].meta_data.statistics
+            stats.unsetMin_value()
+            stats.unsetMax_value()
+            stats.unsetMin()
+            stats.unsetMax()
+            stats.setNull_count(1L)
+            ParquetStatNanCountTestSupport.setNanCount(stats, 1L)
+        }
+
+        val table = "test_schema.nan_exceeds_non_null"
+        computeActual("CREATE TABLE $table (c DOUBLE)")
+        try {
+            if (DucklakeTrinoApi.supportsParquetStatNanCount) {
+                val before = queryCatalogCounts(getIsolatedCatalog(), "nan_exceeds_non_null")
+                assertTrinoExceptionThrownBy {
+                    computeActual(
+                            "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                                    "table_name => 'nan_exceeds_non_null', " +
+                                    "files => ARRAY['$validNan', '$badNan'])")
+                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                assertThat(queryCatalogCounts(getIsolatedCatalog(), "nan_exceeds_non_null")).isEqualTo(before)
+            }
+
+            // Register a clean NaN file (null_count = 0, nan_count = 1, no bounds), then rewrite its footer
+            // in place to null_count = 1, nan_count = 1 (identical Thrift compact varint length).
+            val registeredCopy = rewriteFooter(validNan, dir.resolve("registered_nan.parquet")) { metadata ->
+                val stats = metadata.row_groups[0].columns[0].meta_data.statistics
+                stats.unsetMin_value()
+                stats.unsetMax_value()
+                stats.unsetMin()
+                stats.unsetMax()
+                stats.setNull_count(0L)
+                ParquetStatNanCountTestSupport.setNanCount(stats, 1L)
+            }
+            computeActual(
+                    "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                            "table_name => 'nan_exceeds_non_null', " +
+                            "files => ARRAY['$registeredCopy'])")
+            if (DucklakeTrinoApi.supportsParquetStatNanCount) {
+                val originalSize = Files.size(registeredCopy)
+                rewriteFooter(registeredCopy, registeredCopy) { metadata ->
+                    metadata.row_groups[0].columns[0].meta_data.statistics.setNull_count(1L)
+                }
+                assertThat(Files.size(registeredCopy)).isEqualTo(originalSize)
+            }
+
+            assertThat(scalarLong("SELECT count(*) FROM $table WHERE c IS NOT NULL")).isEqualTo(1L)
+            assertThat(scalarLong("SELECT count(*) FROM $table WHERE is_nan(c)")).isEqualTo(1L)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    private fun doubleChunkFile(numValues: Long, nullCount: Long, nanCount: Long): FileMetaData {
+        val stats = Statistics().setNull_count(nullCount)
+        ParquetStatNanCountTestSupport.setNanCount(stats, nanCount)
+        val meta = ColumnMetaData()
+                .setType(ParquetType.DOUBLE)
+                .setEncodings(listOf(Encoding.PLAIN))
+                .setPath_in_schema(listOf("v"))
+                .setCodec(CompressionCodec.UNCOMPRESSED)
+                .setNum_values(numValues)
+                .setTotal_uncompressed_size(0L)
+                .setTotal_compressed_size(0L)
+                .setData_page_offset(0L)
+                .setStatistics(stats)
+        val chunk = ColumnChunk().setFile_offset(0L).setMeta_data(meta)
+        val rg = RowGroup(listOf(chunk), 0L, numValues)
+        return FileMetaData(1, listOf(SchemaElement("root")), numValues, listOf(rg))
     }
 
     private fun scalarLong(sql: String): Long =

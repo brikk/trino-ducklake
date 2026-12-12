@@ -16,6 +16,7 @@ package dev.brikk.ducklake.trino.plugin
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
+import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
@@ -172,12 +173,12 @@ class TestDucklakeRewriteSafetyAndBounds : AbstractDucklakeCrossEngineTest() {
             // Cap = 2 on 14 untrusted files across 6 partitions must bound historical era lookups
             // to the selected group/versions rather than querying all 14 snapshots, and compact
             // exactly 2 files (14 -> 13).
-            val (colQueries1, specQueries1) = runRewriteCountingHistoricalQueries(multiPartName, maxCompactedFiles = 2L)
+            val stats1 = runRewriteCountingHistoricalQueries(multiPartName, maxCompactedFiles = 2L)
             assertFileCount(multiPartTable, 13)
-            assertThat(colQueries1)
+            assertThat(stats1.historicalColumnQueries)
                     .`as`("historical getTableColumns calls bounded under max_compacted_files=2")
                     .isLessThanOrEqualTo(2)
-            assertThat(specQueries1)
+            assertThat(stats1.historicalSpecQueries)
                     .`as`("no historical getPartitionSpecs calls needed for active spec")
                     .isZero()
             assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$multiPartTable WHERE c2 = CAST(0.1::FLOAT AS DOUBLE)", 3L)
@@ -186,12 +187,12 @@ class TestDucklakeRewriteSafetyAndBounds : AbstractDucklakeCrossEngineTest() {
 
             // Cap = 3 on 3 FLOAT "0.1" + 2 DOUBLE "0.1" must compact exactly 3 files from the
             // FLOAT era (5 -> 3) while keeping both DOUBLE files separate and bounding era queries.
-            val (colQueries2, specQueries2) = runRewriteCountingHistoricalQueries(exactCap3Name, maxCompactedFiles = 3L)
+            val stats2 = runRewriteCountingHistoricalQueries(exactCap3Name, maxCompactedFiles = 3L)
             assertFileCount(exactCap3Table, 3)
-            assertThat(colQueries2)
+            assertThat(stats2.historicalColumnQueries)
                     .`as`("historical getTableColumns calls bounded by touched column versions")
                     .isLessThanOrEqualTo(2)
-            assertThat(specQueries2).isZero()
+            assertThat(stats2.historicalSpecQueries).isZero()
             assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$exactCap3Table WHERE c2 = CAST(0.1::FLOAT AS DOUBLE)", 7L)
             assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$exactCap3Table WHERE c2 = 0.1::DOUBLE", 24L)
         }
@@ -201,7 +202,81 @@ class TestDucklakeRewriteSafetyAndBounds : AbstractDucklakeCrossEngineTest() {
         }
     }
 
-    private fun runRewriteCountingHistoricalQueries(tableName: String, maxCompactedFiles: Long): Pair<Int, Int> {
+    @Test
+    fun allSingletonErasMax2StopsWithinBudgetAndLaterPairWithinBudgetCompacts() {
+        val singletonsName = "all_singleton_eras_max2"
+        val singletonsTable = "test_schema.$singletonsName"
+        val laterPairName = "later_pair_within_budget"
+        val laterPairTable = "test_schema.$laterPairName"
+        try {
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    // 14 files in 1 coarse group (c = 10), each in a distinct column version (0 pairs).
+                    statement.execute("CREATE TABLE ducklake_db.$singletonsTable (c0 INT, v INT)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => '$singletonsName')")
+                    statement.execute("ALTER TABLE ducklake_db.$singletonsTable SET PARTITIONED BY (c0)")
+                    for (i in 1..14) {
+                        statement.execute("INSERT INTO ducklake_db.$singletonsTable VALUES (10, $i)")
+                        statement.execute("ALTER TABLE ducklake_db.$singletonsTable RENAME COLUMN c${i - 1} TO c$i")
+                    }
+
+                    // 3 singleton eras followed by a 2-file pair in era 4, then renamed so all 5 are untrusted.
+                    statement.execute("CREATE TABLE ducklake_db.$laterPairTable (c0 INT, v INT)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => '$laterPairName')")
+                    statement.execute("ALTER TABLE ducklake_db.$laterPairTable SET PARTITIONED BY (c0)")
+                    statement.execute("INSERT INTO ducklake_db.$laterPairTable VALUES (10, 1)")
+                    statement.execute("ALTER TABLE ducklake_db.$laterPairTable RENAME COLUMN c0 TO c1")
+                    statement.execute("INSERT INTO ducklake_db.$laterPairTable VALUES (10, 2)")
+                    statement.execute("ALTER TABLE ducklake_db.$laterPairTable RENAME COLUMN c1 TO c2")
+                    statement.execute("INSERT INTO ducklake_db.$laterPairTable VALUES (10, 4)")
+                    statement.execute("ALTER TABLE ducklake_db.$laterPairTable RENAME COLUMN c2 TO c3")
+                    statement.execute("INSERT INTO ducklake_db.$laterPairTable VALUES (10, 8)")
+                    statement.execute("INSERT INTO ducklake_db.$laterPairTable VALUES (10, 16)")
+                    statement.execute("ALTER TABLE ducklake_db.$laterPairTable RENAME COLUMN c3 TO c4")
+                }
+            }
+            assertFileCount(singletonsTable, 14)
+            assertFileCount(laterPairTable, 5)
+
+            // All-singleton eras with max_compacted_files = 2 must stop at the strict per-call
+            // discovery budget (<= 8 historical queries, never all 14) with zero outputs and zero commits.
+            val singletonStats = runRewriteCountingHistoricalQueries(singletonsName, maxCompactedFiles = 2L)
+            assertThat(singletonStats.historicalColumnQueries)
+                    .`as`("singleton-era discovery capped well below total candidate count 14")
+                    .isLessThanOrEqualTo(8)
+            assertThat(singletonStats.historicalSpecQueries).isZero()
+            assertThat(singletonStats.rewriteCommits).isZero()
+            assertThat(singletonStats.outputFilesCreated).isZero()
+            assertFileCount(singletonsTable, 14)
+            assertThat(computeScalar("SELECT sum(v) FROM $singletonsTable WHERE c14 = 10")).isEqualTo(105L)
+
+            // Valid later pair after 3 singleton eras still discovers and compacts the pair within budget.
+            val laterPairStats = runRewriteCountingHistoricalQueries(laterPairName, maxCompactedFiles = 2L)
+            assertThat(laterPairStats.historicalColumnQueries)
+                    .`as`("later pair discovered within bounded historical query budget")
+                    .isLessThanOrEqualTo(4)
+            assertThat(laterPairStats.historicalSpecQueries).isZero()
+            assertThat(laterPairStats.rewriteCommits).isEqualTo(1)
+            assertThat(laterPairStats.outputFilesCreated).isEqualTo(1)
+            assertFileCount(laterPairTable, 4)
+            assertThat(computeScalar("SELECT sum(v) FROM $laterPairTable WHERE c4 = 10")).isEqualTo(31L)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$laterPairTable WHERE c4 = 10", 31L)
+        }
+        finally {
+            tryDropTable(singletonsTable)
+            tryDropTable(laterPairTable)
+        }
+    }
+
+    private data class RewriteCallStats(
+            val historicalColumnQueries: Int,
+            val historicalSpecQueries: Int,
+            val rewriteCommits: Int,
+            val outputFilesCreated: Int)
+
+    private fun runRewriteCountingHistoricalQueries(tableName: String, maxCompactedFiles: Long): RewriteCallStats {
         val isolated = getIsolatedCatalog()
         val config = DucklakeConfig()
                 .setCatalogDatabaseUrl(isolated.jdbcUrl)
@@ -210,6 +285,8 @@ class TestDucklakeRewriteSafetyAndBounds : AbstractDucklakeCrossEngineTest() {
                 .setDataPath(isolated.dataDir.toAbsolutePath().toString())
         val historicalColumnQueries = AtomicInteger(0)
         val historicalSpecQueries = AtomicInteger(0)
+        val rewriteCommits = AtomicInteger(0)
+        val outputFilesCreated = AtomicInteger(0)
         JdbcDucklakeCatalog(config.toCatalogConfig()).use { realCatalog ->
             val readSnapshot = realCatalog.currentSnapshotId
             val countingCatalog = object : DucklakeCatalog by realCatalog {
@@ -226,6 +303,15 @@ class TestDucklakeRewriteSafetyAndBounds : AbstractDucklakeCrossEngineTest() {
                     }
                     return realCatalog.getPartitionSpecs(tableId, snapshotId)
                 }
+
+                override fun rewriteDataFiles(
+                        tableId: Long,
+                        sourceDataFileIds: Set<Long>,
+                        fragments: List<DucklakeWriteFragment>,
+                        readSnapshotId: Long) {
+                    rewriteCommits.incrementAndGet()
+                    realCatalog.rewriteDataFiles(tableId, sourceDataFileIds, fragments, readSnapshotId)
+                }
             }
             val localFsFactory = LocalFileSystemFactory(Path.of("/"))
             val fsFactory = object : DucklakeFileSystemFactory {
@@ -235,7 +321,8 @@ class TestDucklakeRewriteSafetyAndBounds : AbstractDucklakeCrossEngineTest() {
                         override fun newInputFile(location: Location) = delegate.newInputFile(normalize(location))
                         override fun newInputFile(location: Location, length: Long) =
                             delegate.newInputFile(normalize(location), length)
-                        override fun newOutputFile(location: Location) = delegate.newOutputFile(normalize(location))
+                        override fun newOutputFile(location: Location) =
+                            delegate.newOutputFile(normalize(location)).also { outputFilesCreated.incrementAndGet() }
                         override fun deleteFile(location: Location) = delegate.deleteFile(normalize(location))
                         private fun normalize(location: Location): Location =
                             if (location.scheme().isPresent) location else Location.of("file://$location")
@@ -254,7 +341,11 @@ class TestDucklakeRewriteSafetyAndBounds : AbstractDucklakeCrossEngineTest() {
                     splitManager, pageSourceProviderFactory, NodeVersion.UNKNOWN)
             procedure.rewriteDataFiles(SESSION, "test_schema", tableName, "100MB", "512MB", false, maxCompactedFiles)
         }
-        return historicalColumnQueries.get() to historicalSpecQueries.get()
+        return RewriteCallStats(
+                historicalColumnQueries.get(),
+                historicalSpecQueries.get(),
+                rewriteCommits.get(),
+                outputFilesCreated.get())
     }
 
     private fun currentSnapshotId(): Long {

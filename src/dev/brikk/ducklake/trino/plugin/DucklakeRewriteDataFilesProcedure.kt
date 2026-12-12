@@ -230,8 +230,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
      * BEFORE querying historical column/spec eras. Coarse groups (active spec + stored partition
      * values + metadata validity) are built in-memory with zero extra catalog queries, ordered
      * deterministically by smallest member path, and consumed until the budget is exhausted.
-     * Untrusted partitioned coarse groups are refined lazily by source column era using
-     * interval-cached column lifetimes, stopping as soon as the remaining budget is filled.
+     * Untrusted partitioned coarse groups are refined lazily in O(1) per split (no rescanning of
+     * accumulated eras) under a strict per-call [EraDiscoveryBudget] independent of candidate count.
      */
     private fun selectCappedGroups(
             tableId: Long,
@@ -254,9 +254,9 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
         val orderedCoarse = coarseGroups.entries.sortedBy { entry -> entry.value.minOf { it.dataFilePath } }
         val capped = LinkedHashMap<PartitionGroup, List<DucklakeSplit>>()
-        val bounded = maxFiles > 0L
-        var budget = if (bounded) maxFiles else Long.MAX_VALUE
-        val eraResolver = LazyEraResolver(tableId, activeSpecsById, topLevelColumns)
+        var budget = if (maxFiles > 0L) maxFiles else Long.MAX_VALUE
+        val discoveryBudget = eraDiscoveryBudgetFor(maxFiles)
+        val eraResolver = LazyEraResolver(tableId, activeSpecsById, topLevelColumns, discoveryBudget)
 
         for ((coarse, rawSplits) in orderedCoarse) {
             if (budget < 2L) {
@@ -270,10 +270,15 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 capped[group] = if (take == sortedSplits.size) sortedSplits else sortedSplits.take(take)
                 budget -= take
             }
-            else {
+            else if (!discoveryBudget.exhausted) {
                 budget = selectUntrustedCoarseGroup(
-                        coarse, sortedSplits, candidatesByPath, eraResolver, budget, bounded, capped)
+                        coarse, sortedSplits, candidatesByPath, eraResolver, discoveryBudget, budget, capped)
             }
+        }
+        if (discoveryBudget.exhausted) {
+            log.info("rewrite_data_files: stopped untrusted era discovery after %d probes / %d historical queries " +
+                    "(selected %d group(s))",
+                    discoveryBudget.untrustedProbesUsed, discoveryBudget.historicalQueriesUsed, capped.size)
         }
         return capped
     }
@@ -283,46 +288,86 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             sortedSplits: List<DucklakeSplit>,
             candidatesByPath: Map<String, DucklakeDataFile>,
             eraResolver: LazyEraResolver,
+            discoveryBudget: EraDiscoveryBudget,
             initialBudget: Long,
-            bounded: Boolean,
             out: MutableMap<PartitionGroup, List<DucklakeSplit>>): Long {
-        val byEra = LinkedHashMap<SourceEraKey, MutableList<DucklakeSplit>>()
-        for (split in sortedSplits) {
+        val byEra = HashMap<SourceEraKey, MutableList<DucklakeSplit>>()
+        val admittedEras = LinkedHashSet<SourceEraKey>()
+        var remainingBudget = initialBudget
+        val iterator = sortedSplits.iterator()
+        while (iterator.hasNext() && remainingBudget > 0L && discoveryBudget.tryConsumeProbe()) {
+            val split = iterator.next()
             val file = candidatesByPath[split.dataFilePath]
             if (file != null) {
-                val eraKey = eraResolver.eraKeyOf(file)
-                byEra.getOrPut(eraKey) { mutableListOf() }.add(split)
-                if (bounded && computableSelectedFiles(byEra, initialBudget) >= initialBudget) {
-                    break
+                val eraKey = eraResolver.tryEraKeyOf(file) ?: break
+                val eraSplits = byEra.getOrPut(eraKey) { mutableListOf() }
+                eraSplits.add(split)
+                if (eraSplits.size == 2 && remainingBudget >= 2L) {
+                    admittedEras.add(eraKey)
+                    remainingBudget -= 2L
+                }
+                else if (eraSplits.size > 2 && eraKey in admittedEras && remainingBudget >= 1L) {
+                    remainingBudget -= 1L
                 }
             }
         }
         var budget = initialBudget
-        for ((eraKey, eraSplits) in byEra) {
-            if (eraSplits.size < 2 || budget < 2L) {
-                continue
+        for (eraKey in admittedEras) {
+            val eraSplits = byEra.getValue(eraKey)
+            if (eraSplits.size >= 2 && budget >= 2L) {
+                val take = minOf(budget, eraSplits.size.toLong()).toInt()
+                val group = PartitionGroup(
+                        coarse.sourcePartitionId, coarse.sourcePartitionValues, preservePartitionMetadata = false, eraKey)
+                out[group] = if (take == eraSplits.size) eraSplits else eraSplits.take(take)
+                budget -= take
             }
-            val take = minOf(budget, eraSplits.size.toLong()).toInt()
-            val group = PartitionGroup(
-                    coarse.sourcePartitionId, coarse.sourcePartitionValues, preservePartitionMetadata = false, eraKey)
-            out[group] = if (take == eraSplits.size) eraSplits else eraSplits.take(take)
-            budget -= take
         }
         return budget
     }
 
-    private fun computableSelectedFiles(byEra: Map<SourceEraKey, List<DucklakeSplit>>, budget: Long): Long {
-        var remaining = budget
-        var selected = 0L
-        for (eraSplits in byEra.values) {
-            if (eraSplits.size < 2 || remaining < 2L) {
-                continue
-            }
-            val take = minOf(remaining, eraSplits.size.toLong())
-            selected += take
-            remaining -= take
+    private fun eraDiscoveryBudgetFor(maxFiles: Long): EraDiscoveryBudget {
+        val maxQueries = if (maxFiles > 0L) {
+            minOf(MAX_ERA_CATALOG_QUERIES_PER_CALL, maxOf(MIN_ERA_CATALOG_QUERIES, maxFiles * ERA_QUERIES_PER_CAP_FILE))
         }
-        return selected
+        else {
+            MAX_ERA_CATALOG_QUERIES_PER_CALL
+        }
+        val maxProbes = if (maxFiles > 0L) {
+            minOf(MAX_UNTRUSTED_FILE_PROBES_PER_CALL, maxOf(MIN_UNTRUSTED_FILE_PROBES, maxFiles * UNTRUSTED_PROBES_PER_CAP_FILE))
+        }
+        else {
+            MAX_UNTRUSTED_FILE_PROBES_PER_CALL
+        }
+        return EraDiscoveryBudget(maxQueries, maxProbes)
+    }
+
+    private class EraDiscoveryBudget(
+            private val maxHistoricalQueries: Long,
+            private val maxUntrustedProbes: Long) {
+        var historicalQueriesUsed: Long = 0L
+            private set
+        var untrustedProbesUsed: Long = 0L
+            private set
+        var exhausted: Boolean = false
+            private set
+
+        fun tryConsumeProbe(): Boolean {
+            if (exhausted || untrustedProbesUsed >= maxUntrustedProbes) {
+                exhausted = true
+                return false
+            }
+            untrustedProbesUsed++
+            return true
+        }
+
+        fun tryConsumeHistoricalQuery(): Boolean {
+            if (exhausted || historicalQueriesUsed >= maxHistoricalQueries) {
+                exhausted = true
+                return false
+            }
+            historicalQueriesUsed++
+            return true
+        }
     }
 
     /** Parquet data files below [threshold]; partial mode also requires clean, non-partial sources. */
@@ -355,13 +400,15 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
     /**
      * Lazily resolves partition-column schema eras using `[beginSnapshot, endSnapshot)` column
-     * lifetime intervals and immutable `partition_id -> DucklakePartitionSpec` mappings, so files
-     * sharing a column version or retired spec reuse cached metadata without per-file queries.
+     * lifetime intervals and immutable `partition_id -> DucklakePartitionSpec` mappings under a
+     * strict per-call [EraDiscoveryBudget], so files sharing a column version or retired spec
+     * reuse cached metadata and singleton-era scans terminate strictly within budget.
      */
     private inner class LazyEraResolver(
             private val tableId: Long,
             activeSpecsById: Map<Long, DucklakePartitionSpec>,
-            currentTopLevelColumns: List<DucklakeColumn>) {
+            currentTopLevelColumns: List<DucklakeColumn>,
+            private val budget: EraDiscoveryBudget) {
         private val specsById = HashMap<Long, DucklakePartitionSpec>(activeSpecsById)
         private val queriedSpecSnapshots = mutableSetOf<Long>()
         private val columnVersionsById = mutableMapOf<Long, MutableList<DucklakeColumn>>()
@@ -371,18 +418,24 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             recordColumns(currentTopLevelColumns)
         }
 
-        fun eraKeyOf(file: DucklakeDataFile): SourceEraKey {
+        /** Returns the source era key for [file], or `null` when [budget] is exhausted. */
+        fun tryEraKeyOf(file: DucklakeDataFile): SourceEraKey? {
             val partitionId = file.partitionId ?: return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
             val spec = resolveSpec(partitionId, file.beginSnapshot)
-                    ?: return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
-            if (spec.fields.isEmpty()) {
+            if (budget.exhausted) {
+                return null
+            }
+            if (spec == null || spec.fields.isEmpty()) {
                 return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
             }
             val orderedFields = spec.fields.sortedBy { it.partitionKeyIndex }
-            val versionsAtBegin = partitionColumnVersionsAt(file.beginSnapshot, orderedFields)
+            val versionsAtBegin = partitionColumnVersionsAt(file.beginSnapshot, orderedFields) ?: return null
             val partialMax = file.partialMax
-            if (partialMax != null && partitionColumnVersionsAt(partialMax, orderedFields) != versionsAtBegin) {
-                return SourceEraKey.ByFileSnapshot(file.beginSnapshot, partialMax)
+            if (partialMax != null) {
+                val versionsAtMax = partitionColumnVersionsAt(partialMax, orderedFields) ?: return null
+                if (versionsAtMax != versionsAtBegin) {
+                    return SourceEraKey.ByFileSnapshot(file.beginSnapshot, partialMax)
+                }
             }
             return SourceEraKey.ByPartitionColumns(versionsAtBegin)
         }
@@ -390,6 +443,9 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         private fun resolveSpec(partitionId: Long, beginSnapshot: Long): DucklakePartitionSpec? {
             specsById[partitionId]?.let { return it }
             if (queriedSpecSnapshots.add(beginSnapshot)) {
+                if (!budget.tryConsumeHistoricalQuery()) {
+                    return null
+                }
                 for (spec in catalog.getPartitionSpecs(tableId, beginSnapshot)) {
                     specsById.putIfAbsent(spec.partitionId, spec)
                 }
@@ -399,9 +455,12 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
         private fun partitionColumnVersionsAt(
                 snapshotId: Long,
-                orderedFields: List<DucklakePartitionField>): List<Triple<Long, Long?, String?>> {
+                orderedFields: List<DucklakePartitionField>): List<Triple<Long, Long?, String?>>? {
             val missingAny = orderedFields.any { field -> cachedColumnAt(field.columnId, snapshotId) == null }
             if (missingAny && queriedColumnSnapshots.add(snapshotId)) {
+                if (!budget.tryConsumeHistoricalQuery()) {
+                    return null
+                }
                 recordColumns(catalog.getTableColumns(tableId, snapshotId))
             }
             return orderedFields.map { field ->
@@ -703,5 +762,11 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         private val log: Logger = Logger.get(DucklakeRewriteDataFilesProcedure::class.java)
         private const val FORMAT_PARQUET: String = "parquet"
         private const val SPLIT_BATCH_SIZE: Int = 1000
+        private const val MIN_ERA_CATALOG_QUERIES: Long = 8L
+        private const val ERA_QUERIES_PER_CAP_FILE: Long = 4L
+        private const val MAX_ERA_CATALOG_QUERIES_PER_CALL: Long = 64L
+        private const val MIN_UNTRUSTED_FILE_PROBES: Long = 16L
+        private const val UNTRUSTED_PROBES_PER_CAP_FILE: Long = 8L
+        private const val MAX_UNTRUSTED_FILE_PROBES_PER_CALL: Long = 1024L
     }
 }

@@ -209,7 +209,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         }
         if (reclaimSourcesImmediately) {
             validatePartialRewriteSchemaCompatibility(
-                    tableId, snapshotId, groups, allCatalogColumns, candidatesByPath, selection.discoveryBudget)
+                    tableId, snapshotId, groups, allCatalogColumns, candidatesByPath,
+                    eraDiscoveryBudgetFor(maxCompactedFiles))
         }
 
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
@@ -627,8 +628,9 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
      * retiring any source whenever a selected source file's schema at `begin_snapshot` differs from
      * the current schema (column promotion, rename, add/drop, or nested field evolution). Uses the
      * catalog's monotonic `schema_version` as an O(1) fast path for unchanged tables, and otherwise
-     * verifies distinct source snapshots against [discoveryBudget] so dropped columns are still
-     * detected without unbounded per-file catalog queries.
+     * verifies distinct source snapshots against its own bounded [validationBudget] so untrusted
+     * era discovery exhaustion cannot starve validation of selected files while dropped columns are
+     * still detected without unbounded per-file catalog queries.
      */
     private fun validatePartialRewriteSchemaCompatibility(
             tableId: Long,
@@ -636,7 +638,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             groups: Map<PartitionGroup, List<DucklakeSplit>>,
             allCatalogColumns: List<DucklakeColumn>,
             candidatesByPath: Map<String, DucklakeDataFile>,
-            discoveryBudget: EraDiscoveryBudget) {
+            validationBudget: EraDiscoveryBudget) {
         val selectedFiles = groups.values.flatten().mapNotNull { candidatesByPath[it.dataFilePath] }
         if (selectedFiles.isEmpty()) {
             return
@@ -662,11 +664,11 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         for (file in selectedFiles) {
             val sourceBegin = file.beginSnapshot
             if (checkedSnapshots.add(sourceBegin)) {
-                if (!discoveryBudget.tryConsumeHistoricalQuery()) {
+                if (!validationBudget.tryConsumeHistoricalQuery()) {
                     rejectPartialRewrite(
                             "Cannot verify schema compatibility for rewrite_data_files with " +
                                     "reclaim_sources_immediately=true: distinct source snapshots exceed per-call " +
-                                    "historical query budget (${discoveryBudget.maxHistoricalQueries}); pass a smaller " +
+                                    "historical query budget (${validationBudget.maxHistoricalQueries}); pass a smaller " +
                                     "max_compacted_files or run ordinary rewrite_data_files instead")
                 }
                 val eraVersions: Set<Pair<Long, Long>> = catalog.getAllColumnsWithParentage(tableId, sourceBegin)

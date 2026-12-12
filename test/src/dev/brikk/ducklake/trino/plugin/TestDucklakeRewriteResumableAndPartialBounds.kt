@@ -222,6 +222,81 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
     }
 
     @Test
+    fun historicalQueryExhaustionDuringDiscoveryDoesNotBlockPartialValidationOrDroppedColumnDetection() {
+        val validTableName = "query_exhaustion_partial_validation"
+        val validTable = "test_schema.$validTableName"
+        val droppedTableName = "query_exhaustion_dropped_col"
+        val droppedTable = "test_schema.$droppedTableName"
+        val unrelatedName = "unrelated_ddl_for_query_exhaustion"
+        val unrelatedTable = "test_schema.$unrelatedName"
+        try {
+            val validPairFirstSnapshot = createQueryExhaustionPartialFixture(validTableName, unrelatedName)
+            assertFileCount(validTable, 21)
+
+            withInstrumentedProcedure { harness ->
+                // max_compacted_files=4 gives 16 discovery queries and 32 probes. Call 1 selects
+                // the valid trusted pair (a18 = 0, 2 files), then consumes all 16/16 discovery
+                // historical queries on singleton eras in group 1 before stopping at era 17.
+                // Separate bounded partial validation must still validate a18 = 0, commit, and
+                // advance the discovery cursor.
+                val call1 = harness.invoke(validTableName, partial = true, maxCompactedFiles = 4L)
+                assertThat(call1.historicalColumnQueries).isEqualTo(16)
+                assertThat(call1.validationAllColumnsQueries)
+                        .`as`("partial validation must run within its own bounded query allowance")
+                        .isEqualTo(2)
+                assertThat(call1.commits).`as`("call 1 must compact the valid pair").isEqualTo(1)
+                assertThat(call1.outputFilesCreated).isEqualTo(1)
+                assertThat(harness.cursorCount()).`as`("cursor must advance past scanned eras").isEqualTo(1)
+                assertFileCount(validTable, 20)
+
+                // Call 2 proves cursor progressed past eras 1..15: resumes near the tail and
+                // compacts group 1's era-18 pair within <= 3 queries in a single bounded call.
+                val call2 = harness.invoke(validTableName, partial = false, maxCompactedFiles = 4L)
+                assertThat(call2.historicalColumnQueries).isLessThanOrEqualTo(3)
+                assertThat(call2.commits).`as`("call 2 must reach and compact tail pair in group 1").isEqualTo(1)
+                assertThat(call2.outputFilesCreated).isEqualTo(1)
+                assertThat(harness.cursorCount()).`as`("cursor cleared after completing pass").isZero()
+                assertFileCount(validTable, 19)
+            }
+
+            assertThat(computeScalar("SELECT sum(v) FROM $validTable WHERE a18 = 0")).isEqualTo(300L)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$validTable WHERE a18 = 0", 300L)
+            assertThat(computeScalar("SELECT sum(v) FROM $validTable FOR VERSION AS OF $validPairFirstSnapshot WHERE a18 = 0"))
+                    .isEqualTo(100L)
+            val expectedGroup1Sum = (1..17).sumOf { it.toLong() } + 700L
+            assertThat(computeScalar("SELECT sum(v) FROM $validTable WHERE a18 = 1")).isEqualTo(expectedGroup1Sum)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$validTable WHERE a18 = 1", expectedGroup1Sum)
+
+            // Counterpart: dropped column must still be detected by separate bounded validation
+            // even after selection consumes all 16/16 discovery historical queries.
+            val droppedFirstSnapshot = createQueryExhaustionDroppedColumnFixture(droppedTableName)
+            assertFileCount(droppedTable, 19)
+            withInstrumentedProcedure { harness ->
+                assertThatThrownBy {
+                    harness.invoke(droppedTableName, partial = true, maxCompactedFiles = 4L)
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("different schema")
+                val stats = harness.snapshotStats()
+                assertThat(stats.historicalColumnQueries).isEqualTo(16)
+                assertThat(stats.validationAllColumnsQueries)
+                        .`as`("separate bounded validation must inspect snapshot to detect dropped column")
+                        .isEqualTo(1)
+                assertThat(stats.outputFilesCreated).isZero()
+                assertThat(stats.commits).isZero()
+                assertFileCount(droppedTable, 19)
+            }
+            assertThat(computeScalar("SELECT legacy FROM $droppedTable FOR VERSION AS OF $droppedFirstSnapshot WHERE a17 = 0"))
+                    .isEqualTo(901)
+        }
+        finally {
+            tryDropTable(validTable)
+            tryDropTable(droppedTable)
+            tryDropTable(unrelatedTable)
+        }
+    }
+
+    @Test
     fun partialRewriteSchemaValidationIsBoundedAndPreservesDroppedColumnDetection() {
         val unchangedName = "partial_unchanged_20"
         val unchangedTable = "test_schema.$unchangedName"
@@ -368,6 +443,58 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
             }
         }
         return validPairFirstSnapshot
+    }
+
+    private fun createQueryExhaustionPartialFixture(tableName: String, unrelatedName: String): Long {
+        val table = "test_schema.$tableName"
+        var validPairFirstSnapshot = 0L
+        createDuckdbConnection().use { connection ->
+            connection.createStatement().use { statement ->
+                // Group 1 has 17 singleton eras (z0..z16) plus a 2-file pair in era 18 (z17) ->
+                // 19 untrusted files across 18 distinct column eras. After renaming z17 -> a18,
+                // a valid trusted pair in a18 = 0 sorts first (a18=0/ < z0=1/), followed by group 1
+                // whose 17 singleton eras consume all 16/16 discovery queries for max_compacted_files=4.
+                statement.execute("CREATE TABLE ducklake_db.$table (z0 INT, v INT)")
+                statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                        "schema => 'test_schema', table_name => '$tableName')")
+                statement.execute("ALTER TABLE ducklake_db.$table SET PARTITIONED BY (z0)")
+                for (era in 1..17) {
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (1, $era)")
+                    statement.execute("ALTER TABLE ducklake_db.$table RENAME COLUMN z${era - 1} TO z$era")
+                }
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (1, 300)")
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (1, 400)")
+                statement.execute("ALTER TABLE ducklake_db.$table RENAME COLUMN z17 TO a18")
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (0, 100)")
+                validPairFirstSnapshot = currentSnapshotId()
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (0, 200)")
+                statement.execute("CREATE TABLE ducklake_db.test_schema.$unrelatedName (x INT)")
+            }
+        }
+        return validPairFirstSnapshot
+    }
+
+    private fun createQueryExhaustionDroppedColumnFixture(tableName: String): Long {
+        val table = "test_schema.$tableName"
+        var droppedFirstSnapshot = 0L
+        createDuckdbConnection().use { connection ->
+            connection.createStatement().use { statement ->
+                statement.execute("CREATE TABLE ducklake_db.$table (z0 INT, v INT, legacy INT)")
+                statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                        "schema => 'test_schema', table_name => '$tableName')")
+                statement.execute("ALTER TABLE ducklake_db.$table SET PARTITIONED BY (z0)")
+                for (era in 1..17) {
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (1, $era, ${800 + era})")
+                    val nextName = if (era == 17) "a17" else "z$era"
+                    statement.execute("ALTER TABLE ducklake_db.$table RENAME COLUMN z${era - 1} TO $nextName")
+                }
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (0, 100, 901)")
+                droppedFirstSnapshot = currentSnapshotId()
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (0, 200, 902)")
+                statement.execute("ALTER TABLE ducklake_db.$table DROP COLUMN legacy")
+            }
+        }
+        return droppedFirstSnapshot
     }
 
     private fun createUnchangedSingleIntFiles(tableName: String, count: Int): Long {

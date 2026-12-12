@@ -72,17 +72,20 @@ internal class DucklakeRewriteDiscoveryCursors(
         data class ByFileSnapshot(val beginSnapshot: Long, val partialMax: Long?) : SourceEraKey
     }
 
+    data class PendingEra(val dataFilePath: String, val endSnapshot: Long?)
+
     data class DiscoveryCursor(
             val sourcePartitionId: Long?,
             val sourcePartitionValues: Map<Int, String?>,
             val resumeAfterBeginSnapshot: Long,
             val resumeAfterPath: String,
-            val pendingUnmatchedByEra: Map<SourceEraKey, String> = emptyMap())
+            val pendingUnmatchedByEra: Map<SourceEraKey, PendingEra> = emptyMap())
 
     data class CursorSnapshot(val cursor: DiscoveryCursor?, val epoch: Long)
 
     companion object {
         const val MAX_CURSOR_ENTRIES: Int = 128
-        const val MAX_PENDING_ERAS_PER_CURSOR: Int = 64
+        const val MIN_PENDING_ERAS_PER_CURSOR: Int = 64
+        const val MAX_PENDING_ERAS_PER_CURSOR: Int = 1024
     }
 }

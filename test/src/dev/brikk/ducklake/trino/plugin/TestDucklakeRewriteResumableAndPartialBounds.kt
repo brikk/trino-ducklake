@@ -14,30 +14,13 @@
 package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
-import dev.brikk.ducklake.catalog.DucklakeColumn
-import dev.brikk.ducklake.catalog.DucklakePartitionSpec
-import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
-import dev.brikk.ducklake.catalog.PartialMergedFile
-import io.trino.filesystem.Location
-import io.trino.filesystem.TrinoFileSystem
-import io.trino.filesystem.cache.NoopSplitAffinityProvider
-import io.trino.filesystem.local.LocalFileSystemFactory
-import io.trino.plugin.base.metrics.FileFormatDataSourceStats
-import io.trino.plugin.hive.parquet.ParquetReaderConfig
-import io.trino.spi.NodeVersion
 import io.trino.spi.TrinoException
-import io.trino.spi.security.ConnectorIdentity
-import io.trino.testing.connector.TestingConnectorSession.SESSION
-import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
-import java.nio.file.Path
-import java.sql.DriverManager
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Cross-engine regressions for:
@@ -221,6 +204,71 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
         }
         finally {
             tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun moreThan64SameSnapshotLivePendingErasFailsActionablyAndCompactsWithLargerCap() {
+        val tableName = "pending_overflow_same_snapshot"
+        val table = "test_schema.$tableName"
+        val bumperName = "pending_overflow_snap_bumper"
+        val bumperTable = "test_schema.$bumperName"
+        try {
+            createSameSnapshotPendingOverflowFixture(tableName, bumperName)
+            assertFileCount(table, 81)
+
+            withInstrumentedProcedure { harness ->
+                // Coarse group c1 = 1 is ordered [A, B1..B79, A], all sharing one begin_snapshot
+                // with 79 distinct partial_max values after rename c0 -> c1 (80 live unmatched eras
+                // before the second A). With max_compacted_files=2 (probe=16, pending cap=64):
+                // Calls 1..4 advance cleanly through A + B1..B63 (16, 32, 48, 64 live pending eras).
+                for (step in 1..4) {
+                    val call = harness.invoke(tableName, partial = false, maxCompactedFiles = 2L)
+                    assertThat(call.commits).isZero()
+                    assertThat(call.outputFilesCreated).isZero()
+                    assertThat(harness.cursorCount()).isEqualTo(1)
+                    assertThat(harness.pendingEraCount(tableName)).isEqualTo(step * 16)
+                }
+                assertFileCount(table, 81)
+
+                // Call 5 scans B64..B79 (80 live eras > 64): must fail loud with actionable
+                // TrinoException without silently evicting live A, committing, or advancing cursor.
+                assertThatThrownBy {
+                    harness.invoke(tableName, partial = false, maxCompactedFiles = 2L)
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("max_compacted_files")
+                val failedStats = harness.snapshotStats()
+                assertThat(failedStats.commits).isZero()
+                assertThat(failedStats.outputFilesCreated).isZero()
+                assertThat(harness.pendingEraCount(tableName)).`as`("cursor must not advance on overflow").isEqualTo(64)
+                assertFileCount(table, 81)
+
+                // Repeating with the same cap fails the same way (no silent no-op cycle).
+                assertThatThrownBy {
+                    harness.invoke(tableName, partial = false, maxCompactedFiles = 2L)
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("max_compacted_files")
+                assertThat(harness.pendingEraCount(tableName)).isEqualTo(64)
+
+                // Retrying with a larger cap (max_compacted_files=16 -> probe=128, pending cap=128)
+                // resumes from the intact cursor (first A still carried), reaches the second A,
+                // compacts [A, A], and clears the cursor.
+                val retry = harness.invoke(tableName, partial = false, maxCompactedFiles = 16L)
+                assertThat(retry.commits).`as`("larger cap must compact [A, A] from intact cursor").isEqualTo(1)
+                assertThat(retry.outputFilesCreated).isEqualTo(1)
+                assertThat(harness.cursorCount()).`as`("cursor cleared after completing pass").isZero()
+                assertFileCount(table, 80)
+            }
+
+            val expectedSum = 100L + 200L + (1..79).sumOf { it.toLong() }
+            assertThat(computeScalar("SELECT sum(v) FROM $table WHERE c1 = 1")).isEqualTo(expectedSum)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$table WHERE c1 = 1", expectedSum)
+        }
+        finally {
+            tryDropTable(table)
+            tryDropTable(bumperTable)
         }
     }
 
@@ -485,34 +533,45 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
             }
         }
         val isolated = getIsolatedCatalog()
-        DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { conn ->
-            val fileIds = activeFileIdsInOrder(conn, tableName)
-            check(fileIds.size == 17) { "Expected 17 files for $tableName, found ${fileIds.size}" }
-            conn.prepareStatement("UPDATE ducklake_data_file SET partial_max = ? WHERE data_file_id = ?").use { update ->
-                for (middleFileId in fileIds.subList(1, 16)) {
-                    update.setLong(1, renameSnapshot)
-                    update.setLong(2, middleFileId)
-                    update.executeUpdate()
-                }
-            }
-        }
+        RewriteProcedureTestSupport.setMiddleFilesPartialMax(
+                isolated.jdbcUrl, isolated.user, isolated.password, tableName, expectedCount = 17) { renameSnapshot }
     }
 
-    private fun activeFileIdsInOrder(conn: java.sql.Connection, tableName: String): List<Long> {
-        val fileIds = mutableListOf<Long>()
-        conn.prepareStatement(
-                "SELECT df.data_file_id FROM ducklake_data_file df " +
-                        "JOIN ducklake_table t ON df.table_id = t.table_id " +
-                        "WHERE t.table_name = ? AND df.end_snapshot IS NULL " +
-                        "ORDER BY df.begin_snapshot, df.path").use { select ->
-            select.setString(1, tableName)
-            select.executeQuery().use { rs ->
-                while (rs.next()) {
-                    fileIds.add(rs.getLong(1))
+    private fun createSameSnapshotPendingOverflowFixture(tableName: String, bumperName: String) {
+        val table = "test_schema.$tableName"
+        val bumperTable = "test_schema.$bumperName"
+        val distinctPostRenameSnapshots = mutableListOf<Long>()
+        createDuckdbConnection().use { connection ->
+            connection.createStatement().use { statement ->
+                // All 81 inserts commit in one DuckDB transaction -> identical begin_snapshot.
+                statement.execute("CREATE TABLE ducklake_db.$table (c0 INT, v INT)")
+                statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                        "schema => 'test_schema', table_name => '$tableName')")
+                statement.execute("ALTER TABLE ducklake_db.$table SET PARTITIONED BY (c0)")
+                statement.execute("BEGIN")
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (1, 100)")
+                for (i in 1..79) {
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (1, $i)")
+                }
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (1, 200)")
+                statement.execute("COMMIT")
+
+                statement.execute("ALTER TABLE ducklake_db.$table RENAME COLUMN c0 TO c1")
+                distinctPostRenameSnapshots.add(currentSnapshotId())
+                statement.execute("CREATE TABLE ducklake_db.$bumperTable (x INT)")
+                distinctPostRenameSnapshots.add(currentSnapshotId())
+                for (i in 1..77) {
+                    statement.execute("INSERT INTO ducklake_db.$bumperTable VALUES ($i)")
+                    distinctPostRenameSnapshots.add(currentSnapshotId())
                 }
             }
         }
-        return fileIds
+        check(distinctPostRenameSnapshots.size == 79)
+        val isolated = getIsolatedCatalog()
+        RewriteProcedureTestSupport.setMiddleFilesPartialMax(
+                isolated.jdbcUrl, isolated.user, isolated.password, tableName, expectedCount = 81) {
+            distinctPostRenameSnapshots[it]
+        }
     }
 
     private fun createProbeExhaustionPartialFixture(tableName: String, unrelatedName: String): Long {
@@ -654,144 +713,10 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
         return droppedS1 to smallS1
     }
 
-    private data class CallStats(
-            val historicalColumnQueries: Int,
-            val validationAllColumnsQueries: Int,
-            val historicalSpecQueries: Int,
-            val commits: Int,
-            val outputFilesCreated: Int)
-
-    private class ProcedureHarness(
-            private val procedure: DucklakeRewriteDataFilesProcedure,
-            private val catalog: JdbcDucklakeCatalog,
-            private val setReadSnapshot: (Long) -> Unit,
-            private val historicalColumnQueries: AtomicInteger,
-            private val validationAllColumnsQueries: AtomicInteger,
-            private val historicalSpecQueries: AtomicInteger,
-            private val commits: AtomicInteger,
-            private val inputFilesOpened: AtomicInteger,
-            private val outputFilesCreated: AtomicInteger) {
-        fun invoke(tableName: String, partial: Boolean, maxCompactedFiles: Long): CallStats {
-            resetCounters()
-            setReadSnapshot(catalog.currentSnapshotId)
-            procedure.rewriteDataFiles(SESSION, "test_schema", tableName, "100MB", "512MB", partial, maxCompactedFiles)
-            return snapshotStats()
-        }
-
-        fun cursorCount(): Int = procedure.discoveryCursors.size()
-
-        fun pendingEraCount(tableName: String): Int {
-            val snap = catalog.currentSnapshotId
-            val tableId = catalog.getTable("test_schema", tableName, snap)?.tableId ?: return 0
-            return procedure.discoveryCursors.get(tableId).cursor?.pendingUnmatchedByEra?.size ?: 0
-        }
-
-        fun snapshotStats(): CallStats = CallStats(
-                historicalColumnQueries.get(),
-                validationAllColumnsQueries.get(),
-                historicalSpecQueries.get(),
-                commits.get(),
-                outputFilesCreated.get())
-
-        private fun resetCounters() {
-            historicalColumnQueries.set(0)
-            validationAllColumnsQueries.set(0)
-            historicalSpecQueries.set(0)
-            commits.set(0)
-            inputFilesOpened.set(0)
-            outputFilesCreated.set(0)
-        }
-    }
-
-    private fun withInstrumentedProcedure(block: (ProcedureHarness) -> Unit) {
+    private fun withInstrumentedProcedure(block: (RewriteProcedureHarness) -> Unit) {
         val isolated = getIsolatedCatalog()
-        val config = DucklakeConfig()
-                .setCatalogDatabaseUrl(isolated.jdbcUrl)
-                .setCatalogDatabaseUser(isolated.user)
-                .setCatalogDatabasePassword(isolated.password)
-                .setDataPath(isolated.dataDir.toAbsolutePath().toString())
-        val historicalColumnQueries = AtomicInteger(0)
-        val validationAllColumnsQueries = AtomicInteger(0)
-        val historicalSpecQueries = AtomicInteger(0)
-        val commits = AtomicInteger(0)
-        val inputFilesOpened = AtomicInteger(0)
-        val outputFilesCreated = AtomicInteger(0)
-        var readSnapshot = 0L
-
-        JdbcDucklakeCatalog(config.toCatalogConfig()).use { realCatalog ->
-            val countingCatalog = object : DucklakeCatalog by realCatalog {
-                override fun getTableColumns(tableId: Long, snapshotId: Long): List<DucklakeColumn> {
-                    if (snapshotId < readSnapshot) {
-                        historicalColumnQueries.incrementAndGet()
-                    }
-                    return realCatalog.getTableColumns(tableId, snapshotId)
-                }
-
-                override fun getAllColumnsWithParentage(tableId: Long, snapshotId: Long): List<DucklakeColumn> {
-                    if (snapshotId < readSnapshot && inputFilesOpened.get() == 0) {
-                        validationAllColumnsQueries.incrementAndGet()
-                    }
-                    return realCatalog.getAllColumnsWithParentage(tableId, snapshotId)
-                }
-
-                override fun getPartitionSpecs(tableId: Long, snapshotId: Long): List<DucklakePartitionSpec> {
-                    if (snapshotId < readSnapshot) {
-                        historicalSpecQueries.incrementAndGet()
-                    }
-                    return realCatalog.getPartitionSpecs(tableId, snapshotId)
-                }
-
-                override fun rewriteDataFiles(
-                        tableId: Long,
-                        sourceDataFileIds: Set<Long>,
-                        fragments: List<DucklakeWriteFragment>,
-                        readSnapshotId: Long) {
-                    commits.incrementAndGet()
-                    realCatalog.rewriteDataFiles(tableId, sourceDataFileIds, fragments, readSnapshotId)
-                }
-
-                override fun rewriteDataFilesPartial(
-                        tableId: Long,
-                        sourceDataFileIds: Set<Long>,
-                        mergedFiles: List<PartialMergedFile>,
-                        readSnapshotId: Long) {
-                    commits.incrementAndGet()
-                    realCatalog.rewriteDataFilesPartial(tableId, sourceDataFileIds, mergedFiles, readSnapshotId)
-                }
-            }
-            val localFsFactory = LocalFileSystemFactory(Path.of("/"))
-            val fsFactory = object : DucklakeFileSystemFactory {
-                override fun create(identity: ConnectorIdentity): TrinoFileSystem {
-                    val delegate = localFsFactory.create(identity)
-                    return object : TrinoFileSystem by delegate {
-                        override fun newInputFile(location: Location) =
-                            delegate.newInputFile(normalize(location)).also { inputFilesOpened.incrementAndGet() }
-                        override fun newInputFile(location: Location, length: Long) =
-                            delegate.newInputFile(normalize(location), length).also { inputFilesOpened.incrementAndGet() }
-                        override fun newOutputFile(location: Location) =
-                            delegate.newOutputFile(normalize(location)).also { outputFilesCreated.incrementAndGet() }
-                        override fun deleteFile(location: Location) = delegate.deleteFile(normalize(location))
-                        private fun normalize(location: Location): Location =
-                            if (location.scheme().isPresent) location else Location.of("file://$location")
-                    }
-                }
-            }
-            val typeConverter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
-            val pathResolver = DucklakePathResolver(countingCatalog, config)
-            val splitManager = DucklakeSplitManager(
-                    countingCatalog, config, pathResolver, NoopSplitAffinityProvider())
-            val pageSourceProviderFactory = DucklakePageSourceProviderFactory(
-                    fsFactory, FileFormatDataSourceStats(), ParquetReaderConfig(),
-                    countingCatalog, config, typeConverter)
-            val procedure = DucklakeRewriteDataFilesProcedure(
-                    countingCatalog, fsFactory, typeConverter, pathResolver,
-                    splitManager, pageSourceProviderFactory, NodeVersion.UNKNOWN)
-            val harness = ProcedureHarness(
-                    procedure, realCatalog, { readSnapshot = it },
-                    historicalColumnQueries, validationAllColumnsQueries, historicalSpecQueries,
-                    commits, inputFilesOpened, outputFilesCreated)
-            block(harness)
-        }
+        RewriteProcedureTestSupport.withInstrumentedProcedure(
+                isolated.jdbcUrl, isolated.user, isolated.password, isolated.dataDir.toAbsolutePath().toString(), block)
     }
 
     private fun currentSnapshotId(): Long {

@@ -59,9 +59,20 @@ internal class RewriteProcedureHarness(
         return snapshotStats()
     }
 
-    /** Invokes `rewrite_data_files` on an unrelated table without disturbing an outer call's counters. */
+    /**
+     * Invokes `rewrite_data_files` on an unrelated table on a separate thread (simulating a
+     * concurrent caller with its own catalog read session) without disturbing an outer call's
+     * counters.
+     */
     fun invokeUnrelated(tableName: String, partial: Boolean, maxCompactedFiles: Long) {
-        procedure.rewriteDataFiles(SESSION, "test_schema", tableName, "100MB", "512MB", partial, maxCompactedFiles)
+        try {
+            java.util.concurrent.CompletableFuture.runAsync {
+                procedure.rewriteDataFiles(SESSION, "test_schema", tableName, "100MB", "512MB", partial, maxCompactedFiles)
+            }.get()
+        }
+        catch (e: java.util.concurrent.ExecutionException) {
+            throw e.cause ?: e
+        }
     }
 
     fun cursorCount(): Int = procedure.discoveryCursors.size()

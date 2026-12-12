@@ -131,8 +131,20 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
     }
 
     private data class LoadedTableFlush(
+            val tableDataPath: String,
             val versions: List<VersionRows>,
-            val inlinedFileDeletes: List<DucklakeInlinedFileDelete>)
+            val existingFileDeletes: List<ExistingFileDeletePlan>)
+
+    private data class ExistingDeleteSource(
+            val dataFile: dev.brikk.ducklake.catalog.DucklakeDataFile,
+            val deleteFilePath: String,
+            val beginSnapshot: Long)
+
+    private data class ExistingFileDeletePlan(
+            val dataFileId: Long,
+            val primary: dev.brikk.ducklake.catalog.DucklakeDataFile,
+            val existingDelete: ExistingDeleteSource?,
+            val newDeletes: List<DucklakeInlinedFileDelete>)
 
     /**
      * Flushes one table's inlined rows to a Parquet file. Returns true if a file was written.
@@ -168,15 +180,16 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                         schema.schemaName, table.tableName)
                 return@queryReadSession null
             }
-            LoadedTableFlush(versions, inlinedFileDeletes)
+            val existingDeletePlans = planExistingFileDeletes(tableId, snapshotId, inlinedFileDeletes)
+            val tableDataPath: String = pathResolver.resolveTableDataPath(schema, table)
+            LoadedTableFlush(tableDataPath, versions, existingDeletePlans)
         } ?: return false
 
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
-        val tableDataPath: String = pathResolver.resolveTableDataPath(schema, table)
         val deleteWriter = DucklakeFlushDeleteFileWriter(fileSystem, writerOptions, trinoVersion)
-        val files = loaded.versions.map { version -> materializeVersion(fileSystem, deleteWriter, tableDataPath, version) }
+        val files = loaded.versions.map { version -> materializeVersion(fileSystem, deleteWriter, loaded.tableDataPath, version) }
         val existingFileDeletes = materializeExistingFileDeletes(
-                fileSystem, deleteWriter, tableDataPath, tableId, snapshotId, loaded.inlinedFileDeletes)
+                fileSystem, deleteWriter, loaded.tableDataPath, loaded.existingFileDeletes)
 
         translatingConflicts { catalog.flushInlinedDataWithSnapshots(tableId, files, existingFileDeletes, snapshotId) }
         return true
@@ -272,17 +285,13 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
     }
 
     /**
-     * Fold metadata-resident deletes of existing data files into snapshot-tagged replacements.
-     * Existing cumulative delete positions retain their original snapshots; newly inlined
-     * positions already carry the exact snapshot in [DucklakeInlinedFileDelete].
+     * Resolve and validate all catalog metadata for existing-file deletes inside the read session
+     * BEFORE any Parquet output file is written, so catalog errors never leave orphan outputs.
      */
-    private fun materializeExistingFileDeletes(
-            fileSystem: TrinoFileSystem,
-            writer: DucklakeFlushDeleteFileWriter,
-            tableDataPath: String,
+    private fun planExistingFileDeletes(
             tableId: Long,
             readSnapshotId: Long,
-            inlinedDeletes: List<DucklakeInlinedFileDelete>): List<DucklakeDeleteFragment> {
+            inlinedDeletes: List<DucklakeInlinedFileDelete>): List<ExistingFileDeletePlan> {
         if (inlinedDeletes.isEmpty()) {
             return emptyList()
         }
@@ -300,20 +309,43 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             check(activeDeleteRows.size <= 1) {
                 "data_file_id $dataFileId has ${activeDeleteRows.size} active delete files"
             }
-            val merged = TreeMap<Long, Long>()
-            activeDeleteRows.singleOrNull()?.let { (dataFile, deleteFilePath) ->
+            val existingDelete = activeDeleteRows.singleOrNull()?.let { (dataFile, deleteFilePath) ->
                 val beginSnapshot = deleteBeginByPath[deleteFilePath]
                     ?: throw TrinoException(GENERIC_INTERNAL_ERROR,
                             "Cannot resolve begin snapshot for delete file $deleteFilePath")
-                readExistingDeletePositions(fileSystem, tableDataPath, dataFile, deleteFilePath, beginSnapshot)
+                ExistingDeleteSource(dataFile, deleteFilePath, beginSnapshot)
+            }
+            ExistingFileDeletePlan(dataFileId, primary, existingDelete, newDeletes)
+        }
+    }
+
+    /**
+     * Fold metadata-resident deletes of existing data files into snapshot-tagged replacements.
+     * Existing cumulative delete positions retain their original snapshots; newly inlined
+     * positions already carry the exact snapshot in [DucklakeInlinedFileDelete].
+     */
+    private fun materializeExistingFileDeletes(
+            fileSystem: TrinoFileSystem,
+            writer: DucklakeFlushDeleteFileWriter,
+            tableDataPath: String,
+            plans: List<ExistingFileDeletePlan>): List<DucklakeDeleteFragment> {
+        if (plans.isEmpty()) {
+            return emptyList()
+        }
+        return plans.map { plan ->
+            val merged = TreeMap<Long, Long>()
+            plan.existingDelete?.let { existing ->
+                readExistingDeletePositions(
+                        fileSystem, tableDataPath, existing.dataFile, existing.deleteFilePath, existing.beginSnapshot)
                         .forEach { (position, snapshot) -> merged.merge(position, snapshot, ::minOf) }
             }
-            newDeletes.forEach { deletion -> merged.merge(deletion.position, deletion.snapshotId, ::minOf) }
-            val resolvedDataPath = pathResolver.resolveFilePath(primary.path, primary.pathIsRelative, tableDataPath)
+            plan.newDeletes.forEach { deletion -> merged.merge(deletion.position, deletion.snapshotId, ::minOf) }
+            val resolvedDataPath = pathResolver.resolveFilePath(
+                    plan.primary.path, plan.primary.pathIsRelative, tableDataPath)
             writer.write(
                     tableDataPath,
                     resolvedDataPath,
-                    dataFileId,
+                    plan.dataFileId,
                     merged.map { (position, snapshot) ->
                         DucklakeFlushDeleteFileWriter.DeletedPosition(position, snapshot)
                     })

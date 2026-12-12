@@ -175,7 +175,7 @@ internal class PagedDucklakeCatalog(
             var parent: DucklakeColumn? = row
             while (parent != null) {
                 budget().work()
-                if (!seen.add(parent.columnId) || seen.size > 64) refuse("column cycle/depth budget")
+                if (!seen.add(parent.columnId) || seen.size - 1 > 64) refuse("column cycle/depth budget")
                 parent = parent.parentColumn?.let { byId[it] ?: refuse("missing column parent $it") }
             }
         }
@@ -346,7 +346,7 @@ internal class PagedDucklakeCatalog(
             val seen = mutableSetOf<Long>()
             while (parent != null) {
                 budget().work()
-                if (!seen.add(parent.mappingColumnId) || seen.size > 64) refuse("name mapping cycle/depth budget")
+                if (!seen.add(parent.mappingColumnId) || seen.size - 1 > 64) refuse("name mapping cycle/depth budget")
                 parent = parent.parentMappingColumnId?.let { byId[it] ?: refuse("missing mapping parent $it") }
             }
             if (row.isPartition == null) refuse("unknown name mapping partition flag")

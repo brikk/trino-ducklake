@@ -1,0 +1,149 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package dev.brikk.ducklake.trino.plugin
+
+import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
+import io.trino.spi.TrinoException
+import io.trino.spi.type.ArrayType
+import io.trino.spi.type.IntegerType.INTEGER
+import io.trino.spi.type.Type
+import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
+import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.junit.jupiter.api.Test
+import java.nio.file.Files
+import java.nio.file.Path
+import java.sql.DriverManager
+import java.util.function.Supplier
+
+/**
+ * Verifies that final-1.1 [PagedDucklakeCatalog] and [DucklakeTableColumns] agree on the exact
+ * zero-based nesting depth boundary: 64 nested lists (65 column rows including leaf) are accepted,
+ * while 65 nested lists (66 column rows) are rejected.
+ */
+class TestDucklakeCandidateDepthBoundary {
+    @Test
+    fun pagedCandidateAccepts64NestedListsAndRejects65ConsistentlyWithTableColumns() {
+        val root = Files.createTempDirectory("ducklake-candidate-depth-")
+        try {
+            val db = root.resolve("metadata.db")
+            val data = Files.createDirectories(root.resolve("data"))
+            seedFinal11NestedDepthTables(db, data)
+
+            val config = DucklakeConfig()
+                    .setCatalogDatabaseUrl("jdbc:duckdb:$db")
+                    .setDataPath(data.toString())
+                    .setMaxCatalogConnections(1)
+                    .setEnableFinal11Reads(true)
+                    .setReadPageSize(16)
+            val converter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
+            val session = testingDucklakeSession()
+
+            JdbcDucklakeCatalog(config.toCatalogConfig().apply { enableFinal11Reads = true }).use { jdbc ->
+                val paged = PagedDucklakeCatalog(jdbc, config)
+                val metadata = testingDucklakeMetadata(paged, converter)
+
+                val (t64Id, t65Id, snapshotId) = paged.readSession(Supplier {
+                    val snap = paged.currentSnapshotId
+                    val t64 = checkNotNull(paged.getTable("main", "t64", snap)) { "Missing t64" }
+                    val t65 = checkNotNull(paged.getTable("main", "t65", snap)) { "Missing t65" }
+                    Triple(t64.tableId, t65.tableId, snap)
+                })
+
+                val expectedSignature = "${"list<".repeat(64)}int32${">".repeat(64)}"
+                val expectedType: Type = (1..64).fold<Int, Type>(INTEGER) { acc, _ -> ArrayType(acc) }
+
+                paged.readSession(Supplier {
+                    val rawTree = paged.getAllColumnsWithParentage(t64Id, snapshotId)
+                    assertThat(rawTree).hasSize(65)
+                    val resolvedViaAdapter = paged.getTableColumns(t64Id, snapshotId)
+                    assertThat(resolvedViaAdapter).hasSize(1)
+                    assertThat(resolvedViaAdapter.single().columnType).isEqualTo(expectedSignature)
+
+                    val loaded = DucklakeTableColumns.fromAllColumns(rawTree)
+                    assertThat(loaded.topLevel).containsExactlyElementsOf(resolvedViaAdapter)
+                })
+
+                val t64Handle = DucklakeTableHandle("main", "t64", t64Id, snapshotId)
+                val tableMeta = metadata.getTableMetadata(session, t64Handle)
+                assertThat(tableMeta.columns.single { it.name == "xs" }.type).isEqualTo(expectedType)
+                val handles = metadata.getColumnHandles(session, t64Handle)
+                assertThat((handles.getValue("xs") as DucklakeColumnHandle).columnType).isEqualTo(expectedType)
+
+                assertThatThrownBy {
+                    paged.readSession(Supplier { paged.getAllColumnsWithParentage(t65Id, snapshotId) })
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("cycle/depth")
+
+                assertThatThrownBy {
+                    metadata.getTableMetadata(session, DucklakeTableHandle("main", "t65", t65Id, snapshotId))
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("cycle/depth")
+            }
+        }
+        finally {
+            Files.walk(root).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+    }
+
+    private fun seedFinal11NestedDepthTables(db: Path, data: Path) {
+        DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+            connection.createStatement().use { statement ->
+                statement.execute("INSTALL ducklake; LOAD ducklake")
+                statement.execute(
+                        "ATTACH 'ducklake:$db' AS lake (DATA_PATH '$data', DUCKLAKE_VERSION '1.1', " +
+                                "AUTOMATIC_MIGRATION FALSE, METADATA_CATALOG 'meta')")
+                statement.execute("CREATE TABLE lake.t64 (xs INTEGER)")
+                statement.execute("CREATE TABLE lake.t65 (xs INTEGER)")
+                statement.execute("DETACH lake")
+            }
+        }
+        DriverManager.getConnection("jdbc:duckdb:$db").use { connection ->
+            connection.createStatement().use { statement ->
+                replaceSingleColumnWithNestedLists(statement, "t64", nestingLevels = 64)
+                replaceSingleColumnWithNestedLists(statement, "t65", nestingLevels = 65)
+            }
+        }
+    }
+
+    private fun replaceSingleColumnWithNestedLists(
+            statement: java.sql.Statement,
+            tableName: String,
+            nestingLevels: Int) {
+        val (tableId, beginSnapshot) = statement.executeQuery(
+                "SELECT table_id, begin_snapshot FROM ducklake_table " +
+                        "WHERE table_name = '$tableName' AND end_snapshot IS NULL").use { rs ->
+            check(rs.next()) { "Missing table $tableName" }
+            rs.getLong(1) to rs.getLong(2)
+        }
+        statement.execute("DELETE FROM ducklake_column WHERE table_id = $tableId")
+        val baseColumnId = tableId * 1000L
+        for (depth in 0..nestingLevels) {
+            val columnId = baseColumnId + depth + 1L
+            val parentColumnSql = if (depth == 0) "NULL" else (columnId - 1L).toString()
+            val columnName = if (depth == 0) "xs" else "element"
+            val columnType = if (depth == nestingLevels) "int32" else "list"
+            statement.execute(
+                    "INSERT INTO ducklake_column " +
+                            "(column_id, begin_snapshot, end_snapshot, table_id, column_order, " +
+                            "column_name, column_type, initial_default, default_value, nulls_allowed, parent_column) " +
+                            "VALUES ($columnId, $beginSnapshot, NULL, $tableId, 0, " +
+                            "'$columnName', '$columnType', NULL, NULL, TRUE, $parentColumnSql)")
+        }
+    }
+}

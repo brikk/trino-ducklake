@@ -252,6 +252,127 @@ class TestDucklakeCandidateDepthBoundary {
         }
     }
 
+    @Test
+    fun final11RejectsStoredStructSignatureWithChildRowsWhileLegacy10Unchanged() {
+        val root = Files.createTempDirectory("ducklake-stored-composite-children-")
+        try {
+            val db11 = root.resolve("metadata-11.db")
+            val data11 = Files.createDirectories(root.resolve("data-11"))
+            seedStoredStructSignatureWithChildren(db11, data11, version = "1.1")
+
+            val config11 = DucklakeConfig()
+                    .setCatalogDatabaseUrl("jdbc:duckdb:$db11")
+                    .setDataPath(data11.toString())
+                    .setMaxCatalogConnections(1)
+                    .setEnableFinal11Reads(true)
+                    .setReadPageSize(16)
+            val converter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
+            val session = testingDucklakeSession()
+
+            JdbcDucklakeCatalog(config11.toCatalogConfig().apply { enableFinal11Reads = true }).use { jdbc ->
+                val paged = PagedDucklakeCatalog(jdbc, config11)
+                val metadata = testingDucklakeMetadata(paged, converter)
+                val (badId, goodId, snapshotId) = paged.readSession(Supplier {
+                    val snap = paged.currentSnapshotId
+                    val bad = checkNotNull(paged.getTable("main", "t_bad", snap))
+                    val good = checkNotNull(paged.getTable("main", "t_good", snap))
+                    Triple(bad.tableId, good.tableId, snap)
+                })
+                val badHandle = DucklakeTableHandle("main", "t_bad", badId, snapshotId)
+
+                assertThatThrownBy { metadata.getColumnHandles(session, badHandle) }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("scalar column has children")
+
+                assertThatThrownBy { metadata.getTableMetadata(session, badHandle) }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("scalar column has children")
+
+                assertThatThrownBy {
+                    paged.readSession(Supplier { paged.getAllColumnsWithParentage(badId, snapshotId) })
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("scalar column has children")
+
+                assertThatThrownBy {
+                    paged.readSession(Supplier {
+                        runCatching { paged.getAllColumnsWithParentage(badId, snapshotId) }
+                        "must not publish partial plan"
+                    })
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("scalar column has children")
+
+                val goodHandles = metadata.getColumnHandles(
+                        session, DucklakeTableHandle("main", "t_good", goodId, snapshotId))
+                assertThat((goodHandles.getValue("i") as DucklakeColumnHandle).columnType).isEqualTo(INTEGER)
+            }
+
+            // Legacy 1.0 behavior remains unchanged (no candidate rejection on pre-rendered struct signature).
+            val db10 = root.resolve("metadata-10.db")
+            val data10 = Files.createDirectories(root.resolve("data-10"))
+            seedStoredStructSignatureWithChildren(db10, data10, version = "1.0")
+            val config10 = DucklakeConfig()
+                    .setCatalogDatabaseUrl("jdbc:duckdb:$db10")
+                    .setDataPath(data10.toString())
+                    .setMaxCatalogConnections(1)
+            JdbcDucklakeCatalog(config10.toCatalogConfig()).use { jdbc ->
+                val metadata = testingDucklakeMetadata(jdbc, converter)
+                val (tableId, snapshotId) = jdbc.readSession(Supplier {
+                    val snap = jdbc.currentSnapshotId
+                    checkNotNull(jdbc.getTable("main", "t_bad", snap)).tableId to snap
+                })
+                val handles = metadata.getColumnHandles(session, DucklakeTableHandle("main", "t_bad", tableId, snapshotId))
+                val sType = (handles.getValue("s") as DucklakeColumnHandle).columnType
+                assertThat(sType.displayName).isEqualTo("row(\"actual\" varchar)")
+            }
+        }
+        finally {
+            Files.walk(root).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+    }
+
+    private fun seedStoredStructSignatureWithChildren(db: Path, data: Path, version: String) {
+        DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+            connection.createStatement().use { statement ->
+                statement.execute("INSTALL ducklake; LOAD ducklake")
+                statement.execute(
+                        "ATTACH 'ducklake:$db' AS lake (DATA_PATH '$data', DUCKLAKE_VERSION '$version', " +
+                                "AUTOMATIC_MIGRATION FALSE, METADATA_CATALOG 'meta')")
+                statement.execute("CREATE TABLE lake.t_bad (s INTEGER)")
+                statement.execute("CREATE TABLE lake.t_good (i INTEGER)")
+                statement.execute("DETACH lake")
+            }
+        }
+        DriverManager.getConnection("jdbc:duckdb:$db").use { connection ->
+            connection.createStatement().use { statement ->
+                val (tableId, beginSnapshot) = statement.executeQuery(
+                        "SELECT table_id, begin_snapshot FROM ducklake_table " +
+                                "WHERE table_name = 't_bad' AND end_snapshot IS NULL").use { rs ->
+                    check(rs.next()) { "Missing table t_bad" }
+                    rs.getLong(1) to rs.getLong(2)
+                }
+                statement.execute("DELETE FROM ducklake_column WHERE table_id = $tableId")
+                val parentId = tableId * 1000L + 1L
+                val childId = parentId + 1L
+                statement.execute(
+                        "INSERT INTO ducklake_column " +
+                                "(column_id, begin_snapshot, end_snapshot, table_id, column_order, " +
+                                "column_name, column_type, initial_default, default_value, nulls_allowed, parent_column) " +
+                                "VALUES ($parentId, $beginSnapshot, NULL, $tableId, 0, " +
+                                "'s', 'struct<declared:int32>', NULL, NULL, TRUE, NULL)")
+                statement.execute(
+                        "INSERT INTO ducklake_column " +
+                                "(column_id, begin_snapshot, end_snapshot, table_id, column_order, " +
+                                "column_name, column_type, initial_default, default_value, nulls_allowed, parent_column) " +
+                                "VALUES ($childId, $beginSnapshot, NULL, $tableId, 0, " +
+                                "'actual', 'varchar', NULL, NULL, TRUE, $parentId)")
+            }
+        }
+    }
+
     private fun seedFinal11RenderOverflowTables(db: Path, data: Path) {
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
             connection.createStatement().use { statement ->

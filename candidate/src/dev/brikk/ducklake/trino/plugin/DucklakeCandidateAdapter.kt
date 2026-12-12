@@ -179,8 +179,18 @@ internal class PagedDucklakeCatalog(
                 parent = parent.parentColumn?.let { byId[it] ?: refuse("missing column parent $it") }
             }
         }
-        rows.groupBy { it.parentColumn }.values.forEach { siblings ->
+        val byParent = rows.groupBy { it.parentColumn }
+        byParent.values.forEach { siblings ->
             if (siblings.map { it.columnOrder }.toSet().size != siblings.size) refuse("duplicate sibling column order")
+        }
+        for (row in rows) {
+            val nested = byParent[row.columnId].orEmpty()
+            when (row.columnType.lowercase(Locale.ROOT)) {
+                "list" -> if (nested.size != 1) refuse("LIST must have one child")
+                "map" -> if (nested.size != 2) refuse("MAP must have two children")
+                "struct" -> Unit
+                else -> if (nested.isNotEmpty()) refuse("scalar column has children")
+            }
         }
     }
 

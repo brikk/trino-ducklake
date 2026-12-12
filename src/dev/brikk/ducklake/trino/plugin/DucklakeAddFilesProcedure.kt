@@ -224,7 +224,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
             // Convert the trimmed Trino-side ParquetMetadata to the legacy
             // org.apache.parquet.format.FileMetaData thrift shape that our extractor
             // consumes. (The extractor walks RowGroup.columns positionally and decodes
-            // min/max bytes against the leaf's Trino target type.)
+            // min/max bytes using the physical leaf's width and logical annotations.)
             val thriftMetadata: org.apache.parquet.format.FileMetaData = toThriftFileMetaData(parquetMetadata)
 
             val stats: List<DucklakeFileColumnStats> = DucklakeStatsExtractor.extractStats(
@@ -510,7 +510,9 @@ class DucklakeAddFilesProcedure @Inject constructor(
 
         private fun toThriftStatistics(nativeStats: org.apache.parquet.column.statistics.Statistics<*>): org.apache.parquet.format.Statistics {
             val statistics = org.apache.parquet.format.Statistics()
-            if (!nativeStats.isEmpty) {
+            // isEmpty is false whenever null_count is set, even for all-null or NaN-only chunks
+            // whose min/max fields were never populated (leaving default zero bytes).
+            if (nativeStats.hasNonNullValue()) {
                 nativeStats.minBytes?.let { statistics.setMin_value(it) }
                 nativeStats.maxBytes?.let { statistics.setMax_value(it) }
             }

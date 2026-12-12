@@ -32,6 +32,7 @@ import io.trino.spi.type.UuidType
 import io.trino.spi.type.VarbinaryType
 import io.trino.spi.type.VarcharType
 import org.apache.parquet.format.FileMetaData
+import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation
@@ -120,10 +121,17 @@ object DucklakeStatsExtractor {
                 columnMeta: org.apache.parquet.format.ColumnMetaData,
                 minBytes: ByteArray,
                 maxBytes: ByteArray) {
-            val physicalType = physicalType(physicalLeaf, columnMeta)
+            val leafType = physicalType(physicalLeaf)
+            val chunkType = if (columnMeta.isSetType) columnMeta.getType() else null
+            if (leafType != null && chunkType != null && leafType != chunkType) {
+                boundsKnown = false
+                return
+            }
+            val physicalType = leafType ?: chunkType
             val timeUnit = temporalUnit(physicalLeaf, target.leafType)
-            val groupMin = convertStatValue(minBytes, target.leafType, physicalType, timeUnit)
-            val groupMax = convertStatValue(maxBytes, target.leafType, physicalType, timeUnit)
+            val unsignedInt = isUnsignedIntLeaf(physicalLeaf)
+            val groupMin = convertStatValue(minBytes, target.leafType, physicalType, timeUnit, unsignedInt)
+            val groupMax = convertStatValue(maxBytes, target.leafType, physicalType, timeUnit, unsignedInt)
             if (groupMin == null || groupMax == null) {
                 boundsKnown = false
                 return
@@ -156,18 +164,20 @@ object DucklakeStatsExtractor {
             value: ByteArray?,
             type: Type,
             physicalType: org.apache.parquet.format.Type?,
-            temporalUnit: TimeUnit?): String? {
+            temporalUnit: TimeUnit?,
+            unsignedInt: Boolean = false): String? {
         if (value == null || value.isEmpty()) {
             return null
         }
         return try {
             when (type) {
-                is DateType -> LocalDate.ofEpochDay(littleEndianInt(value).toLong()).toString()
+                is DateType -> convertDate(value, physicalType)
                 is TimestampType -> convertTimestamp(value, type, physicalType, temporalUnit)
                 is TimestampWithTimeZoneType -> convertTimestampTz(value, physicalType, temporalUnit)
                 is TimeType -> temporalUnit?.let { convertTime(value, physicalType, it) }
-                is DecimalType -> BigDecimal(decodeDecimalUnscaled(value, physicalType), type.scale).toPlainString()
-                else -> convertBasic(value, type)
+                is DecimalType -> decodeDecimalUnscaled(value, physicalType)
+                        ?.let { BigDecimal(it, type.scale).toPlainString() }
+                else -> convertBasic(value, type, physicalType, unsignedInt)
             }
         }
         catch (e: RuntimeException) {
@@ -175,17 +185,74 @@ object DucklakeStatsExtractor {
         }
     }
 
-    private fun convertBasic(value: ByteArray, type: Type): String? = when {
-        type is BooleanType -> if (value[0].toInt() != 0) "true" else "false"
-        type is TinyintType || type is SmallintType || type is IntegerType -> littleEndianInt(value).toString()
-        type is BigintType -> littleEndianLong(value).toString()
-        type is RealType -> littleEndianFloat(value).takeUnless { it.isNaN() }?.toString()
-        type is DoubleType -> littleEndianDouble(value).takeUnless { it.isNaN() }?.toString()
-        type is VarcharType -> String(value, Charsets.UTF_8)
-        type is UuidType -> if (value.size == UUID_BYTES) uuidText(value) else null
-        type is VarbinaryType -> null
+    private fun convertBasic(
+            value: ByteArray,
+            type: Type,
+            physicalType: org.apache.parquet.format.Type?,
+            unsignedInt: Boolean): String? = when (type) {
+        is BooleanType -> convertBoolean(value, physicalType)
+        is TinyintType, is SmallintType, is IntegerType -> convertInt32(value, physicalType, unsignedInt)
+        is BigintType -> convertBigint(value, physicalType, unsignedInt)
+        is RealType -> convertReal(value, physicalType)
+        is DoubleType -> convertDouble(value, physicalType)
+        is VarcharType -> String(value, Charsets.UTF_8)
+        is UuidType -> if (value.size == UUID_BYTES) uuidText(value) else null
+        is VarbinaryType -> null
         else -> null
     }
+
+    private fun convertBoolean(value: ByteArray, physicalType: org.apache.parquet.format.Type?): String? {
+        if (physicalType != null && physicalType != org.apache.parquet.format.Type.BOOLEAN) {
+            return null
+        }
+        return if (value.size == 1) (if (value[0].toInt() != 0) "true" else "false") else null
+    }
+
+    private fun convertDate(value: ByteArray, physicalType: org.apache.parquet.format.Type?): String? {
+        if (physicalType != null && physicalType != org.apache.parquet.format.Type.INT32) {
+            return null
+        }
+        return littleEndianIntOrNull(value)?.let { LocalDate.ofEpochDay(it.toLong()).toString() }
+    }
+
+    private fun convertInt32(
+            value: ByteArray,
+            physicalType: org.apache.parquet.format.Type?,
+            unsignedInt: Boolean): String? {
+        if (physicalType != null && physicalType != org.apache.parquet.format.Type.INT32) {
+            return null
+        }
+        val intValue = littleEndianIntOrNull(value) ?: return null
+        return if (unsignedInt) Integer.toUnsignedLong(intValue).toString() else intValue.toString()
+    }
+
+    private fun convertBigint(
+            value: ByteArray,
+            physicalType: org.apache.parquet.format.Type?,
+            unsignedInt: Boolean): String? = when (physicalType) {
+        org.apache.parquet.format.Type.INT32 -> littleEndianIntOrNull(value)?.let { intValue ->
+            if (unsignedInt) Integer.toUnsignedLong(intValue).toString() else intValue.toLong().toString()
+        }
+        org.apache.parquet.format.Type.INT64, null ->
+            if (unsignedInt) null else littleEndianLongOrNull(value)?.toString()
+        else -> null
+    }
+
+    private fun convertReal(value: ByteArray, physicalType: org.apache.parquet.format.Type?): String? {
+        if (physicalType != null && physicalType != org.apache.parquet.format.Type.FLOAT) {
+            return null
+        }
+        return littleEndianFloatOrNull(value)?.takeUnless { it.isNaN() }?.toString()
+    }
+
+    private fun convertDouble(value: ByteArray, physicalType: org.apache.parquet.format.Type?): String? =
+        when (physicalType) {
+            org.apache.parquet.format.Type.FLOAT ->
+                littleEndianFloatOrNull(value)?.takeUnless { it.isNaN() }?.toDouble()?.toString()
+            org.apache.parquet.format.Type.DOUBLE, null ->
+                littleEndianDoubleOrNull(value)?.takeUnless { it.isNaN() }?.toString()
+            else -> null
+        }
 
     private fun convertTimestamp(
             value: ByteArray,
@@ -195,7 +262,8 @@ object DucklakeStatsExtractor {
         if (physicalType == org.apache.parquet.format.Type.INT96) {
             return null
         }
-        val instant = timestampInstant(littleEndianLong(value), unit ?: inferredTimestampUnit(type))
+        val raw = littleEndianLongOrNull(value) ?: return null
+        val instant = timestampInstant(raw, unit ?: inferredTimestampUnit(type))
         return formatTimestamp(LocalDateTime.ofInstant(instant, ZoneOffset.UTC))
     }
 
@@ -206,17 +274,18 @@ object DucklakeStatsExtractor {
         if (physicalType == org.apache.parquet.format.Type.INT96) {
             return null
         }
-        val instant = timestampInstant(littleEndianLong(value), unit ?: TimeUnit.MICROS)
+        val raw = littleEndianLongOrNull(value) ?: return null
+        val instant = timestampInstant(raw, unit ?: TimeUnit.MICROS)
         return formatTimestamp(LocalDateTime.ofInstant(instant, ZoneOffset.UTC)) + "+00"
     }
 
     /** DuckDB `Time::ToString`: mandatory seconds, trimmed fraction. */
     private fun convertTime(value: ByteArray, physicalType: org.apache.parquet.format.Type?, unit: TimeUnit): String? {
         val units = when (physicalType) {
-            org.apache.parquet.format.Type.INT32 -> littleEndianInt(value).toLong()
-            org.apache.parquet.format.Type.INT64 -> littleEndianLong(value)
-            else -> return null
-        }
+            org.apache.parquet.format.Type.INT32 -> littleEndianIntOrNull(value)?.toLong()
+            org.apache.parquet.format.Type.INT64 -> littleEndianLongOrNull(value)
+            else -> null
+        } ?: return null
         val nanosPerUnit = when (unit) {
             TimeUnit.MILLIS -> 1_000_000L
             TimeUnit.MICROS -> 1_000L
@@ -233,17 +302,17 @@ object DucklakeStatsExtractor {
         return UUID(buffer.getLong(), buffer.getLong()).toString()
     }
 
-    private fun littleEndianInt(value: ByteArray): Int =
-        ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getInt()
+    private fun littleEndianIntOrNull(value: ByteArray): Int? =
+        if (value.size == Int.SIZE_BYTES) ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getInt() else null
 
-    private fun littleEndianLong(value: ByteArray): Long =
-        ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getLong()
+    private fun littleEndianLongOrNull(value: ByteArray): Long? =
+        if (value.size == Long.SIZE_BYTES) ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getLong() else null
 
-    private fun littleEndianFloat(value: ByteArray): Float =
-        ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getFloat()
+    private fun littleEndianFloatOrNull(value: ByteArray): Float? =
+        if (value.size == Float.SIZE_BYTES) ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getFloat() else null
 
-    private fun littleEndianDouble(value: ByteArray): Double =
-        ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getDouble()
+    private fun littleEndianDoubleOrNull(value: ByteArray): Double? =
+        if (value.size == Double.SIZE_BYTES) ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getDouble() else null
 
     /**
      * Parquet stores DECIMAL statistics in different byte orders depending on the
@@ -253,12 +322,12 @@ object DucklakeStatsExtractor {
      * big-endian (`new BigInteger(byte[])`) silently corrupts min/max for
      * low-precision decimals.
      */
-    private fun decodeDecimalUnscaled(value: ByteArray, physicalType: org.apache.parquet.format.Type?): BigInteger {
+    private fun decodeDecimalUnscaled(value: ByteArray, physicalType: org.apache.parquet.format.Type?): BigInteger? {
         if (physicalType == org.apache.parquet.format.Type.INT32) {
-            return BigInteger.valueOf(ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getInt().toLong())
+            return littleEndianIntOrNull(value)?.let { BigInteger.valueOf(it.toLong()) }
         }
         if (physicalType == org.apache.parquet.format.Type.INT64) {
-            return BigInteger.valueOf(ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getLong())
+            return littleEndianLongOrNull(value)?.let { BigInteger.valueOf(it) }
         }
         // FIXED_LEN_BYTE_ARRAY / BINARY (and the unknown/test path): big-endian two's complement.
         return BigInteger(value)
@@ -278,17 +347,18 @@ object DucklakeStatsExtractor {
         return leaves
     }
 
-    private fun physicalType(
-            leaf: PrimitiveType?,
-            columnMeta: org.apache.parquet.format.ColumnMetaData?): org.apache.parquet.format.Type? {
-        if (leaf != null) {
-            return when (leaf.primitiveTypeName) {
-                PrimitiveType.PrimitiveTypeName.BINARY -> org.apache.parquet.format.Type.BYTE_ARRAY
-                else -> runCatching { org.apache.parquet.format.Type.valueOf(leaf.primitiveTypeName.name) }.getOrNull()
-            }
+    private fun physicalType(leaf: PrimitiveType?): org.apache.parquet.format.Type? {
+        if (leaf == null) {
+            return null
         }
-        return if (columnMeta?.isSetType == true) columnMeta.getType() else null
+        return when (leaf.primitiveTypeName) {
+            PrimitiveType.PrimitiveTypeName.BINARY -> org.apache.parquet.format.Type.BYTE_ARRAY
+            else -> runCatching { org.apache.parquet.format.Type.valueOf(leaf.primitiveTypeName.name) }.getOrNull()
+        }
     }
+
+    private fun isUnsignedIntLeaf(leaf: PrimitiveType?): Boolean =
+        (leaf?.logicalTypeAnnotation as? IntLogicalTypeAnnotation)?.isSigned == false
 
     private fun hasMinMax(columnMeta: org.apache.parquet.format.ColumnMetaData): Boolean =
         columnMeta.isSetStatistics &&

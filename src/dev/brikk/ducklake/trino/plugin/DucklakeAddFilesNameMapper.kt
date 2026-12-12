@@ -231,9 +231,8 @@ internal class DucklakeAddFilesNameMapper(
             DucklakeAddFilesTypeChecker.checkCompatible(targetType, source, parquetName, fileName, tableName)
             // Record one leaf stats target per matched parquet primitive. Upstream's
             // MapColumnStats keys these by the catalog field_id (target.columnId()),
-            // not by parquet path — and decodes min/max bytes using the *target*
-            // Trino type. Values can be wrong if the parquet primitive's byte width
-            // disagrees with the catalog widening (e.g., INT32 file vs BIGINT catalog).
+            // not by parquet path; DucklakeStatsExtractor decodes min/max bytes using
+            // the physical parquet leaf width and widens to targetType as needed.
             leafStatsTargets.add(LeafStatsTarget(target.columnId, targetType, leafCounter[0]))
             leafCounter[0]++
             return DucklakeNameMapEntry(parquetName, target.columnId, false, listOf())

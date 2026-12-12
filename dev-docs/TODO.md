@@ -80,12 +80,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
   chronologically.
 - [ ] Q-06: `add_files` decodes INT32/FLOAT bounds at the widened BIGINT/DOUBLE width.
   Recover bounds from the physical leaf, preserving counts and conservative unknowns.
-- [ ] S-01: identity followed by bucket on the same column admits all its transforms to
-  pruning. DuckDB UTINYINT 1 hashes to bucket 3 of 8, the widened value to 4. Check both
-  orders against real files and keep matching rows independent of catalog stats.
-- [ ] S-02: identity timestamp formatting writes year of era without an era (year 0000
-  becomes 0001). Verify BCE text in both engines, including zoned values and old files;
-  equality must not exclude a matching file. Separate from RV-20c.
 - [ ] RV-21a-c: bucket partitions hash microseconds for every timestamp precision and the
   widened signed value of unsigned types; DuckLake hashes the stored
   representation (`ducklake_murmur3.cpp`). Match per storage type and verify against DuckDB.

@@ -519,6 +519,11 @@ class DucklakeAddFilesProcedure @Inject constructor(
                                 "Malformed parquet footer $location: all column chunks of the same row group " +
                                         "must be in the same file (expected $rowGroupFilePath, got ${chunk.getFile_path()})")
                     }
+                    if (chunk.isSetCrypto_metadata() || chunk.isSetEncrypted_column_metadata()) {
+                        malformedFooter(
+                                "Malformed parquet footer $location: encrypted column chunks are not supported " +
+                                        "without a decryption context")
+                    }
                     val meta = chunk.takeIf { it.isSetMeta_data() }?.meta_data
                         ?: malformedFooter("Malformed parquet footer $location: missing column chunk metadata")
                     validateColumnChunkStats(descriptors[colIndex], meta, location)

@@ -31,7 +31,10 @@ import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import io.trino.testing.connector.TestingConnectorSession.SESSION
+import org.apache.parquet.format.ColumnCryptoMetaData
 import org.apache.parquet.format.CompressionCodec
+import org.apache.parquet.format.EncryptionWithColumnKey
+import org.apache.parquet.format.EncryptionWithFooterKey
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.parquet.schema.Types
 import org.assertj.core.api.Assertions.assertThat
@@ -135,12 +138,36 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
             metadata.row_groups[0].columns[0].setFile_path("a.parquet")
             metadata.row_groups[0].columns[1].setFile_path("b.parquet")
         }
+        val encryptedWithFooterKey = rewriteFooter(
+                validFile, dir.resolve("encrypted_footer_key_plaintext_meta.parquet")) { metadata ->
+            metadata.row_groups[0].columns[1].setCrypto_metadata(
+                    ColumnCryptoMetaData.ENCRYPTION_WITH_FOOTER_KEY(EncryptionWithFooterKey()))
+        }
+        val encryptedWithColumnKey = rewriteFooter(
+                validFile, dir.resolve("encrypted_column_key_plaintext_meta.parquet")) { metadata ->
+            val chunk = metadata.row_groups[0].columns[1]
+            chunk.setCrypto_metadata(
+                    ColumnCryptoMetaData.ENCRYPTION_WITH_COLUMN_KEY(EncryptionWithColumnKey(listOf("b"))))
+            chunk.setEncrypted_column_metadata(byteArrayOf(1, 2, 3, 4))
+        }
+        val encryptedMetadataBlobOnly = rewriteFooter(
+                validFile, dir.resolve("encrypted_column_metadata_blob_only.parquet")) { metadata ->
+            metadata.row_groups[0].columns[1].setEncrypted_column_metadata(byteArrayOf(1, 2, 3, 4))
+        }
 
         val table = "test_schema.add_files_chunk_validation"
         computeActual("CREATE TABLE $table (a BIGINT, b BIGINT)")
         try {
             val before = catalogCounts("add_files_chunk_validation")
-            for (badFile in listOf(missingMeta, swappedPaths, mixedNullAndExternalFilePath, mixedDistinctFilePaths)) {
+            val badFiles = listOf(
+                    missingMeta,
+                    swappedPaths,
+                    mixedNullAndExternalFilePath,
+                    mixedDistinctFilePaths,
+                    encryptedWithFooterKey,
+                    encryptedWithColumnKey,
+                    encryptedMetadataBlobOnly)
+            for (badFile in badFiles) {
                 assertTrinoExceptionThrownBy {
                     addFiles("add_files_chunk_validation", validFile, badFile)
                 }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)

@@ -31,7 +31,11 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
+import java.nio.file.Path
 import java.sql.DriverManager
 
 /**
@@ -143,8 +147,9 @@ internal class TestDucklakeCrossEngineNanStats : AbstractDucklakeCrossEngineTest
                 validAllNullZeroNan, listOf(LeafStatsTarget(1L, DOUBLE, 0)), optionalDoubleSchema).single()
         assertThat(validAllNullStats.valueCount).isEqualTo(0L)
         assertThat(validAllNullStats.nullCount).isEqualTo(1L)
-        assertThat(validAllNullStats.containsNan).isFalse()
-        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(validAllNullZeroNan, descriptor, 0, DOUBLE)).isTrue()
+        assertThat(validAllNullStats.containsNan).isEqualTo(!DucklakeTrinoApi.supportsParquetStatNanCount)
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(validAllNullZeroNan, descriptor, 0, DOUBLE))
+                .isEqualTo(DucklakeTrinoApi.supportsParquetStatNanCount)
 
         if (DucklakeTrinoApi.supportsParquetStatNanCount) {
             val badStats = DucklakeStatsExtractor.extractStats(
@@ -163,18 +168,21 @@ internal class TestDucklakeCrossEngineNanStats : AbstractDucklakeCrossEngineTest
         val dir = getIsolatedCatalog().dataDir.parent.resolve("nan_exceeds_non_null")
         Files.createDirectories(dir)
         val validNan = writeOptionalDoubleParquet(dir.resolve("valid_nan.parquet"), "c", listOf(Double.NaN))
-        val badNan = rewriteFooter(validNan, dir.resolve("bad_nan_all_null.parquet")) { metadata ->
-            val stats = metadata.row_groups[0].columns[0].meta_data.statistics
-            stats.unsetMin_value()
-            stats.unsetMax_value()
-            stats.unsetMin()
-            stats.unsetMax()
-            stats.setNull_count(1L)
-            ParquetStatNanCountTestSupport.setNanCount(stats, 1L)
+        // Wire-identical Parquet 1.18+ fixture on both Trino 483 and Trino 484:
+        // num_values = 1, null_count = 1, nan_count = 1 (Thrift field 9), no min/max bounds, actual row = NaN.
+        val serializedContradictoryNan = writeSerializedNullAndNanCountFixture(
+                validNan, dir.resolve("serialized_null1_nan1.parquet"), nullCount = 1L, nanCount = 1L)
+        if (DucklakeTrinoApi.supportsParquetStatNanCount) {
+            val decodedStats = readParquetFooter(serializedContradictoryNan).row_groups[0].columns[0].meta_data.statistics
+            assertThat(decodedStats.null_count).isEqualTo(1L)
+            assertThat(DucklakeTrinoApi.parquetStatNanCount(decodedStats)).isEqualTo(1L)
         }
+        val genuineAllNull = writeOptionalDoubleParquet(dir.resolve("genuine_all_null.parquet"), "c", listOf(null))
 
         val table = "test_schema.nan_exceeds_non_null"
+        val allNullControlTable = "test_schema.nan_all_null_control"
         computeActual("CREATE TABLE $table (c DOUBLE)")
+        computeActual("CREATE TABLE $allNullControlTable (c DOUBLE)")
         try {
             if (DucklakeTrinoApi.supportsParquetStatNanCount) {
                 val before = queryCatalogCounts(getIsolatedCatalog(), "nan_exceeds_non_null")
@@ -182,41 +190,99 @@ internal class TestDucklakeCrossEngineNanStats : AbstractDucklakeCrossEngineTest
                     computeActual(
                             "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
                                     "table_name => 'nan_exceeds_non_null', " +
-                                    "files => ARRAY['$validNan', '$badNan'])")
+                                    "files => ARRAY['$validNan', '$serializedContradictoryNan'])")
                 }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
                 assertThat(queryCatalogCounts(getIsolatedCatalog(), "nan_exceeds_non_null")).isEqualTo(before)
-            }
 
-            // Register a clean NaN file (null_count = 0, nan_count = 1, no bounds), then rewrite its footer
-            // in place to null_count = 1, nan_count = 1 (identical Thrift compact varint length).
-            val registeredCopy = rewriteFooter(validNan, dir.resolve("registered_nan.parquet")) { metadata ->
-                val stats = metadata.row_groups[0].columns[0].meta_data.statistics
-                stats.unsetMin_value()
-                stats.unsetMax_value()
-                stats.unsetMin()
-                stats.unsetMax()
-                stats.setNull_count(0L)
-                ParquetStatNanCountTestSupport.setNanCount(stats, 1L)
-            }
-            computeActual(
-                    "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
-                            "table_name => 'nan_exceeds_non_null', " +
-                            "files => ARRAY['$registeredCopy'])")
-            if (DucklakeTrinoApi.supportsParquetStatNanCount) {
+                // Register a clean NaN file (null_count = 0, nan_count = 1, no bounds), then rewrite its footer
+                // in place to null_count = 1, nan_count = 1 (identical Thrift compact varint length).
+                val registeredCopy = writeSerializedNullAndNanCountFixture(
+                        validNan, dir.resolve("registered_nan.parquet"), nullCount = 0L, nanCount = 1L)
+                computeActual(
+                        "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                                "table_name => 'nan_exceeds_non_null', " +
+                                "files => ARRAY['$registeredCopy'])")
                 val originalSize = Files.size(registeredCopy)
-                rewriteFooter(registeredCopy, registeredCopy) { metadata ->
-                    metadata.row_groups[0].columns[0].meta_data.statistics.setNull_count(1L)
-                }
+                writeSerializedNullAndNanCountFixture(
+                        validNan, registeredCopy, nullCount = 1L, nanCount = 1L)
                 assertThat(Files.size(registeredCopy)).isEqualTo(originalSize)
+            }
+            else {
+                // Trino 483 (Parquet format 1.17.1) cannot decode Statistics.nan_count, so add_files imports
+                // the serialized 1.18+ fixture conservatively with contains_nan = true and worker pushdown
+                // suppressed so the actual NaN row is never dropped.
+                computeActual(
+                        "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                                "table_name => 'nan_exceeds_non_null', " +
+                                "files => ARRAY['$serializedContradictoryNan'])")
+                assertThat(containsNanPersisted("nan_exceeds_non_null")).isTrue()
             }
 
             assertThat(scalarLong("SELECT count(*) FROM $table WHERE c IS NOT NULL")).isEqualTo(1L)
             assertThat(scalarLong("SELECT count(*) FROM $table WHERE is_nan(c)")).isEqualTo(1L)
+
+            // Normal all-null DOUBLE control remains correct on both targets.
+            computeActual(
+                    "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                            "table_name => 'nan_all_null_control', " +
+                            "files => ARRAY['$genuineAllNull'])")
+            assertThat(scalarLong("SELECT count(*) FROM $allNullControlTable WHERE c IS NOT NULL")).isEqualTo(0L)
+            assertThat(scalarLong("SELECT count(*) FROM $allNullControlTable WHERE is_nan(c)")).isEqualTo(0L)
+            assertThat(scalarLong("SELECT count(*) FROM $allNullControlTable WHERE c IS NULL")).isEqualTo(1L)
         }
         finally {
             tryDropTable(table)
+            tryDropTable(allNullControlTable)
         }
     }
+
+    /**
+     * Produces a real Parquet 1.18+ file whose Thrift Compact `Statistics` carries both
+     * `null_count` (field 3) and `nan_count` (field 9) on wire regardless of whether the local
+     * parquet-format-structures JAR is 1.17.1 (Trino 483) or 1.18.1 (Trino 484).
+     */
+    private fun writeSerializedNullAndNanCountFixture(
+            source: Path,
+            target: Path,
+            nullCount: Long,
+            nanCount: Long): Path {
+        val raw = Files.readAllBytes(source)
+        val oldFooterLen = ByteBuffer.wrap(raw, raw.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
+        val dataBytes = raw.copyOfRange(0, raw.size - 8 - oldFooterLen)
+
+        val metaWithNull = readParquetFooter(source).apply {
+            row_groups[0].columns[0].meta_data.setStatistics(Statistics().setNull_count(nullCount))
+        }
+        val metaWithProbeNull = readParquetFooter(source).apply {
+            row_groups[0].columns[0].meta_data.setStatistics(Statistics().setNull_count(nullCount + 7L))
+        }
+        val bytesWithNull = serializeFooter(metaWithNull)
+        val bytesWithProbe = serializeFooter(metaWithProbeNull)
+
+        val diffIndices = bytesWithNull.indices.filter { bytesWithNull[it] != bytesWithProbe[it] }
+        assertThat(diffIndices).hasSize(1)
+        val valuePos = diffIndices.single()
+        val zigzagNull = (nullCount shl 1).toByte()
+        val zigzagNan = (nanCount shl 1).toByte()
+        assertThat(bytesWithNull[valuePos - 1]).isEqualTo(0x36.toByte())
+        assertThat(bytesWithNull[valuePos]).isEqualTo(zigzagNull)
+        assertThat(bytesWithNull[valuePos + 1]).isEqualTo(0x00.toByte())
+
+        val patchedFooter = bytesWithNull.copyOfRange(0, valuePos + 1) +
+                byteArrayOf(0x66.toByte(), zigzagNan) +
+                bytesWithNull.copyOfRange(valuePos + 1, bytesWithNull.size)
+
+        val out = ByteArrayOutputStream()
+        out.write(dataBytes)
+        out.write(patchedFooter)
+        out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(patchedFooter.size).array())
+        out.write("PAR1".toByteArray(Charsets.US_ASCII))
+        Files.write(target, out.toByteArray())
+        return target.toAbsolutePath()
+    }
+
+    private fun serializeFooter(metadata: FileMetaData): ByteArray =
+        ByteArrayOutputStream().apply { org.apache.parquet.format.Util.writeFileMetaData(metadata, this) }.toByteArray()
 
     private fun doubleChunkFile(numValues: Long, nullCount: Long, nanCount: Long): FileMetaData {
         val stats = Statistics().setNull_count(nullCount)

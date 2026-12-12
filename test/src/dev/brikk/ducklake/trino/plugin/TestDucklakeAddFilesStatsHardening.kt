@@ -633,7 +633,9 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
             // Conservative contains_nan = true causes the catalog to store unknown bounds so neither
             // DuckDB nor Trino can prune away the NaN row.
             assertColumnStats(rangeStats.getValue(finiteRangeNoNanCount.toString()), 3L, 0L, null to null, true)
-            assertColumnStats(rangeStats.getValue(allNullFloat.toString()), 0L, 2L, null to null, false)
+            assertColumnStats(
+                    rangeStats.getValue(allNullFloat.toString()),
+                    0L, 2L, null to null, !DucklakeTrinoApi.supportsParquetStatNanCount)
 
             val eqStats = storedStats("add_files_finite_eq_nan", "v")
             assertColumnStats(eqStats.getValue(finiteEqWithNan.toString()), 2L, 0L, null to null, true)
@@ -940,14 +942,19 @@ internal fun writeInt64Parquet(
 internal fun writeRequiredInt64Parquet(path: Path, values: List<Long>): Path =
     writeInt64Parquet(path, "v", values, required = true)
 
-internal fun writeOptionalDoubleParquet(path: Path, columnName: String, values: List<Double>): Path {
+internal fun writeOptionalDoubleParquet(path: Path, columnName: String, values: List<Double?>): Path {
     val absolute = path.toAbsolutePath()
     val schema = Types.buildMessage()
             .addField(Types.optional(PrimitiveTypeName.DOUBLE).named(columnName))
             .named("root")
     val blockBuilder = DOUBLE.createBlockBuilder(null, values.size)
     for (v in values) {
-        DOUBLE.writeDouble(blockBuilder, v)
+        if (v == null) {
+            blockBuilder.appendNull()
+        }
+        else {
+            DOUBLE.writeDouble(blockBuilder, v)
+        }
     }
     Files.newOutputStream(absolute).use { out ->
         ParquetWriter(

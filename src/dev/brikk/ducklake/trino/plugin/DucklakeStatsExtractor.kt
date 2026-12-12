@@ -214,7 +214,13 @@ object DucklakeStatsExtractor {
                 return true
             }
             if (countsKnown && totalValueCount == 0L) {
-                return false
+                if (totalNullCount == 0L || DucklakeTrinoApi.supportsParquetStatNanCount) {
+                    return false
+                }
+                // Parquet format 1.17.1 (Trino 483) drops Statistics.nan_count on deserialize, so a
+                // non-empty float chunk claiming null_count == num_values cannot be verified free of
+                // a contradictory nan_count > 0; persist conservative contains_nan = true.
+                return true
             }
             return !nanCountKnown
         }
@@ -290,6 +296,16 @@ object DucklakeStatsExtractor {
         return statistics.isSetMin || statistics.isSetMax
     }
 
+    private fun isUnverifiableAllNullFloatChunk(
+            columnMeta: org.apache.parquet.format.ColumnMetaData,
+            statistics: org.apache.parquet.format.Statistics,
+            targetType: Type): Boolean {
+        if (DucklakeTrinoApi.supportsParquetStatNanCount || !isFloatTrinoType(targetType)) {
+            return false
+        }
+        return columnMeta.num_values > 0 && statistics.isSetNull_count && statistics.null_count == columnMeta.num_values
+    }
+
     private fun hasBloomFilterPhysicalMismatch(leaf: PrimitiveType, targetType: Type): Boolean = when (targetType) {
         is BigintType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT64
         is DoubleType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.DOUBLE
@@ -314,6 +330,9 @@ object DucklakeStatsExtractor {
         val nanCount = DucklakeTrinoApi.parquetStatNanCount(statistics)
         val maxNanCount = if (statistics.isSetNull_count) columnMeta.num_values - statistics.null_count else columnMeta.num_values
         if (nanCount != null && (nanCount < 0 || nanCount > maxNanCount)) {
+            return false
+        }
+        if (isUnverifiableAllNullFloatChunk(columnMeta, statistics, targetType)) {
             return false
         }
         if (statistics.isSetNull_count && statistics.null_count == columnMeta.num_values && hasAnyStatBounds(statistics)) {

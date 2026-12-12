@@ -1,15 +1,22 @@
-# Build the Trino DuckLake plugin release archives and attach them to a GitHub Release.
+# Verify, build, and publish the Trino DuckLake plugin release archives to a GitHub Release.
 #
-# Triggered by pushing a version tag (e.g. v483-1-ALPHA) or manual dispatch. Produces
-# trino-ducklake-<version>.zip and .tar.gz (each expands to a single trino-ducklake-<version>/
-# directory of jars — drop it into a Trino coordinator/worker `plugin/` dir), plus .sha256
-# sidecars for BOTH supported Trino targets (483 and 484), and publishes them as
-# assets on the GitHub Release for the tag. The connector release suffix is shared;
-# each archive's leading version identifies its exact Trino server target.
+# Triggered by pushing a shared connector version tag (e.g. v0.5.4) or manual dispatch.
+# Produces trino-ducklake-<trino>-<version>.zip and .tar.gz (each expands to a single
+# trino-ducklake-<trino>-<version>/ directory of jars — drop it into a Trino
+# coordinator/worker `plugin/` dir), plus .sha256 sidecars for BOTH supported Trino
+# targets (483 and 484). The connector release suffix is shared; each archive's leading
+# version identifies its exact Trino server target.
 #
-# No secrets required: this is a plain artifact release (not a Maven publish). The shared
-# dev.brikk.ducklake:ducklake-catalog dependency resolves from the repository build.gradle.kts
-# pins for its version (Maven Central for releases).
+# Both Trino targets must pass tag/version agreement (on tag refs), detekt, the JUnit
+# test suite (whose Gradle task graph executes verifyCatalogRelease before running tests),
+# and pluginDist packaging before the publish job attaches the verified archives to the
+# GitHub Release. Manual workflow_dispatch on a branch runs the full verification and
+# archive build as a dry run without publishing.
+#
+# Release builds run on the repository's JDK 25 toolchain (ci.yml separately preserves
+# the intentional JDK 26 CI-05 test run). No secrets required: this is a plain artifact
+# release (not a Maven publish). The shared dev.brikk.ducklake:ducklake-catalog
+# dependency resolves from the repository build.gradle.kts pins for its version.
 
 name: Release
 
@@ -23,32 +30,105 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  verify:
+    name: Verify & Package (Trino ${{ matrix.trino }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        trino: ['483', '484']
+    timeout-minutes: 60
     steps:
-      - name: Checkout
+      - name: Checkout (with submodules)
         uses: actions/checkout@v7
-        # No submodules: building the plugin jar + assembling runtime deps does not need the
-        # ducklake submodule (test-only).
+        with:
+          # Submodules are required for TestTrinoCorpusReplay (ducklake/test/sql).
+          submodules: recursive
 
       - name: Set up JDK 25 (Temurin)
         uses: actions/setup-java@v5
         with:
+          # Build, test, and package releases on the repository's JDK 25 toolchain.
           distribution: temurin
           java-version: '25'
 
       - name: Set up Gradle (with caching)
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Verify release tag matches project version
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: ./gradlew verifyReleaseTag -PtrinoVersion=${{ matrix.trino }} -PreleaseTag="$RELEASE_TAG" --stacktrace
+
+      # detekt and tests are split into sequential invocations ON PURPOSE (same memory
+      # ceiling rationale as ci.yml: detekt runs in the Gradle daemon while tests fork a
+      # 3 GB JVM).
+      - name: detekt (quality gate)
+        run: ./gradlew detekt -PtrinoVersion=${{ matrix.trino }} --stacktrace
+
+      - name: Tests and catalog release verification
+        # tasks.test depends on verifyCatalogRelease in build.gradle.kts, so catalog,
+        # catalog-test-fixtures, corpus-replay, and slt-format JAR SHA-256 verification
+        # runs automatically before JUnit without duplicating the check.
+        run: ./gradlew test -PtrinoVersion=${{ matrix.trino }} -Pkotlin.compiler.execution.strategy=in-process -Dducklake.corpus.dirs=general,catalog,time_travel,view --stacktrace
+
       - name: Build plugin distribution archives
+        run: ./gradlew pluginDist -PtrinoVersion=${{ matrix.trino }} --stacktrace
+
+      - name: Verify target archive checksums
         run: |
-          for trino in 483 484; do
-            ./gradlew pluginDist -PtrinoVersion="$trino" --stacktrace
-          done
+          cd build/distributions
+          sha256sum -c trino-ducklake-${{ matrix.trino }}-*.zip.sha256 trino-ducklake-${{ matrix.trino }}-*.tar.gz.sha256
+
+      - name: Upload verified plugin archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: plugin-dist-trino-${{ matrix.trino }}
+          path: |
+            build/distributions/*.zip
+            build/distributions/*.tar.gz
+            build/distributions/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload test & detekt reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-verify-reports-trino-${{ matrix.trino }}
+          path: |
+            build/reports
+            build/test-results
+          if-no-files-found: ignore
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: verify
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release verification script
+        uses: actions/checkout@v7
+
+      - name: Download verified plugin archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: plugin-dist-trino-*
+          path: build/distributions
+          merge-multiple: true
+
+      - name: Verify staged release archives and checksums
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: .github/scripts/verify-release-archives.sh "$RELEASE_TAG" build/distributions
 
       - name: Attach archives to the GitHub Release
         uses: softprops/action-gh-release@v2

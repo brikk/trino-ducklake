@@ -130,6 +130,49 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
     }
 
     @Test
+    fun probeBoundaryOnFirstFileOfPairGroupResumesWithoutSkippingOrCycling() {
+        val tableName = "probe_boundary_pair_group"
+        val table = "test_schema.$tableName"
+        try {
+            createProbeBoundaryFixture(tableName)
+            assertFileCount(table, 17)
+
+            withInstrumentedProcedure { harness ->
+                // Call 1: probes 15 singletons in groups 1..5 + first file of group 6 (probe 16 cutoff).
+                val call1 = harness.invoke(tableName, partial = false, maxCompactedFiles = 2L)
+                assertThat(call1.historicalColumnQueries).isLessThanOrEqualTo(3)
+                assertThat(call1.commits).isZero()
+                assertThat(call1.outputFilesCreated).isZero()
+                assertThat(harness.cursorCount()).isEqualTo(1)
+                assertFileCount(table, 17)
+
+                // Call 2: must resume BEFORE the unmatched first file of group 6 and compact the pair.
+                val call2 = harness.invoke(tableName, partial = false, maxCompactedFiles = 2L)
+                assertThat(call2.historicalColumnQueries).isLessThanOrEqualTo(1)
+                assertThat(call2.commits).`as`("call 2 must compact group 6 pair without skipping first file").isEqualTo(1)
+                assertThat(call2.outputFilesCreated).isEqualTo(1)
+                assertThat(harness.cursorCount()).`as`("cursor cleared after completing pass").isZero()
+                assertFileCount(table, 16)
+
+                // Call 3: no remaining pairs and no stuck cursor cycle.
+                val call3 = harness.invoke(tableName, partial = false, maxCompactedFiles = 2L)
+                assertThat(call3.commits).isZero()
+                assertThat(call3.outputFilesCreated).isZero()
+                assertThat(harness.cursorCount()).isZero()
+                assertFileCount(table, 16)
+            }
+
+            assertThat(computeScalar("SELECT sum(v) FROM $table WHERE c3 = 6")).isEqualTo(300L)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$table WHERE c3 = 6", 300L)
+            val expectedTotal = (1..3).sumOf { era -> (1..5).sumOf { part -> (era * 10 + part).toLong() } } + 300L
+            assertThat(computeScalar("SELECT sum(v) FROM $table")).isEqualTo(expectedTotal)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
     fun partialRewriteSchemaValidationIsBoundedAndPreservesDroppedColumnDetection() {
         val unchangedName = "partial_unchanged_20"
         val unchangedTable = "test_schema.$unchangedName"
@@ -211,6 +254,35 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
             tryDropTable(unrelatedTable)
             tryDropTable(droppedColTable)
             tryDropTable(smallControlTable)
+        }
+    }
+
+    private fun createProbeBoundaryFixture(tableName: String) {
+        val table = "test_schema.$tableName"
+        createDuckdbConnection().use { connection ->
+            connection.createStatement().use { statement ->
+                // Five earlier coarse groups (c = 1..5), each with 3 singleton eras (15 files),
+                // followed by coarse group c = 6 with a 2-file pair in era 3 (17 files total).
+                // Because only 3 distinct column eras exist, interval caching keeps historical
+                // queries at 3 (<= 8), so max_compacted_files=2 hits its 16-probe budget on
+                // the FIRST file of group c = 6.
+                statement.execute("CREATE TABLE ducklake_db.$table (c0 INT, v INT)")
+                statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                        "schema => 'test_schema', table_name => '$tableName')")
+                statement.execute("ALTER TABLE ducklake_db.$table SET PARTITIONED BY (c0)")
+                for (era in 1..3) {
+                    for (part in 1..5) {
+                        statement.execute("INSERT INTO ducklake_db.$table VALUES ($part, ${era * 10 + part})")
+                    }
+                    if (era < 3) {
+                        statement.execute("ALTER TABLE ducklake_db.$table RENAME COLUMN c${era - 1} TO c$era")
+                    }
+                }
+                // Pair in group c = 6 written after c = 1..5 so its files sort last in coarse order.
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (6, 100)")
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (6, 200)")
+                statement.execute("ALTER TABLE ducklake_db.$table RENAME COLUMN c2 TO c3")
+            }
         }
     }
 

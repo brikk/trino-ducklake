@@ -284,7 +284,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         val startIndex = findResumeStartIndex(orderedCoarse, cursorSnapshot.cursor)
         val effectiveCursor = if (startIndex >= 0) cursorSnapshot.cursor else null
         val resumeStart = if (startIndex >= 0) startIndex else 0
-        val scanOrder = (resumeStart until orderedCoarse.size) + (0 until resumeStart)
+        val scanOrder = resumeStart until orderedCoarse.size
 
         val capped = LinkedHashMap<PartitionGroup, List<DucklakeSplit>>()
         var budget = if (maxFiles > 0L) maxFiles else Long.MAX_VALUE
@@ -353,9 +353,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 budget -= take
             }
         }
-        val resumeCursor = computeResumeCursor(
-                coarse, scan.stoppedOnQueryBudget, scan.stoppedOnProbeBudget,
-                scan.stoppedWithRemainingFiles, scan.lastResolvedSplit, scan.lastCompletedEraEndSplit)
+        val resumeCursor = computeResumeCursor(coarse, scan)
         return UntrustedGroupOutcome(budget, resumeCursor)
     }
 
@@ -434,17 +432,20 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         split.beginSnapshot > cursor.resumeAfterBeginSnapshot ||
             (split.beginSnapshot == cursor.resumeAfterBeginSnapshot && split.dataFilePath > cursor.resumeAfterPath)
 
+    /**
+     * Computes the resume cursor when untrusted discovery stops before reaching the end of [coarse].
+     * On query- or probe-budget exhaustion, never advances past an unmatched file: backs up to the
+     * last completed era boundary, or to the start of [coarse] (`Long.MIN_VALUE, ""`) when no
+     * prior era completed and no pair was admitted in [coarse], so the next call re-probes the
+     * unmatched file alongside its partner instead of skipping it and cycling.
+     */
     private fun computeResumeCursor(
             coarse: CoarsePartitionGroup,
-            stoppedOnQueryBudget: Boolean,
-            stoppedOnProbeBudget: Boolean,
-            stoppedWithRemainingFiles: Boolean,
-            lastResolvedSplit: DucklakeSplit?,
-            lastCompletedEraEndSplit: DucklakeSplit?): DucklakeRewriteDiscoveryCursors.DiscoveryCursor? {
+            scan: UntrustedScanState): DucklakeRewriteDiscoveryCursors.DiscoveryCursor? {
         val anchor: DucklakeSplit? = when {
-            stoppedOnQueryBudget -> lastResolvedSplit
-            stoppedOnProbeBudget -> lastCompletedEraEndSplit ?: lastResolvedSplit
-            stoppedWithRemainingFiles -> lastCompletedEraEndSplit ?: lastResolvedSplit
+            scan.stoppedOnQueryBudget || scan.stoppedOnProbeBudget ->
+                scan.lastCompletedEraEndSplit ?: if (scan.admittedEras.isNotEmpty()) scan.lastResolvedSplit else null
+            scan.stoppedWithRemainingFiles -> scan.lastCompletedEraEndSplit ?: scan.lastResolvedSplit
             else -> return null
         }
         return if (anchor != null) {

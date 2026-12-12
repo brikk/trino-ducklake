@@ -10,7 +10,9 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.trino.testing.QueryFailedException
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
@@ -42,7 +44,10 @@ class TestDucklakeNativeSnapshotReads : AbstractDucklakeCrossEngineTest() {
             assertSnapshotRows(table, expected)
             native("INSERT INTO ducklake_db.$table VALUES (4)")
             expected.add(listOf(4L, snapshot()))
-            rewrite(name, true)
+            // Partial compaction refuses an ordinary-rewritten source whose row origins predate
+            // its visibility begin; ordinary recompaction still folds it cleanly.
+            assertThatThrownBy { rewrite(name, true) }.isInstanceOf(QueryFailedException::class.java)
+            rewrite(name, false)
             assertSnapshotRows(table, expected)
             assertThat(trinoRows("SELECT id,$INSERT_SNAPSHOT FROM $table FOR VERSION AS OF $first"))
                 .containsExactly(listOf(1L, first))

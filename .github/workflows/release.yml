@@ -60,7 +60,9 @@ jobs:
 
       - name: Verify release tag matches project version
         if: github.ref_type == 'tag'
-        run: ./gradlew verifyReleaseTag -PtrinoVersion=${{ matrix.trino }} -PreleaseTag="${{ github.ref_name }}" --stacktrace
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: ./gradlew verifyReleaseTag -PtrinoVersion=${{ matrix.trino }} -PreleaseTag="$RELEASE_TAG" --stacktrace
 
       # detekt and tests are split into sequential invocations ON PURPOSE (same memory
       # ceiling rationale as ci.yml: detekt runs in the Gradle daemon while tests fork a
@@ -124,7 +126,9 @@ jobs:
           merge-multiple: true
 
       - name: Verify staged release archives and checksums
-        run: .github/scripts/verify-release-archives.sh "${{ github.ref_name }}" build/distributions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: .github/scripts/verify-release-archives.sh "$RELEASE_TAG" build/distributions
 
       - name: Attach archives to the GitHub Release
         uses: softprops/action-gh-release@v2

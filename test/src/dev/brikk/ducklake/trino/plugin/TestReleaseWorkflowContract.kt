@@ -37,7 +37,10 @@ class TestReleaseWorkflowContract {
         assertThat(verifyJob).contains("java-version: '25'")
         assertThat(verifyJob).contains("if: github.ref_type == 'tag'")
         assertThat(verifyJob).contains(
-            "./gradlew verifyReleaseTag -PtrinoVersion=\${{ matrix.trino }} -PreleaseTag=\"\${{ github.ref_name }}\"",
+            "        env:\n" +
+                "          RELEASE_TAG: \${{ github.ref_name }}\n" +
+                "        run: ./gradlew verifyReleaseTag -PtrinoVersion=\${{ matrix.trino }} " +
+                "-PreleaseTag=\"\$RELEASE_TAG\" --stacktrace",
         )
         assertThat(verifyJob).contains("./gradlew detekt -PtrinoVersion=\${{ matrix.trino }}")
         assertThat(verifyJob).contains(
@@ -53,12 +56,20 @@ class TestReleaseWorkflowContract {
         assertThat(publishJob).contains("permissions:\n      contents: write")
         assertThat(publishJob).contains("uses: actions/download-artifact@v8")
         assertThat(publishJob).contains(
-            ".github/scripts/verify-release-archives.sh \"\${{ github.ref_name }}\" build/distributions",
+            "        env:\n" +
+                "          RELEASE_TAG: \${{ github.ref_name }}\n" +
+                "        run: .github/scripts/verify-release-archives.sh \"\$RELEASE_TAG\" build/distributions",
         )
         assertThat(publishJob).contains("uses: softprops/action-gh-release@v2")
         assertThat(publishJob).contains("fail_on_unmatched_files: true")
         assertThat(publishJob).contains("generate_release_notes: false")
         assertThat(publishJob).doesNotContain("./gradlew pluginDist")
+
+        val runLines = releaseYml.lines().filter { it.trimStart().startsWith("run:") }
+        assertThat(runLines).isNotEmpty()
+        assertThat(runLines).allSatisfy { line ->
+            assertThat(line).doesNotContain("\${{ github.")
+        }
     }
 
     @Test

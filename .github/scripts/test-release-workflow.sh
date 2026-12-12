@@ -51,6 +51,12 @@ assert any("./gradlew pluginDist" in c for c in run_cmds)
 assert not any("./gradlew verifyCatalogRelease" in c for c in run_cmds), (
     "verifyCatalogRelease should run via tasks.test dependency, not as a duplicate step"
 )
+verify_tag_steps = [s for s in verify_steps if "verifyReleaseTag" in s.get("run", "")]
+assert len(verify_tag_steps) == 1
+assert verify_tag_steps[0].get("env", {}).get("RELEASE_TAG") == "${{ github.ref_name }}", (
+    "verifyReleaseTag must pass github.ref_name via step-level env RELEASE_TAG"
+)
+assert '-PreleaseTag="$RELEASE_TAG"' in verify_tag_steps[0]["run"]
 
 publish = release["jobs"]["publish"]
 assert publish["needs"] == "verify" or publish["needs"] == ["verify"]
@@ -61,11 +67,23 @@ assert any(
     s.get("uses", "").startswith("softprops/action-gh-release@")
     for s in publish["steps"]
 )
-assert any(
-    ".github/scripts/verify-release-archives.sh" in s.get("run", "")
-    for s in publish["steps"]
+verify_archive_steps = [
+    s for s in publish["steps"]
+    if ".github/scripts/verify-release-archives.sh" in s.get("run", "")
+]
+assert len(verify_archive_steps) == 1
+assert verify_archive_steps[0].get("env", {}).get("RELEASE_TAG") == "${{ github.ref_name }}", (
+    "verify-release-archives.sh must pass github.ref_name via step-level env RELEASE_TAG"
 )
+assert '"$RELEASE_TAG"' in verify_archive_steps[0]["run"]
 assert not any("./gradlew pluginDist" in s.get("run", "") for s in publish["steps"])
+
+for job_name, job in release["jobs"].items():
+    for step in job.get("steps", []):
+        run_block = step.get("run", "")
+        assert "${{ github." not in run_block, (
+            f"unsafe direct github.* shell interpolation in {job_name} step {step.get('name')!r}"
+        )
 
 ci = workflows["ci.yml"]
 ci_steps = ci["jobs"]["build-and-test"]["steps"]
@@ -153,6 +171,15 @@ expect_fail "legacy target-prefixed tag" "$verify_script" "v483-${connector_vers
 expect_fail "missing v prefix" "$verify_script" "${connector_version}" "$good_dir"
 expect_fail "full ref path instead of bare tag" "$verify_script" "refs/tags/v${connector_version}" "$good_dir"
 
+injection_marker="$tmp_root/pwned"
+metachar_tag="v${connector_version}\$(touch ${injection_marker})"
+expect_fail "shell metacharacter tag via RELEASE_TAG" \
+  env RELEASE_TAG="$metachar_tag" bash -c '"$1" "$RELEASE_TAG" "$2"' _ "$verify_script" "$good_dir"
+if [[ -e "$injection_marker" ]]; then
+  echo "ERROR: shell metacharacters in RELEASE_TAG executed unexpectedly" >&2
+  exit 1
+fi
+
 missing_dir="$tmp_root/missing-484"
 cp -r "$good_dir" "$missing_dir"
 rm -f "$missing_dir/trino-ducklake-484-${connector_version}.tar.gz"
@@ -226,5 +253,11 @@ expect_fail "verifyReleaseTag with full refs/tags path" \
   "$gradlew_cmd" verifyReleaseTag -PreleaseTag="refs/tags/v${connector_version}" --no-daemon
 expect_fail "verifyReleaseTag with -Pr07CatalogCandidate enabled" \
   "$gradlew_cmd" verifyReleaseTag -Pr07CatalogCandidate -PreleaseTag="v${connector_version}" --no-daemon
+expect_fail "verifyReleaseTag with shell metacharacters via RELEASE_TAG" \
+  env RELEASE_TAG="$metachar_tag" bash -c '"$1" verifyReleaseTag -PreleaseTag="$RELEASE_TAG" --no-daemon' _ "$gradlew_cmd"
+if [[ -e "$injection_marker" ]]; then
+  echo "ERROR: shell metacharacters in RELEASE_TAG executed during verifyReleaseTag" >&2
+  exit 1
+fi
 
 echo "ALL RELEASE WORKFLOW TESTS PASSED"

@@ -100,6 +100,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
     private val trinoVersion: String = nodeVersion.toString()
     private val writerOptions: ParquetWriterOptions = ParquetWriterOptions.builder().build()
     private val pageSourceProvider: DucklakePageSourceProvider = pageSourceProviderFactory.createPageSourceProvider()
+    internal val discoveryCursors = DucklakeRewriteDiscoveryCursors()
 
     override fun get(): Procedure =
         systemProcedure(
@@ -180,9 +181,10 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
         val tableHandle = DucklakeTableHandle(schemaArg, tableArg, tableId, snapshotId)
         val matchedSplits: List<DucklakeSplit> = collectCandidateSplits(session, tableHandle, candidatesByPath.keys)
-        // Group splits by coarse partition first and apply max_compacted_files lazily so
-        // historical column/spec lookups only touch selected untrusted groups, never all files.
-        val groups: Map<PartitionGroup, List<DucklakeSplit>> = selectCappedGroups(
+        // Group splits by coarse partition first and apply max_compacted_files + per-call
+        // discovery budget lazily so historical column/spec lookups stay strictly bounded and
+        // resumable across repeated invocations.
+        val selection: SelectionResult = selectCappedGroups(
                 tableId,
                 matchedSplits,
                 candidatesByPath,
@@ -190,13 +192,24 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 activeSpecsById,
                 topLevelColumns,
                 maxCompactedFiles)
+        val groups: Map<PartitionGroup, List<DucklakeSplit>> = selection.groups
         if (groups.isEmpty()) {
-            log.info("rewrite_data_files: %s.%s — no partition has >= 2 compactable files; nothing to compact",
-                    schemaArg, tableArg)
+            discoveryCursors.advanceIfUnchanged(tableId, selection.cursorSnapshot, selection.nextCursor)
+            if (selection.discoveryBudget.exhausted) {
+                log.info("rewrite_data_files: %s.%s paused untrusted era discovery at per-call budget " +
+                        "(%d probes, %d historical queries); call again to resume",
+                        schemaArg, tableArg, selection.discoveryBudget.untrustedProbesUsed,
+                        selection.discoveryBudget.historicalQueriesUsed)
+            }
+            else {
+                log.info("rewrite_data_files: %s.%s — no partition has >= 2 compactable files; nothing to compact",
+                        schemaArg, tableArg)
+            }
             return
         }
         if (reclaimSourcesImmediately) {
-            validatePartialRewriteSchemaCompatibility(tableId, groups, allCatalogColumns, candidatesByPath)
+            validatePartialRewriteSchemaCompatibility(
+                    tableId, snapshotId, groups, allCatalogColumns, candidatesByPath, selection.discoveryBudget)
         }
 
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
@@ -210,10 +223,12 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
         val nonEmpty = outputs.filter { it.fragment.recordCount > 0L }
         if (nonEmpty.isEmpty()) {
+            discoveryCursors.advanceIfUnchanged(tableId, selection.cursorSnapshot, selection.nextCursor)
             log.info("rewrite_data_files: %s.%s merged to 0 live rows — skipping (no file written)", schemaArg, tableArg)
             return
         }
         commitRewrite(tableId, sourceIds, nonEmpty, snapshotId, reclaimSourcesImmediately, schemaArg, tableArg)
+        discoveryCursors.updateAfterCompaction(tableId, selection.nextCursor)
     }
 
     private fun filesWithInlinedDeletes(tableId: Long, snapshotId: Long, partial: Boolean): Set<Long> =
@@ -225,13 +240,24 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             emptySet()
         }
 
+    private data class SelectionResult(
+            val groups: Map<PartitionGroup, List<DucklakeSplit>>,
+            val discoveryBudget: EraDiscoveryBudget,
+            val cursorSnapshot: DucklakeRewriteDiscoveryCursors.CursorSnapshot,
+            val nextCursor: DucklakeRewriteDiscoveryCursors.DiscoveryCursor?)
+
+    private data class UntrustedGroupOutcome(
+            val remainingBudget: Long,
+            val resumeCursor: DucklakeRewriteDiscoveryCursors.DiscoveryCursor?)
+
     /**
      * Groups candidate splits by partition and enforces [maxFiles] (0 or negative = unlimited)
      * BEFORE querying historical column/spec eras. Coarse groups (active spec + stored partition
      * values + metadata validity) are built in-memory with zero extra catalog queries, ordered
      * deterministically by smallest member path, and consumed until the budget is exhausted.
-     * Untrusted partitioned coarse groups are refined lazily in O(1) per split (no rescanning of
-     * accumulated eras) under a strict per-call [EraDiscoveryBudget] independent of candidate count.
+     * Untrusted partitioned coarse groups are sorted by `(beginSnapshot, dataFilePath)` so files
+     * in each column era stay contiguous, refined lazily in O(1) per split under a strict per-call
+     * [EraDiscoveryBudget], and resumed across repeated calls via [discoveryCursors].
      */
     private fun selectCappedGroups(
             tableId: Long,
@@ -240,7 +266,9 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>>,
             activeSpecsById: Map<Long, DucklakePartitionSpec>,
             topLevelColumns: List<DucklakeColumn>,
-            maxFiles: Long): Map<PartitionGroup, List<DucklakeSplit>> {
+            maxFiles: Long): SelectionResult {
+        val discoveryBudget = eraDiscoveryBudgetFor(maxFiles)
+        val cursorSnapshot = discoveryCursors.get(tableId)
         val topLevelById: Map<Long, DucklakeColumn> = topLevelColumns.associateBy { it.columnId }
         val coarseGroups: Map<CoarsePartitionGroup, List<DucklakeSplit>> = matchedSplits
                 .groupBy {
@@ -249,21 +277,27 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 }
                 .filterValues { it.size >= 2 }
         if (coarseGroups.isEmpty()) {
-            return emptyMap()
+            return SelectionResult(emptyMap(), discoveryBudget, cursorSnapshot, nextCursor = null)
         }
 
         val orderedCoarse = coarseGroups.entries.sortedBy { entry -> entry.value.minOf { it.dataFilePath } }
+        val startIndex = findResumeStartIndex(orderedCoarse, cursorSnapshot.cursor)
+        val effectiveCursor = if (startIndex >= 0) cursorSnapshot.cursor else null
+        val resumeStart = if (startIndex >= 0) startIndex else 0
+        val scanOrder = (resumeStart until orderedCoarse.size) + (0 until resumeStart)
+
         val capped = LinkedHashMap<PartitionGroup, List<DucklakeSplit>>()
         var budget = if (maxFiles > 0L) maxFiles else Long.MAX_VALUE
-        val discoveryBudget = eraDiscoveryBudgetFor(maxFiles)
         val eraResolver = LazyEraResolver(tableId, activeSpecsById, topLevelColumns, discoveryBudget)
+        var nextCursor: DucklakeRewriteDiscoveryCursors.DiscoveryCursor? = null
 
-        for ((coarse, rawSplits) in orderedCoarse) {
+        for (index in scanOrder) {
             if (budget < 2L) {
                 break
             }
-            val sortedSplits = rawSplits.sortedBy { it.dataFilePath }
+            val (coarse, rawSplits) = orderedCoarse[index]
             if (coarse.preservePartitionMetadata || coarse.sourcePartitionId == null) {
+                val sortedSplits = rawSplits.sortedBy { it.dataFilePath }
                 val take = minOf(budget, sortedSplits.size.toLong()).toInt()
                 val group = PartitionGroup(
                         coarse.sourcePartitionId, coarse.sourcePartitionValues, coarse.preservePartitionMetadata, null)
@@ -271,49 +305,46 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 budget -= take
             }
             else if (!discoveryBudget.exhausted) {
-                budget = selectUntrustedCoarseGroup(
-                        coarse, sortedSplits, candidatesByPath, eraResolver, discoveryBudget, budget, capped)
+                val skipThrough = if (index == startIndex) effectiveCursor else null
+                val outcome = selectUntrustedCoarseGroup(
+                        coarse, rawSplits, skipThrough, candidatesByPath, eraResolver, discoveryBudget, budget, capped)
+                budget = outcome.remainingBudget
+                if (outcome.resumeCursor != null) {
+                    nextCursor = outcome.resumeCursor
+                }
             }
         }
-        if (discoveryBudget.exhausted) {
-            log.info("rewrite_data_files: stopped untrusted era discovery after %d probes / %d historical queries " +
-                    "(selected %d group(s))",
-                    discoveryBudget.untrustedProbesUsed, discoveryBudget.historicalQueriesUsed, capped.size)
+        return SelectionResult(capped, discoveryBudget, cursorSnapshot, nextCursor)
+    }
+
+    private fun findResumeStartIndex(
+            orderedCoarse: List<Map.Entry<CoarsePartitionGroup, List<DucklakeSplit>>>,
+            cursor: DucklakeRewriteDiscoveryCursors.DiscoveryCursor?): Int {
+        if (cursor == null) {
+            return -1
         }
-        return capped
+        return orderedCoarse.indexOfFirst { (coarse, _) ->
+            !coarse.preservePartitionMetadata &&
+                coarse.sourcePartitionId == cursor.sourcePartitionId &&
+                coarse.sourcePartitionValues == cursor.sourcePartitionValues
+        }
     }
 
     private fun selectUntrustedCoarseGroup(
             coarse: CoarsePartitionGroup,
-            sortedSplits: List<DucklakeSplit>,
+            rawSplits: List<DucklakeSplit>,
+            skipThrough: DucklakeRewriteDiscoveryCursors.DiscoveryCursor?,
             candidatesByPath: Map<String, DucklakeDataFile>,
             eraResolver: LazyEraResolver,
             discoveryBudget: EraDiscoveryBudget,
             initialBudget: Long,
-            out: MutableMap<PartitionGroup, List<DucklakeSplit>>): Long {
-        val byEra = HashMap<SourceEraKey, MutableList<DucklakeSplit>>()
-        val admittedEras = LinkedHashSet<SourceEraKey>()
-        var remainingBudget = initialBudget
-        val iterator = sortedSplits.iterator()
-        while (iterator.hasNext() && remainingBudget > 0L && discoveryBudget.tryConsumeProbe()) {
-            val split = iterator.next()
-            val file = candidatesByPath[split.dataFilePath]
-            if (file != null) {
-                val eraKey = eraResolver.tryEraKeyOf(file) ?: break
-                val eraSplits = byEra.getOrPut(eraKey) { mutableListOf() }
-                eraSplits.add(split)
-                if (eraSplits.size == 2 && remainingBudget >= 2L) {
-                    admittedEras.add(eraKey)
-                    remainingBudget -= 2L
-                }
-                else if (eraSplits.size > 2 && eraKey in admittedEras && remainingBudget >= 1L) {
-                    remainingBudget -= 1L
-                }
-            }
-        }
+            out: MutableMap<PartitionGroup, List<DucklakeSplit>>): UntrustedGroupOutcome {
+        val sortedSplits = rawSplits.sortedWith(compareBy<DucklakeSplit>({ it.beginSnapshot }, { it.dataFilePath }))
+        val splitsToScan = if (skipThrough == null) sortedSplits else sortedSplits.filter { isAfterCursor(it, skipThrough) }
+        val scan = scanUntrustedSplits(splitsToScan, candidatesByPath, eraResolver, discoveryBudget, initialBudget)
         var budget = initialBudget
-        for (eraKey in admittedEras) {
-            val eraSplits = byEra.getValue(eraKey)
+        for (eraKey in scan.admittedEras) {
+            val eraSplits = scan.byEra.getValue(eraKey)
             if (eraSplits.size >= 2 && budget >= 2L) {
                 val take = minOf(budget, eraSplits.size.toLong()).toInt()
                 val group = PartitionGroup(
@@ -322,7 +353,108 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 budget -= take
             }
         }
-        return budget
+        val resumeCursor = computeResumeCursor(
+                coarse, scan.stoppedOnQueryBudget, scan.stoppedOnProbeBudget,
+                scan.stoppedWithRemainingFiles, scan.lastResolvedSplit, scan.lastCompletedEraEndSplit)
+        return UntrustedGroupOutcome(budget, resumeCursor)
+    }
+
+    private class UntrustedScanState(
+            val byEra: HashMap<SourceEraKey, MutableList<DucklakeSplit>>,
+            val admittedEras: LinkedHashSet<SourceEraKey>,
+            val stoppedOnQueryBudget: Boolean,
+            val stoppedOnProbeBudget: Boolean,
+            val stoppedWithRemainingFiles: Boolean,
+            val lastResolvedSplit: DucklakeSplit?,
+            val lastCompletedEraEndSplit: DucklakeSplit?)
+
+    private fun scanUntrustedSplits(
+            splitsToScan: List<DucklakeSplit>,
+            candidatesByPath: Map<String, DucklakeDataFile>,
+            eraResolver: LazyEraResolver,
+            discoveryBudget: EraDiscoveryBudget,
+            initialBudget: Long): UntrustedScanState {
+        val byEra = HashMap<SourceEraKey, MutableList<DucklakeSplit>>()
+        val admittedEras = LinkedHashSet<SourceEraKey>()
+        var remainingBudget = initialBudget
+        var currentRunEraKey: SourceEraKey? = null
+        var lastResolvedSplit: DucklakeSplit? = null
+        var lastCompletedEraEndSplit: DucklakeSplit? = null
+        var stoppedOnQueryBudget = false
+        var stoppedOnProbeBudget = false
+
+        val iterator = splitsToScan.iterator()
+        while (iterator.hasNext() && remainingBudget > 0L && !discoveryBudget.exhausted) {
+            if (!discoveryBudget.tryConsumeProbe()) {
+                stoppedOnProbeBudget = true
+            }
+            else {
+                val split = iterator.next()
+                val file = candidatesByPath[split.dataFilePath]
+                val eraKey = file?.let { eraResolver.tryEraKeyOf(it) }
+                if (file != null && eraKey == null) {
+                    stoppedOnQueryBudget = true
+                }
+                else if (eraKey != null) {
+                    if (currentRunEraKey != null && eraKey != currentRunEraKey) {
+                        lastCompletedEraEndSplit = lastResolvedSplit
+                    }
+                    currentRunEraKey = eraKey
+                    lastResolvedSplit = split
+                    remainingBudget = recordEraSplit(eraKey, split, byEra, admittedEras, remainingBudget)
+                }
+            }
+        }
+        return UntrustedScanState(
+                byEra, admittedEras, stoppedOnQueryBudget, stoppedOnProbeBudget,
+                remainingBudget == 0L && iterator.hasNext(), lastResolvedSplit, lastCompletedEraEndSplit)
+    }
+
+    private fun recordEraSplit(
+            eraKey: SourceEraKey,
+            split: DucklakeSplit,
+            byEra: MutableMap<SourceEraKey, MutableList<DucklakeSplit>>,
+            admittedEras: MutableSet<SourceEraKey>,
+            remainingBudget: Long): Long {
+        val eraSplits = byEra.getOrPut(eraKey) { mutableListOf() }
+        eraSplits.add(split)
+        if (eraSplits.size == 2 && remainingBudget >= 2L) {
+            admittedEras.add(eraKey)
+            return remainingBudget - 2L
+        }
+        if (eraSplits.size > 2 && eraKey in admittedEras && remainingBudget >= 1L) {
+            return remainingBudget - 1L
+        }
+        return remainingBudget
+    }
+
+    private fun isAfterCursor(
+            split: DucklakeSplit,
+            cursor: DucklakeRewriteDiscoveryCursors.DiscoveryCursor): Boolean =
+        split.beginSnapshot > cursor.resumeAfterBeginSnapshot ||
+            (split.beginSnapshot == cursor.resumeAfterBeginSnapshot && split.dataFilePath > cursor.resumeAfterPath)
+
+    private fun computeResumeCursor(
+            coarse: CoarsePartitionGroup,
+            stoppedOnQueryBudget: Boolean,
+            stoppedOnProbeBudget: Boolean,
+            stoppedWithRemainingFiles: Boolean,
+            lastResolvedSplit: DucklakeSplit?,
+            lastCompletedEraEndSplit: DucklakeSplit?): DucklakeRewriteDiscoveryCursors.DiscoveryCursor? {
+        val anchor: DucklakeSplit? = when {
+            stoppedOnQueryBudget -> lastResolvedSplit
+            stoppedOnProbeBudget -> lastCompletedEraEndSplit ?: lastResolvedSplit
+            stoppedWithRemainingFiles -> lastCompletedEraEndSplit ?: lastResolvedSplit
+            else -> return null
+        }
+        return if (anchor != null) {
+            DucklakeRewriteDiscoveryCursors.DiscoveryCursor(
+                    coarse.sourcePartitionId, coarse.sourcePartitionValues, anchor.beginSnapshot, anchor.dataFilePath)
+        }
+        else {
+            DucklakeRewriteDiscoveryCursors.DiscoveryCursor(
+                    coarse.sourcePartitionId, coarse.sourcePartitionValues, Long.MIN_VALUE, "")
+        }
     }
 
     private fun eraDiscoveryBudgetFor(maxFiles: Long): EraDiscoveryBudget {
@@ -342,7 +474,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
     }
 
     private class EraDiscoveryBudget(
-            private val maxHistoricalQueries: Long,
+            val maxHistoricalQueries: Long,
             private val maxUntrustedProbes: Long) {
         var historicalQueriesUsed: Long = 0L
             private set
@@ -487,41 +619,64 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
     /**
      * Refuses partial (`reclaim_sources_immediately = true`) compaction before writing any file or
      * retiring any source whenever a selected source file's schema at `begin_snapshot` differs from
-     * the current schema (column promotion, rename, add/drop, or nested field evolution). Partial
-     * outputs are written in the current physical schema and backdated to `min(source.beginSnapshot)`
-     * while immediately deleting sources, so a widened physical column (e.g. DOUBLE) would fail
-     * historical reads (e.g. REAL) and dropped columns would lose historical values.
+     * the current schema (column promotion, rename, add/drop, or nested field evolution). Uses the
+     * catalog's monotonic `schema_version` as an O(1) fast path for unchanged tables, and otherwise
+     * verifies distinct source snapshots against [discoveryBudget] so dropped columns are still
+     * detected without unbounded per-file catalog queries.
      */
     private fun validatePartialRewriteSchemaCompatibility(
             tableId: Long,
+            readSnapshotId: Long,
             groups: Map<PartitionGroup, List<DucklakeSplit>>,
             allCatalogColumns: List<DucklakeColumn>,
-            candidatesByPath: Map<String, DucklakeDataFile>) {
+            candidatesByPath: Map<String, DucklakeDataFile>,
+            discoveryBudget: EraDiscoveryBudget) {
+        val selectedFiles = groups.values.flatten().mapNotNull { candidatesByPath[it.dataFilePath] }
+        if (selectedFiles.isEmpty()) {
+            return
+        }
+        for (file in selectedFiles) {
+            if (allCatalogColumns.any { file.beginSnapshot < it.beginSnapshot }) {
+                rejectPartialRewrite(
+                        "Cannot run rewrite_data_files with reclaim_sources_immediately=true across schema evolution: " +
+                                "source file ${file.dataFileId} (begin_snapshot=${file.beginSnapshot}) predates current column versions; " +
+                                "run ordinary rewrite_data_files (reclaim_sources_immediately=false) instead")
+            }
+        }
+        val minSourceBegin = selectedFiles.minOf { it.beginSnapshot }
+        val minSnapshot = catalog.getSnapshot(minSourceBegin)
+        val readSnapshot = catalog.getSnapshot(readSnapshotId)
+        if (minSnapshot != null && readSnapshot != null && minSnapshot.schemaVersion == readSnapshot.schemaVersion) {
+            return
+        }
+
         val currentVersions: Set<Pair<Long, Long>> =
                 allCatalogColumns.mapTo(mutableSetOf()) { it.columnId to it.beginSnapshot }
         val checkedSnapshots = mutableSetOf<Long>()
-        for (splits in groups.values) {
-            for (split in splits) {
-                val file = candidatesByPath[split.dataFilePath] ?: continue
-                val sourceBegin = file.beginSnapshot
-                if (allCatalogColumns.any { sourceBegin < it.beginSnapshot }) {
-                    throw TrinoException(NOT_SUPPORTED,
-                            "Cannot run rewrite_data_files with reclaim_sources_immediately=true across schema evolution: " +
-                                    "source file ${file.dataFileId} (begin_snapshot=$sourceBegin) predates current column versions; " +
-                                    "run ordinary rewrite_data_files (reclaim_sources_immediately=false) instead")
+        for (file in selectedFiles) {
+            val sourceBegin = file.beginSnapshot
+            if (checkedSnapshots.add(sourceBegin)) {
+                if (!discoveryBudget.tryConsumeHistoricalQuery()) {
+                    rejectPartialRewrite(
+                            "Cannot verify schema compatibility for rewrite_data_files with " +
+                                    "reclaim_sources_immediately=true: distinct source snapshots exceed per-call " +
+                                    "historical query budget (${discoveryBudget.maxHistoricalQueries}); pass a smaller " +
+                                    "max_compacted_files or run ordinary rewrite_data_files instead")
                 }
-                if (checkedSnapshots.add(sourceBegin)) {
-                    val eraVersions: Set<Pair<Long, Long>> = catalog.getAllColumnsWithParentage(tableId, sourceBegin)
-                            .mapTo(mutableSetOf()) { it.columnId to it.beginSnapshot }
-                    if (eraVersions != currentVersions) {
-                        throw TrinoException(NOT_SUPPORTED,
-                                "Cannot run rewrite_data_files with reclaim_sources_immediately=true across schema evolution: " +
-                                        "source file ${file.dataFileId} (begin_snapshot=$sourceBegin) has a different schema than the current snapshot; " +
-                                        "run ordinary rewrite_data_files (reclaim_sources_immediately=false) instead")
-                    }
+                val eraVersions: Set<Pair<Long, Long>> = catalog.getAllColumnsWithParentage(tableId, sourceBegin)
+                        .mapTo(mutableSetOf()) { it.columnId to it.beginSnapshot }
+                if (eraVersions != currentVersions) {
+                    rejectPartialRewrite(
+                            "Cannot run rewrite_data_files with reclaim_sources_immediately=true across schema evolution: " +
+                                    "source file ${file.dataFileId} (begin_snapshot=$sourceBegin) has a different schema than the current snapshot; " +
+                                    "run ordinary rewrite_data_files (reclaim_sources_immediately=false) instead")
                 }
             }
         }
+    }
+
+    private fun rejectPartialRewrite(message: String): Nothing {
+        throw TrinoException(NOT_SUPPORTED, message)
     }
 
     /**

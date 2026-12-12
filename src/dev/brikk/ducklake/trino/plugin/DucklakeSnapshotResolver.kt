@@ -20,6 +20,7 @@ import dev.brikk.ducklake.catalog.DucklakeSnapshot
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS
 import io.trino.spi.StandardErrorCode.INVALID_SESSION_PROPERTY
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ConnectorSession
 import java.time.Instant
@@ -49,6 +50,50 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
             : this(catalog,
                     config.getDefaultSnapshotId().let { if (it.isPresent) it.asLong else null },
                     config.getDefaultSnapshotTimestamp().orElse(null))
+
+    /**
+     * Describes the active user-configured read snapshot pin (catalog default or session
+     * property), or `null` when mutations are allowed. The internal format-1.1 transaction
+     * snapshot pin ([pinCurrentSnapshot]) is deliberately distinct and is never reported here.
+     */
+    fun activeUserReadPin(session: ConnectorSession): String? {
+        if (catalogDefaultSnapshotId != null) {
+            return "catalog property ducklake.default-snapshot-id=$catalogDefaultSnapshotId is set; " +
+                    "use an unpinned catalog to write"
+        }
+        if (catalogDefaultSnapshotTimestamp != null) {
+            return "catalog property ducklake.default-snapshot-timestamp=$catalogDefaultSnapshotTimestamp is set; " +
+                    "use an unpinned catalog to write"
+        }
+
+        val sessionSnapshotId = DucklakeSessionProperties.getReadSnapshotId(session)
+        val sessionSnapshotTimestamp = DucklakeSessionProperties.getReadSnapshotTimestamp(session)
+        return when {
+            sessionSnapshotId.isPresent && sessionSnapshotTimestamp.isPresent ->
+                "session properties ${DucklakeSessionProperties.READ_SNAPSHOT_ID} and " +
+                        "${DucklakeSessionProperties.READ_SNAPSHOT_TIMESTAMP} are set; reset them to write"
+            sessionSnapshotId.isPresent ->
+                "session property ${DucklakeSessionProperties.READ_SNAPSHOT_ID}=${sessionSnapshotId.asLong} is set; " +
+                        "reset ${DucklakeSessionProperties.READ_SNAPSHOT_ID} to write"
+            sessionSnapshotTimestamp.isPresent ->
+                "session property ${DucklakeSessionProperties.READ_SNAPSHOT_TIMESTAMP}=" +
+                        "${sessionSnapshotTimestamp.get()} is set; " +
+                        "reset ${DucklakeSessionProperties.READ_SNAPSHOT_TIMESTAMP} to write"
+            else -> null
+        }
+    }
+
+    fun isUserReadPinned(session: ConnectorSession): Boolean = activeUserReadPin(session) != null
+
+    /**
+     * Enforces the read-only pin contract: any user-configured session or catalog snapshot pin
+     * refuses connector mutations unconditionally, even when the pin equals the current snapshot.
+     */
+    fun requireWritable(session: ConnectorSession) {
+        activeUserReadPin(session)?.let { reason ->
+            throw TrinoException(NOT_SUPPORTED, "DuckLake mutations are disabled while read snapshot is pinned ($reason)")
+        }
+    }
 
     fun resolveSnapshotId(session: ConnectorSession): Long {
         return resolveSnapshotId(session, null, null)

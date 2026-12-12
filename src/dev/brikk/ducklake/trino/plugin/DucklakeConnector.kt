@@ -53,10 +53,13 @@ class DucklakeConnector @Inject constructor(
     tableFunctions: Set<@JvmSuppressWildcards ConnectorTableFunction>,
     private val functionProvider: DucklakeFunctionProvider,
     private val catalog: DucklakeCatalog,
-    private val config: DucklakeConfig) : Connector {
+    private val config: DucklakeConfig,
+    snapshotResolver: DucklakeSnapshotResolver) : Connector {
     private val sessionProperties: List<PropertyMetadata<*>> = ImmutableList.copyOf(ducklakeSessionProperties.getSessionProperties())
     private val tableProperties: List<PropertyMetadata<*>> = ImmutableList.copyOf(ducklakeTableProperties.tableProperties)
-    private val procedures: Set<Procedure> = procedures.toSet()
+    private val procedures: Set<Procedure> = procedures
+            .map { DucklakeProcedureSupport.guardWritable(it, snapshotResolver) }
+            .toSet()
     private val tableFunctions: Set<ConnectorTableFunction> = tableFunctions
             .map { ClassLoaderSafeConnectorTableFunction(it, javaClass.classLoader) }
             .toSet()

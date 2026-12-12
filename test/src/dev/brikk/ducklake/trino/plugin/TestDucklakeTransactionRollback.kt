@@ -31,7 +31,6 @@ import io.trino.spi.connector.ConnectorViewDefinition
 import io.trino.spi.connector.RetryMode
 import io.trino.spi.connector.SchemaTableName
 import io.trino.spi.type.BigintType.BIGINT
-import io.trino.testing.connector.TestingConnectorSession.SESSION
 import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -57,6 +56,7 @@ class TestDucklakeTransactionRollback {
     private val viewCalls = mutableListOf<String>()
     private val writeCodec = JsonCodec.jsonCodec(DucklakeWriteFragment::class.java)
     private val ctas = SchemaTableName("test_schema", "ctas")
+    private val session = testingDucklakeSession()
 
     @BeforeEach
     fun setUp() {
@@ -127,7 +127,7 @@ class TestDucklakeTransactionRollback {
         transactions.begin(transaction)
         val metadata = transactions.getMetadata(transaction)
         for (name in listOf("first", "second", "third")) {
-            metadata.beginCreateTable(SESSION,
+            metadata.beginCreateTable(session,
                 ConnectorTableMetadata(SchemaTableName("test_schema", name), listOf(ColumnMetadata("id", BIGINT))),
                 Optional.empty(), RetryMode.NO_RETRIES, false)
         }
@@ -253,12 +253,12 @@ class TestDucklakeTransactionRollback {
         val transaction = DucklakeTransactionHandle()
         transactions.begin(transaction)
         val metadata = transactions.getMetadata(transaction)
-        metadata.createView(SESSION, view, viewDefinition("SELECT 1 AS id"), emptyMap(), false)
+        metadata.createView(session, view, viewDefinition("SELECT 1 AS id"), emptyMap(), false)
         val original = rawCatalog.getView(view.schemaName, view.tableName, rawCatalog.currentSnapshotId)!!
         viewCalls.clear()
         viewWriteFailure = DucklakeException("catalog rejected the view write")
 
-        assertThatThrownBy { metadata.createView(SESSION, view, viewDefinition("SELECT 2 AS id"), emptyMap(), true) }
+        assertThatThrownBy { metadata.createView(session, view, viewDefinition("SELECT 2 AS id"), emptyMap(), true) }
                 .isInstanceOf(TrinoException::class.java)
 
         assertThat(viewCalls).containsExactly("replaceViewMetadata")
@@ -267,7 +267,7 @@ class TestDucklakeTransactionRollback {
 
         viewWriteFailure = null
         val before = rawCatalog.currentSnapshotId
-        metadata.createView(SESSION, view, viewDefinition("SELECT 2 AS id"), emptyMap(), true)
+        metadata.createView(session, view, viewDefinition("SELECT 2 AS id"), emptyMap(), true)
         val replaced = rawCatalog.getView(view.schemaName, view.tableName, rawCatalog.currentSnapshotId)!!
         assertThat(replaced.sql).isEqualTo("SELECT 2 AS id")
         assertThat(replaced.viewId).isEqualTo(original.viewId)
@@ -276,12 +276,12 @@ class TestDucklakeTransactionRollback {
     }
 
     private fun DucklakeMetadata.beginCtas(): DucklakeWritableTableHandle =
-            beginCreateTable(SESSION,
+            beginCreateTable(session,
                     ConnectorTableMetadata(ctas, listOf(ColumnMetadata("id", BIGINT))),
                     Optional.empty(), RetryMode.NO_RETRIES, false) as DucklakeWritableTableHandle
 
     private fun DucklakeMetadata.finishCtas(handle: DucklakeWritableTableHandle) {
-        finishCreateTable(SESSION, handle, listOf(fragment()), emptyList())
+        finishCreateTable(session, handle, listOf(fragment()), emptyList())
     }
 
     private fun fragment() = utf8Slice(writeCodec.toJson(

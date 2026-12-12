@@ -32,12 +32,15 @@ import java.util.Optional
 
 /** Compile-time adapters: only the selected server's SPI is present in the plugin. */
 abstract class DucklakeMetadataSpi : ConnectorMetadata {
-    protected abstract fun finishDucklakeMerge(mergeTableHandle: ConnectorMergeTableHandle, fragments: Collection<Slice>)
+    protected abstract fun finishDucklakeMerge(
+        session: ConnectorSession,
+        mergeTableHandle: ConnectorMergeTableHandle,
+        fragments: Collection<Slice>)
 
     override fun finishMerge(session: ConnectorSession, mergeTableHandle: ConnectorMergeTableHandle,
         sourceTableHandles: List<ConnectorTableHandle>, fragments: Collection<Slice>,
         computedStatistics: Collection<ComputedStatistics>) =
-        finishDucklakeMerge(mergeTableHandle, fragments)
+        finishDucklakeMerge(session, mergeTableHandle, fragments)
 }
 
 abstract class DucklakePageSinkProviderSpi : ConnectorPageSinkProvider {

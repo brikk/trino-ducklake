@@ -33,6 +33,14 @@ import java.lang.invoke.MethodType
 internal object DucklakeProcedureSupport {
     const val DEFAULT_RETENTION: String = "7d"
 
+    private val REQUIRE_WRITABLE_SESSION: MethodHandle = MethodHandles.lookup().findStatic(
+            DucklakeProcedureSupport::class.java,
+            "requireWritableSession",
+            MethodType.methodType(
+                    ConnectorSession::class.java,
+                    DucklakeSnapshotResolver::class.java,
+                    ConnectorSession::class.java))
+
     /** A `system.<name>` procedure bound to the public method [methodName] of [target]. */
     fun systemProcedure(
             name: String,
@@ -44,6 +52,34 @@ internal object DucklakeProcedureSupport {
         val type = MethodType.methodType(Void.TYPE, ConnectorSession::class.java, *parameterTypes)
         val handle: MethodHandle = MethodHandles.publicLookup().findVirtual(target.javaClass, methodName, type)
         return Procedure("system", name, arguments, handle.bindTo(target), true)
+    }
+
+    /**
+     * Wraps [procedure] so every invocation enforces [DucklakeSnapshotResolver.requireWritable] on
+     * its leading [ConnectorSession] argument before entering the procedure body.
+     */
+    fun guardWritable(procedure: Procedure, snapshotResolver: DucklakeSnapshotResolver): Procedure {
+        val handle = procedure.methodHandle
+        require(handle.type().parameterCount() > 0 && handle.type().parameterType(0) == ConnectorSession::class.java) {
+            "Expected leading ConnectorSession parameter on procedure ${procedure.schema}.${procedure.name}"
+        }
+        val guard = REQUIRE_WRITABLE_SESSION.bindTo(snapshotResolver)
+        return Procedure(
+                procedure.schema,
+                procedure.name,
+                procedure.arguments,
+                MethodHandles.filterArguments(handle, 0, guard),
+                procedure.requiresNamedArguments())
+    }
+
+    @JvmStatic
+    @Suppress("unused") // bound via MethodHandle
+    private fun requireWritableSession(
+            snapshotResolver: DucklakeSnapshotResolver,
+            session: ConnectorSession,
+    ): ConnectorSession {
+        snapshotResolver.requireWritable(session)
+        return session
     }
 
     fun requireArg(value: String?, name: String): String {

@@ -51,6 +51,32 @@ internal fun parquetFooterSize(fileMetaData: FileMetaData, what: String): Long =
     }
 
 /**
+ * Best-effort cleanup for a procedure Parquet output whose write failed before completion,
+ * covering stream-open, writer-constructor, and write/finish failure stages without masking the
+ * primary failure.
+ */
+internal fun abortUnfinishedParquetOutput(
+        parquetWriter: ParquetWriter?,
+        outputStream: OutputStream?,
+        fileSystem: TrinoFileSystem,
+        location: Location,
+        log: Logger) {
+    parquetWriter?.let { raw ->
+        runCatching { raw.close() }.onFailure { failure ->
+            log.warn(failure, "Failed to close Parquet writer for %s", location)
+        }
+    }
+    outputStream?.let { stream ->
+        runCatching { stream.close() }.onFailure { failure ->
+            log.warn(failure, "Failed to close Parquet output stream for %s", location)
+        }
+        runCatching { fileSystem.deleteFile(location) }.onFailure { failure ->
+            log.warn(failure, "Failed to delete partial Parquet file %s", location)
+        }
+    }
+}
+
+/**
  * [DucklakeFileWriter] that delegates to Trino's [ParquetWriter], streaming
  * directly to the destination via [TrinoOutputFile] (no local staging).
  */

@@ -14,14 +14,13 @@
 package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.catalog.DucklakeException
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeTable
-import dev.brikk.ducklake.catalog.TransactionConflictException
 import io.airlift.units.Duration
 import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
 import io.trino.spi.StandardErrorCode.SCHEMA_NOT_FOUND
 import io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND
-import io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.procedure.Procedure
@@ -41,6 +40,11 @@ internal object DucklakeProcedureSupport {
                     DucklakeSnapshotResolver::class.java,
                     ConnectorSession::class.java))
 
+    private val TRANSLATE_CATALOG_EXCEPTION: MethodHandle = MethodHandles.lookup().findStatic(
+            DucklakeProcedureSupport::class.java,
+            "translateCatalogException",
+            MethodType.methodType(Void.TYPE, DucklakeException::class.java))
+
     /** A `system.<name>` procedure bound to the public method [methodName] of [target]. */
     fun systemProcedure(
             name: String,
@@ -51,7 +55,11 @@ internal object DucklakeProcedureSupport {
     ): Procedure {
         val type = MethodType.methodType(Void.TYPE, ConnectorSession::class.java, *parameterTypes)
         val handle: MethodHandle = MethodHandles.publicLookup().findVirtual(target.javaClass, methodName, type)
-        return Procedure("system", name, arguments, handle.bindTo(target), true)
+        val translated: MethodHandle = MethodHandles.catchException(
+                handle.bindTo(target),
+                DucklakeException::class.java,
+                TRANSLATE_CATALOG_EXCEPTION)
+        return Procedure("system", name, arguments, translated, true)
     }
 
     /**
@@ -80,6 +88,12 @@ internal object DucklakeProcedureSupport {
     ): ConnectorSession {
         snapshotResolver.requireWritable(session)
         return session
+    }
+
+    @JvmStatic
+    @Suppress("unused") // bound via MethodHandle
+    private fun translateCatalogException(exception: DucklakeException) {
+        throw DucklakeCatalogExceptions.translateCatalogException(exception)
     }
 
     fun requireArg(value: String?, name: String): String {
@@ -116,8 +130,10 @@ internal object DucklakeProcedureSupport {
     }
 
     fun resolveSchema(catalog: DucklakeCatalog, schemaName: String, snapshotId: Long): DucklakeSchema =
-        catalog.getSchema(schemaName, snapshotId)
-                ?: throw TrinoException(SCHEMA_NOT_FOUND, "Schema not found: $schemaName")
+        translatingCatalogExceptions {
+            catalog.getSchema(schemaName, snapshotId)
+                    ?: throw TrinoException(SCHEMA_NOT_FOUND, "Schema not found: $schemaName")
+        }
 
     fun resolveTable(
             catalog: DucklakeCatalog,
@@ -126,16 +142,18 @@ internal object DucklakeProcedureSupport {
             snapshotId: Long,
     ): Pair<DucklakeSchema, DucklakeTable> {
         val schema = resolveSchema(catalog, schemaName, snapshotId)
-        val table = catalog.getTable(schemaName, tableName, snapshotId)
-                ?: throw TrinoException(TABLE_NOT_FOUND, "Table not found: $schemaName.$tableName")
+        val table = translatingCatalogExceptions {
+            catalog.getTable(schemaName, tableName, snapshotId)
+                    ?: throw TrinoException(TABLE_NOT_FOUND, "Table not found: $schemaName.$tableName")
+        }
         return schema to table
     }
 
-    inline fun <T> translatingConflicts(commit: () -> T): T =
+    inline fun <T> translatingCatalogExceptions(action: () -> T): T =
         try {
-            commit()
+            action()
         }
-        catch (e: TransactionConflictException) {
-            throw TrinoException(TRANSACTION_CONFLICT, e.message, e)
+        catch (e: DucklakeException) {
+            throw DucklakeCatalogExceptions.translateCatalogException(e)
         }
 }

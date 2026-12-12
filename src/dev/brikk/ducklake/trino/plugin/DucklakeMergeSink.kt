@@ -339,9 +339,6 @@ open class DucklakeMergeSink(
         val tableDataPath: String = mergeHandle.insertHandle.tableDataPath
         val filePath: Location = Location.of(tableDataPath).appendPath(fileName)
 
-        val outputFile = fileSystem.newOutputFile(filePath)
-        val outputStream: OutputStream = outputFile.create()
-
         val columnNames: List<String> = listOf(
                 DucklakeDeleteFileReader.SPEC_FILE_PATH_COLUMN,
                 DucklakeDeleteFileReader.SPEC_POSITION_COLUMN)
@@ -350,15 +347,29 @@ open class DucklakeMergeSink(
         val schemaConverter = ParquetSchemaConverter(
                 columnTypes, columnNames, false, false)
 
-        val parquetWriter = ParquetWriter(
-                outputStream,
-                schemaConverter.messageType,
-                schemaConverter.primitiveTypes,
-                writerOptions,
-                CompressionCodec.ZSTD,
-                trinoVersion,
-                java.util.Optional.empty(),
-                java.util.Optional.empty())
+        val outputFile = fileSystem.newOutputFile(filePath)
+        var outputStream: OutputStream? = null
+        var ownedByWriter = false
+        val parquetWriter: ParquetWriter
+        try {
+            val stream = outputFile.create()
+            outputStream = stream
+            parquetWriter = ParquetWriter(
+                    stream,
+                    schemaConverter.messageType,
+                    schemaConverter.primitiveTypes,
+                    writerOptions,
+                    CompressionCodec.ZSTD,
+                    trinoVersion,
+                    java.util.Optional.empty(),
+                    java.util.Optional.empty())
+            ownedByWriter = true
+        }
+        finally {
+            if (!ownedByWriter) {
+                outputStream?.let { stream -> runCatching { stream.close() } }
+            }
+        }
 
         parquetWriter.use {
             val dataFilePathSlice: Slice = Slices.utf8Slice(range.dataFilePath)
@@ -395,8 +406,19 @@ open class DucklakeMergeSink(
             filesById[dataFileId]
 
     override fun abort() {
-        lineageInsertSink?.abort()
-        insertSink.abort()
+        var firstFailure: Throwable? = null
+        for (sink in listOfNotNull(lineageInsertSink, insertSink)) {
+            runCatching { sink.abort() }.onFailure { failure ->
+                val primary = firstFailure
+                if (primary == null) {
+                    firstFailure = failure
+                }
+                else if (primary !== failure) {
+                    primary.addSuppressed(failure)
+                }
+            }
+        }
+        firstFailure?.let { throw it }
         // Delete files written during this operation will become orphans —
         // cleaned up by DuckLake's maintenance procedures
     }

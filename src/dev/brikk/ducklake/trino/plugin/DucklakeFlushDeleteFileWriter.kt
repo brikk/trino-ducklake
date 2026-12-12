@@ -14,6 +14,7 @@
 package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeDeleteFragment
+import io.airlift.log.Logger
 import io.airlift.slice.DynamicSliceOutput
 import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
@@ -35,7 +36,19 @@ import io.trino.spi.type.VarcharType.VARCHAR
 internal class DucklakeFlushDeleteFileWriter(
         private val fileSystem: TrinoFileSystem,
         private val writerOptions: ParquetWriterOptions,
-        private val trinoVersion: String)
+        private val trinoVersion: String,
+        private val parquetWriterFactory: (java.io.OutputStream, org.apache.parquet.schema.MessageType, Map<List<String>, Type>) -> ParquetWriter =
+            { outputStream, messageType, primitiveTypes ->
+                ParquetWriter(
+                        outputStream,
+                        messageType,
+                        primitiveTypes,
+                        writerOptions,
+                        CompressionCodec.ZSTD,
+                        trinoVersion,
+                        Optional.empty(),
+                        Optional.empty())
+            })
 {
     data class DeletedPosition(val position: Long, val snapshotId: Long)
 
@@ -51,29 +64,30 @@ internal class DucklakeFlushDeleteFileWriter(
         val columnTypes = listOf<Type>(VARCHAR, BIGINT, BIGINT)
         val schemaConverter = deleteSchemaConverter(columnTypes)
         val fileName = "ducklake-delete-${UUID.randomUUID()}.parquet"
-        val outputStream = fileSystem.newOutputFile(Location.of(tableDataPath).appendPath(fileName)).create()
-        val parquetWriter = ParquetWriter(
-                outputStream,
-                annotatedDeleteSchema(schemaConverter),
-                schemaConverter.primitiveTypes,
-                writerOptions,
-                CompressionCodec.ZSTD,
-                trinoVersion,
-                Optional.empty(),
-                Optional.empty())
-        var closed = false
+        val location = Location.of(tableDataPath).appendPath(fileName)
+        var outputStream: java.io.OutputStream? = null
+        var parquetWriter: ParquetWriter? = null
+        var completed = false
         try {
+            val stream = fileSystem.newOutputFile(location).create()
+            outputStream = stream
+            val writer = parquetWriterFactory(
+                    stream,
+                    annotatedDeleteSchema(schemaConverter),
+                    schemaConverter.primitiveTypes)
+            parquetWriter = writer
             val rows = deletions.map { listOf<Any?>(dataFilePath, it.position, it.snapshotId) }
             DucklakePageSourceDrains.drain(RecordPageSource(InMemoryRecordSet(columnTypes, rows))) { sourcePage ->
-                parquetWriter.write(sourcePage.page)
+                writer.write(sourcePage.page)
             }
-            parquetWriter.close()
-            closed = true
-            return fragment(dataFileId, fileName, deletions, parquetWriter)
+            writer.close()
+            val result = fragment(dataFileId, fileName, deletions, writer)
+            completed = true
+            return result
         }
         finally {
-            if (!closed) {
-                runCatching { parquetWriter.close() }
+            if (!completed) {
+                abortUnfinishedParquetOutput(parquetWriter, outputStream, fileSystem, location, log)
             }
         }
     }
@@ -98,6 +112,7 @@ internal class DucklakeFlushDeleteFileWriter(
     }
 
     companion object {
+        private val log: Logger = Logger.get(DucklakeFlushDeleteFileWriter::class.java)
         private const val FILE_PATH_FIELD_ID: Long = 2_147_483_646L
         private const val POSITION_FIELD_ID: Long = 2_147_483_645L
 

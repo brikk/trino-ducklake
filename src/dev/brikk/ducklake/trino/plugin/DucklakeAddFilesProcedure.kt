@@ -23,7 +23,7 @@ import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireArg
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveTable
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.systemProcedure
-import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingConflicts
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingCatalogExceptions
 import io.airlift.slice.Slices.utf8Slice
 import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
@@ -80,6 +80,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
         parquetReaderConfig: ParquetReaderConfig,
 ) : Provider<Procedure> {
     private val parquetReaderOptions: ParquetReaderOptions = parquetReaderConfig.toParquetReaderOptions()
+    internal var newMemoryContext: () -> AggregatedMemoryContext = ::newSimpleAggregatedMemoryContext
 
     override fun get(): Procedure =
         systemProcedure(
@@ -157,7 +158,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     hivePartitioning))
         }
 
-        translatingConflicts { catalog.commitAddFiles(tableId, fragments) }
+        translatingCatalogExceptions { catalog.commitAddFiles(tableId, fragments) }
     }
 
     /** The non-empty file list, after checking the requested file format is one add_files registers. */
@@ -201,7 +202,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
         else
             mapOf()
 
-        val memoryContext: AggregatedMemoryContext = newSimpleAggregatedMemoryContext()
+        val memoryContext: AggregatedMemoryContext = newMemoryContext()
         var dataSource: ParquetDataSource? = null
         try {
             dataSource = createDataSource(
@@ -257,12 +258,17 @@ class DucklakeAddFilesProcedure @Inject constructor(
             throw TrinoException(INVALID_PROCEDURE_ARGUMENT, "Failed to read parquet footer: $filePath", e)
         }
         finally {
-            if (dataSource != null) {
-                try {
-                    dataSource.close()
+            try {
+                if (dataSource != null) {
+                    try {
+                        dataSource.close()
+                    }
+                    catch (ignored: IOException) {
+                    }
                 }
-                catch (ignored: IOException) {
-                }
+            }
+            finally {
+                memoryContext.close()
             }
         }
     }

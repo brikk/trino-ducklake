@@ -31,7 +31,7 @@ import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireSchemaFor
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveSchema
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveTable
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.systemProcedure
-import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingConflicts
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingCatalogExceptions
 import io.airlift.log.Logger
 import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
@@ -86,6 +86,18 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
     private val trinoVersion: String = nodeVersion.toString()
     private val writerOptions: ParquetWriterOptions = ParquetWriterOptions.builder().build()
     private val parquetReaderOptions: ParquetReaderOptions = parquetReaderConfig.toParquetReaderOptions()
+    internal var parquetWriterFactory: (java.io.OutputStream, org.apache.parquet.schema.MessageType, Map<List<String>, Type>) -> ParquetWriter =
+        { outputStream, messageType, primitiveTypes ->
+            ParquetWriter(
+                    outputStream,
+                    messageType,
+                    primitiveTypes,
+                    writerOptions,
+                    CompressionCodec.ZSTD,
+                    trinoVersion,
+                    Optional.empty(),
+                    Optional.empty())
+        }
 
     override fun get(): Procedure =
         systemProcedure(
@@ -168,7 +180,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         val existingFileDeletes = materializeExistingFileDeletes(
                 fileSystem, deleteWriter, tableDataPath, tableId, snapshotId, inlinedFileDeletes)
 
-        translatingConflicts { catalog.flushInlinedDataWithSnapshots(tableId, files, existingFileDeletes, snapshotId) }
+        translatingCatalogExceptions { catalog.flushInlinedDataWithSnapshots(tableId, files, existingFileDeletes, snapshotId) }
         return true
     }
 
@@ -376,28 +388,23 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                         DucklakeDeleteFileReader.INTERNAL_SNAPSHOT_ID_COLUMN
                                 to DucklakeDeleteFileReader.SNAPSHOT_ID_PARQUET_FIELD_ID.toLong()))
 
-        val fileName = "ducklake-${UUID.randomUUID()}.parquet"
-        val filePath: Location = Location.of(tableDataPath).appendPath(fileName)
-        val outputStream = fileSystem.newOutputFile(filePath).create()
-
-        val parquetWriter = ParquetWriter(
-                outputStream,
-                messageType,
-                writeSchema.primitiveTypes,
-                writerOptions,
-                CompressionCodec.ZSTD,
-                trinoVersion,
-                Optional.empty(),
-                Optional.empty())
-        val writer = ParquetFileWriter(parquetWriter, outputStream, fileSystem, filePath, fileName,
-                emptyMap(), null, columnHandles, allCatalogColumns, messageType)
-
         val rowsWithLineage: List<List<Any?>> = rows.mapIndexed { i, row ->
             row + rowIds[i] + beginSnapshots[i]
         }
 
+        val fileName = "ducklake-${UUID.randomUUID()}.parquet"
+        val filePath: Location = Location.of(tableDataPath).appendPath(fileName)
+        var outputStream: java.io.OutputStream? = null
+        var parquetWriter: ParquetWriter? = null
         var fragment: DucklakeWriteFragment? = null
         try {
+            val stream = fileSystem.newOutputFile(filePath).create()
+            outputStream = stream
+            val rawWriter = parquetWriterFactory(stream, messageType, writeSchema.primitiveTypes)
+            parquetWriter = rawWriter
+            val writer = ParquetFileWriter(rawWriter, stream, fileSystem, filePath, fileName,
+                    emptyMap(), null, columnHandles, allCatalogColumns, messageType)
+
             // Use the same native-row → bounded-page path as inlined reads (including 484 JSON).
             DucklakePageSourceDrains.drain(DucklakeNativeRowsPageSource(writeTypes, rowsWithLineage)) { sourcePage ->
                 writer.write(sourcePage.page)
@@ -406,7 +413,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         }
         finally {
             if (fragment == null) {
-                writer.abort()
+                abortUnfinishedParquetOutput(parquetWriter, outputStream, fileSystem, filePath, log)
             }
         }
         return fragment

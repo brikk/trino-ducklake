@@ -194,6 +194,40 @@ class TestDucklakeMergeFailures {
         assertThat(aborted).containsExactly("lineage", "insert")
     }
 
+    @Test
+    fun firstAbortFailureStillAbortsSecondSinkAndPreservesFailures() {
+        val fixture = Fixture()
+        val firstFailure = IllegalStateException("lineage abort failed")
+        val firstAborted = assertIsolatedAbort(fixture, firstFailure, null)
+        assertThat(firstAborted).containsExactly("lineage", "insert")
+        assertThat(firstFailure.suppressed).isEmpty()
+
+        val primary = IllegalStateException("lineage abort failed again")
+        val secondary = UncheckedIOException(IOException("insert abort failed"))
+        val doubleAborted = assertIsolatedAbort(fixture, primary, secondary)
+        assertThat(doubleAborted).containsExactly("lineage", "insert")
+        assertThat(primary.suppressed).containsExactly(secondary)
+
+        val fatalFirst = AssertionError("lineage invariant")
+        val errorAborted = assertIsolatedAbort(fixture, fatalFirst, null)
+        assertThat(errorAborted).containsExactly("lineage", "insert")
+    }
+
+    private fun assertIsolatedAbort(fixture: Fixture, lineageFailure: Throwable, insertFailure: Throwable?): List<String> {
+        val aborted = mutableListOf<String>()
+        val sink = fixture.sink(
+            insert = fixture.pageSink(abort = {
+                aborted.add("insert")
+                insertFailure?.let { throw it }
+            }) { CompletableFuture.completedFuture(emptyList()) },
+            lineage = fixture.pageSink(abort = {
+                aborted.add("lineage")
+                throw lineageFailure
+            }) { CompletableFuture.completedFuture(emptyList()) })
+        assertThatThrownBy { sink.abort() }.isSameAs(lineageFailure)
+        return aborted
+    }
+
     private fun deletePage(): Page = Page(BIGINT.createNullBlock(), writeNativeValue(TINYINT, DELETE_OPERATION_NUMBER.toLong()),
         writeNativeValue(INTEGER, 0L), DucklakeMergeRowId.block(7, writeNativeValue(BIGINT, 0L)))
 

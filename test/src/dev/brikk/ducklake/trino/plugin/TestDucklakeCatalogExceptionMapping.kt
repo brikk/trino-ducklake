@@ -18,6 +18,7 @@ import dev.brikk.ducklake.catalog.DucklakeCommitOutcomeUnknownException
 import dev.brikk.ducklake.catalog.DucklakeEncryptedCatalogUnsupportedException
 import dev.brikk.ducklake.catalog.DucklakeEntityAlreadyExistsException
 import dev.brikk.ducklake.catalog.DucklakeEntityNotFoundException
+import dev.brikk.ducklake.catalog.DucklakeExpiryCleanupIncompleteException
 import dev.brikk.ducklake.catalog.DucklakeInvalidOperationException
 import dev.brikk.ducklake.catalog.DucklakePostCommitException
 import dev.brikk.ducklake.catalog.DucklakeSchemaNotEmptyException
@@ -51,6 +52,13 @@ class TestDucklakeCatalogExceptionMapping {
         }
         assertThat(unknown.message).contains("outcome is unknown", "attempted snapshot 42")
         assertThat(acknowledged.message).contains("COMMIT succeeded", "finalization failed")
+
+        val incomplete = DucklakeExpiryCleanupIncompleteException(3, 1, lostReply)
+        assertMapped(incomplete, GENERIC_INTERNAL_ERROR)
+        val mappedIncomplete = DucklakeCatalogExceptions.translateCatalogException(incomplete)
+        assertThat(mappedIncomplete.message).contains("expiry is committed", "cleanUpExpiredObjects")
+        assertThat(mappedIncomplete.cause).isSameAs(incomplete)
+        assertThat(mappedIncomplete.cause!!.cause).isSameAs(lostReply)
     }
 
     @Test

@@ -20,7 +20,7 @@ import dev.brikk.ducklake.catalog.ExpireSnapshotsResult
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.DEFAULT_RETENTION
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.parseRetention
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.systemProcedure
-import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingConflicts
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingCatalogExceptions
 import io.airlift.log.Logger
 import io.airlift.slice.Slices.utf8Slice
 import io.airlift.units.Duration
@@ -112,7 +112,7 @@ class DucklakeExpireSnapshotsProcedure @Inject constructor(
             log.info("expire_snapshots (dry_run): %d snapshot(s) would be expired: %s", expirable.size, expirable)
             return
         }
-        val result: ExpireSnapshotsResult = translatingConflicts { catalog.expireSnapshots(expirable.toSet()) }
+        val result: ExpireSnapshotsResult = translatingCatalogExceptions { catalog.expireSnapshots(expirable.toSet()) }
         log.info("expire_snapshots: expired %d snapshot(s); scheduled %d file(s) for deletion "
                 + "(run cleanup_old_files to reclaim the space)",
                 result.expiredSnapshotCount, result.scheduledFileCount)

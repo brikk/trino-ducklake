@@ -13,6 +13,8 @@ package dev.brikk.ducklake.trino.plugin
 import dev.brikk.ducklake.catalog.ExpireSnapshotsResult
 import dev.brikk.ducklake.catalog.DucklakeExpiryCleanupIncompleteException
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
+import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
+import io.trino.spi.TrinoException
 import io.trino.testing.connector.TestingConnectorSession.SESSION
 import io.trino.testing.DistributedQueryRunner
 import org.assertj.core.api.Assertions.assertThat
@@ -84,9 +86,12 @@ class TestDucklakeCatalogMaintenance {
             val failure = catchThrowable {
                 DucklakeExpireSnapshotsProcedure(catalog, config).expireSnapshots(SESSION, null, ids.toList(), false)
             }
-            assertThat(failure).isInstanceOf(DucklakeExpiryCleanupIncompleteException::class.java)
+            assertThat(failure).isInstanceOf(TrinoException::class.java)
                 .hasMessageContaining("expiry is committed").hasMessageContaining("cleanUpExpiredObjects")
-            val incomplete = failure as DucklakeExpiryCleanupIncompleteException
+            val trinoFailure = failure as TrinoException
+            assertThat(trinoFailure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
+            assertThat(trinoFailure.cause).isInstanceOf(DucklakeExpiryCleanupIncompleteException::class.java)
+            val incomplete = trinoFailure.cause as DucklakeExpiryCleanupIncompleteException
             assertThat(incomplete.expiredSnapshotCount).isEqualTo(ids.size)
             assertThat(incomplete.scheduledFileCount).isZero()
             assertThat(incomplete.scheduledFileCount.toLong())

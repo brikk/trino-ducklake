@@ -18,6 +18,7 @@ import dev.brikk.ducklake.catalog.DucklakeEncryptedCatalogUnsupportedException
 import dev.brikk.ducklake.catalog.DucklakeEntityAlreadyExistsException
 import dev.brikk.ducklake.catalog.DucklakeEntityNotFoundException
 import dev.brikk.ducklake.catalog.DucklakeException
+import dev.brikk.ducklake.catalog.DucklakeExpiryCleanupIncompleteException
 import dev.brikk.ducklake.catalog.DucklakeInvalidOperationException
 import dev.brikk.ducklake.catalog.DucklakeSchemaNotEmptyException
 import dev.brikk.ducklake.catalog.DucklakeUnsupportedCatalogVersionException
@@ -66,6 +67,7 @@ internal object DucklakeCatalogExceptions
                 is DucklakeInvalidOperationException -> TrinoException(INVALID_ARGUMENTS, e.message, e)
                 is DucklakeEncryptedCatalogUnsupportedException,
                 is DucklakeUnsupportedCatalogVersionException -> TrinoException(NOT_SUPPORTED, e.message, e)
+                is DucklakeExpiryCleanupIncompleteException,
                 is DucklakeCatalogCorruptionException -> TrinoException(GENERIC_INTERNAL_ERROR, e.message, e)
                 else -> TrinoException(GENERIC_INTERNAL_ERROR, e.message, e)
             }

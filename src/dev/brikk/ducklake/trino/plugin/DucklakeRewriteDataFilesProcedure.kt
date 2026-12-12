@@ -26,7 +26,7 @@ import dev.brikk.ducklake.catalog.PartialMergedFile
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireArg
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveTable
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.systemProcedure
-import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingConflicts
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingCatalogExceptions
 import io.airlift.log.Logger
 import io.airlift.slice.Slices.utf8Slice
 import io.airlift.units.DataSize
@@ -100,6 +100,18 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
     private val trinoVersion: String = nodeVersion.toString()
     private val writerOptions: ParquetWriterOptions = ParquetWriterOptions.builder().build()
     internal val discoveryCursors = DucklakeRewriteDiscoveryCursors()
+    internal var parquetWriterFactory: (java.io.OutputStream, org.apache.parquet.schema.MessageType, Map<List<String>, Type>) -> ParquetWriter =
+        { outputStream, messageType, primitiveTypes ->
+            ParquetWriter(
+                    outputStream,
+                    messageType,
+                    primitiveTypes,
+                    writerOptions,
+                    CompressionCodec.ZSTD,
+                    trinoVersion,
+                    Optional.empty(),
+                    Optional.empty())
+        }
 
     override fun get(): Procedure =
         systemProcedure(
@@ -844,7 +856,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             partial: Boolean,
             schemaArg: String,
             tableArg: String) {
-        translatingConflicts {
+        translatingCatalogExceptions {
             if (partial) {
                 catalog.rewriteDataFilesPartial(tableId, sourceIds,
                         outputs.map { PartialMergedFile(it.fragment, it.beginSnapshot, it.partialMax) }, snapshotId)
@@ -961,7 +973,11 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 // On failure abort the open file; finished files in `outputs` were never committed,
                 // so they simply become orphans reclaimable by remove_orphan_files.
                 if (!success) {
-                    writer?.abort()
+                    writer?.let { active ->
+                        runCatching { active.abort() }.onFailure { failure ->
+                            log.warn(failure, "Failed to abort rewrite_data_files Parquet writer")
+                        }
+                    }
                 }
             }
             return outputs
@@ -1007,11 +1023,23 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                             DucklakeDeleteFileReader.SNAPSHOT_ID_PARQUET_FIELD_ID.toLong()))
             val fileName = "ducklake-${UUID.randomUUID()}.parquet"
             val location = Location.of(tableDataPath).appendPath(fileName)
-            val outputStream = fileSystem.newOutputFile(location).create()
-            val parquetWriter = ParquetWriter(outputStream, messageType, writeSchema.primitiveTypes, writerOptions,
-                    CompressionCodec.ZSTD, trinoVersion, Optional.empty(), Optional.empty())
-            writer = ParquetFileWriter(parquetWriter, outputStream, fileSystem, location, fileName,
-                    group.outputPartitionValues, group.outputPartitionId, columnHandles, allCatalogColumns, messageType)
+            var outputStream: java.io.OutputStream? = null
+            var parquetWriter: ParquetWriter? = null
+            var opened: ParquetFileWriter? = null
+            try {
+                val stream = fileSystem.newOutputFile(location).create()
+                outputStream = stream
+                val rawWriter = parquetWriterFactory(stream, messageType, writeSchema.primitiveTypes)
+                parquetWriter = rawWriter
+                opened = ParquetFileWriter(rawWriter, stream, fileSystem, location, fileName,
+                        group.outputPartitionValues, group.outputPartitionId, columnHandles, allCatalogColumns, messageType)
+            }
+            finally {
+                if (opened == null) {
+                    abortUnfinishedParquetOutput(parquetWriter, outputStream, fileSystem, location, log)
+                }
+            }
+            writer = opened
             minBegin = Long.MAX_VALUE
             maxBegin = Long.MIN_VALUE
         }

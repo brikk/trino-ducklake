@@ -26,9 +26,9 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Values, history and transactions
 
-- [ ] [A-01](REVIEW-quality-2026-12-11-astra.md): a view or column comment copies the
-  entire definition before the catalog write transaction. Barrier-test concurrent replacement
-  without a pin. Preserve unrelated SQL and tags or report a conflict.
+- [ ] A-01 adoption: catalog CAS is merged as 0743d3d and connector integration is
+  verified as 98e6f3f, including the independent lost-update probe. Adopt those changes
+  with a qualified catalog release; do not use the branch's local snapshot pin on main.
 - [ ] RV-07: `rewrite_data_files` builds column handles without `initialDefault`, so files from
   before `ADD COLUMN ... DEFAULT` are rewritten with NULL. Pass the default; add a cross-engine
   test with files from before and after the ADD.

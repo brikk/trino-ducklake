@@ -768,6 +768,13 @@ class DucklakeAddFilesProcedure @Inject constructor(
                         "Malformed parquet statistics $location: invalid nan_count=$nanCount " +
                                 "for non-null values=$maxNanCount (num_values=${meta.num_values})")
             }
+            if (stats.isSetNull_count() && stats.null_count == meta.num_values &&
+                    DucklakeStatsExtractor.hasAnyStatBounds(stats)) {
+                malformedFooter(
+                        "Malformed parquet statistics $location: all-null chunk " +
+                                "(null_count=${stats.null_count}, num_values=${meta.num_values}) " +
+                                "must not carry min/max bounds")
+            }
             val expectedWidth = expectedFixedStatWidth(leaf) ?: return
             if (stats.isSetMin_value()) {
                 checkStatWidth(stats.getMin_value(), "min_value", expectedWidth, location)

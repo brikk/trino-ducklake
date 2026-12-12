@@ -16,12 +16,14 @@ package dev.brikk.ducklake.trino.plugin
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.trino.filesystem.cache.NoopSplitAffinityProvider
+import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
 import io.trino.spi.connector.Constraint
 import io.trino.spi.connector.DynamicFilterSnapshot
 import io.trino.spi.predicate.Domain
 import io.trino.spi.predicate.TupleDomain
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.DoubleType.DOUBLE
+import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import io.trino.testing.connector.TestingConnectorSession.SESSION
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
@@ -351,7 +353,7 @@ class TestDucklakeStatsFilePruning : AbstractDucklakeCrossEngineTest() {
     }
 
     @Test
-    fun nullableChunkAllNullWithBoundsDiscardsStatsAndReturnsMatchingRows() {
+    fun nullableChunkAllNullWithBoundsIsRejectedAtImportAndSafeOnWorkerRead() {
         val dir = getIsolatedCatalog().dataDir.parent.resolve("prune_nullable_all_null_bounds")
         java.nio.file.Files.createDirectories(dir)
         val validOptional = writeInt64Parquet(
@@ -371,33 +373,86 @@ class TestDucklakeStatsFilePruning : AbstractDucklakeCrossEngineTest() {
         }
         val otherFile = writeInt64Parquet(
                 dir.resolve("other_optional_bigint.parquet"), "c", listOf(100L, 200L), required = false)
+        val genuineAllNull = writeInt64Parquet(
+                dir.resolve("genuine_all_null_bigint.parquet"), "c", listOf(null, null), required = false)
 
         val table = "test_schema.prune_nullable_all_null_bounds"
+        val allNullControlTable = "test_schema.prune_nullable_all_null_control"
         computeActual("CREATE TABLE $table (c BIGINT)")
+        computeActual("CREATE TABLE $allNullControlTable (c BIGINT)")
         try {
+            // DuckDB's Parquet scanner trusts null_count == num_values in the footer and returns IS NULL
+            // for actual non-null rows, so add_files must reject all-null+bounded footers atomically
+            // before commit rather than registering them with discarded catalog stats.
+            assertTrinoExceptionThrownBy {
+                computeActual(
+                        "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                                "table_name => 'prune_nullable_all_null_bounds', " +
+                                "files => ARRAY['$otherFile', '$contradictory'])")
+            }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+            val after = queryCatalogCounts(getIsolatedCatalog(), "prune_nullable_all_null_bounds")
+            assertThat(after.dataFileCount).isZero()
+            assertThat(after.columnStatsCount).isZero()
+            assertThat(after.columnMappingCount).isZero()
+            assertThat(computeScalar("SELECT count(*) FROM $table")).isEqualTo(0L)
+
+            // Worker fallback for already-registered files: register a valid optional BIGINT file
+            // alongside otherFile, then rewrite its footer in place to null_count = 2 + [0, 0] bounds
+            // (identical file size) and verify Trino worker reads suppress pushdown and return all rows.
+            val registeredCopy = dir.resolve("registered_optional_bigint.parquet").toAbsolutePath()
+            java.nio.file.Files.copy(
+                    validOptional, registeredCopy, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
             computeActual(
                     "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
                             "table_name => 'prune_nullable_all_null_bounds', " +
-                            "files => ARRAY['$contradictory', '$otherFile'])")
-
-            val stats = queryStoredStats(getIsolatedCatalog(), "prune_nullable_all_null_bounds", "c")
-            val storedBad = stats.getValue(contradictory.toString())
-            assertThat(storedBad.valueCount).isNull()
-            assertThat(storedBad.nullCount).isNull()
-            assertThat(storedBad.minValue).isNull()
-            assertThat(storedBad.maxValue).isNull()
-            assertColumnStats(stats.getValue(otherFile.toString()), 2L, 0L, "100" to "200", null)
+                            "files => ARRAY['$registeredCopy', '$otherFile'])")
+            val originalSize = java.nio.file.Files.size(registeredCopy)
+            rewriteFooter(registeredCopy, registeredCopy) { metadata ->
+                val stats = metadata.row_groups[0].columns[0].meta_data.statistics
+                val zeroBytes = java.nio.ByteBuffer.allocate(Long.SIZE_BYTES)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(0L).array()
+                stats.setNull_count(2L)
+                stats.setMin_value(zeroBytes)
+                stats.setMax_value(zeroBytes)
+                if (stats.isSetMin()) stats.setMin(zeroBytes)
+                if (stats.isSetMax()) stats.setMax(zeroBytes)
+            }
+            assertThat(java.nio.file.Files.size(registeredCopy)).isEqualTo(originalSize)
 
             assertThat(splitPaths("prune_nullable_all_null_bounds", Domain.singleValue(BIGINT, 10L)))
-                    .containsExactly(contradictory.toString())
+                    .containsExactly(registeredCopy.toString())
             assertThat(computeActual("SELECT c FROM $table WHERE c = BIGINT '10'").materializedRows.map {
                 it.getField(0) as Long
             }).containsExactly(10L)
             assertThat(computeScalar("SELECT count(*) FROM $table WHERE c IS NOT NULL")).isEqualTo(4L)
             assertThat(computeScalar("SELECT count(*) FROM $table WHERE c >= BIGINT '10'")).isEqualTo(4L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE c IS NULL")).isEqualTo(0L)
+
+            // Genuine all-null optional BIGINT (no bounds) remains accepted and accurate in Trino and DuckDB.
+            computeActual(
+                    "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                            "table_name => 'prune_nullable_all_null_control', " +
+                            "files => ARRAY['$genuineAllNull'])")
+            val controlStats = queryStoredStats(getIsolatedCatalog(), "prune_nullable_all_null_control", "c")
+            assertColumnStats(controlStats.getValue(genuineAllNull.toString()), 0L, 2L, null to null, null)
+            assertThat(computeScalar("SELECT count(*) FROM $allNullControlTable WHERE c IS NULL")).isEqualTo(2L)
+            assertThat(computeScalar("SELECT count(*) FROM $allNullControlTable WHERE c IS NOT NULL")).isEqualTo(0L)
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.executeQuery("SELECT count(*) FROM ducklake_db.$allNullControlTable WHERE c IS NULL").use { rs ->
+                        rs.next()
+                        assertThat(rs.getLong(1)).isEqualTo(2L)
+                    }
+                    stmt.executeQuery("SELECT count(*) FROM ducklake_db.$allNullControlTable WHERE c IS NOT NULL").use { rs ->
+                        rs.next()
+                        assertThat(rs.getLong(1)).isEqualTo(0L)
+                    }
+                }
+            }
         }
         finally {
             tryDropTable(table)
+            tryDropTable(allNullControlTable)
         }
     }
 

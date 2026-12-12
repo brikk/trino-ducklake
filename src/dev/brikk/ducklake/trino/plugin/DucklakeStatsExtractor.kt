@@ -301,7 +301,7 @@ object DucklakeStatsExtractor {
     private fun hasPositiveNullCount(columnMeta: org.apache.parquet.format.ColumnMetaData): Boolean =
         columnMeta.isSetStatistics && columnMeta.statistics.isSetNull_count && columnMeta.statistics.null_count > 0
 
-    private fun hasAnyStatBounds(statistics: org.apache.parquet.format.Statistics): Boolean {
+    internal fun hasAnyStatBounds(statistics: org.apache.parquet.format.Statistics): Boolean {
         if (statistics.isSetMin_value || statistics.isSetMax_value) {
             return true
         }

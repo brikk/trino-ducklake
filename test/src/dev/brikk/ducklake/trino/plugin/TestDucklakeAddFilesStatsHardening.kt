@@ -909,7 +909,7 @@ private fun writeRequiredInt32Parquet(path: Path, values: List<Int>): Path {
 internal fun writeInt64Parquet(
         path: Path,
         columnName: String = "v",
-        values: List<Long>,
+        values: List<Long?>,
         required: Boolean = true): Path {
     val absolute = path.toAbsolutePath()
     val leaf = if (required) {
@@ -921,7 +921,12 @@ internal fun writeInt64Parquet(
     val schema = Types.buildMessage().addField(leaf).named("root")
     val blockBuilder = BIGINT.createBlockBuilder(null, values.size)
     for (v in values) {
-        BIGINT.writeLong(blockBuilder, v)
+        if (v == null) {
+            blockBuilder.appendNull()
+        }
+        else {
+            BIGINT.writeLong(blockBuilder, v)
+        }
     }
     Files.newOutputStream(absolute).use { out ->
         ParquetWriter(

@@ -234,11 +234,19 @@ internal class DucklakeViewMetadata(
     fun dropView(session: ConnectorSession, viewName: SchemaTableName)
     {
         val snapshotId = snapshotResolver.resolveSnapshotId(session)
-        // Guard the direct connector drop path against hidden non-Trino views; atomic
-        // ownership enforcement across concurrent writers requires catalog-side CAS.
         val view: DucklakeView? = catalog.getView(viewName.schemaName, viewName.tableName, snapshotId)
         if (view == null || !isViewAccessible(view)) {
             throw ViewNotFoundException(viewName)
+        }
+        // catalog.dropView always mutates the current snapshot by name, so ownership must also be
+        // verified at the current snapshot (not only a read-pinned snapshot); atomic ownership
+        // enforcement across concurrent writers requires catalog-side CAS.
+        val currentSnapshotId = catalog.currentSnapshotId
+        if (currentSnapshotId != snapshotId) {
+            val currentView: DucklakeView? = catalog.getView(viewName.schemaName, viewName.tableName, currentSnapshotId)
+            if (currentView == null || !isViewAccessible(currentView)) {
+                throw ViewNotFoundException(viewName)
+            }
         }
 
         translateCatalogExceptions { catalog.dropView(viewName.schemaName, viewName.tableName) }

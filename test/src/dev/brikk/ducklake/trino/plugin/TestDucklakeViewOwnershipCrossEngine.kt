@@ -17,7 +17,9 @@ import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeDeleteFragment
 import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
+import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.READ_SNAPSHOT_ID
 import io.airlift.json.JsonCodec
+import io.trino.Session
 import io.trino.spi.StandardErrorCode.ALREADY_EXISTS
 import io.trino.spi.StandardErrorCode.INVALID_VIEW
 import io.trino.spi.TrinoException
@@ -173,6 +175,127 @@ class TestDucklakeViewOwnershipCrossEngine : AbstractDucklakeCrossEngineTest() {
             }
         }
         finally {
+            tryDropDuckdbView(duckdbName)
+        }
+    }
+
+    @Test
+    fun pinnedSnapshotSqlDropLeavesCurrentDuckdbViewIntact() {
+        val viewName = "pinned_sql_drop_view"
+        val trinoName = "test_schema.$viewName"
+        val duckdbName = "ducklake_db.test_schema.$viewName"
+
+        try {
+            computeActual("CREATE VIEW $trinoName AS SELECT 1 AS v")
+            val trinoViewSnapshot = withCatalog { it.currentSnapshotId }
+            computeActual("DROP VIEW $trinoName")
+
+            createDuckdbConnection().use { duck ->
+                duck.createStatement().use { stmt ->
+                    stmt.execute("CREATE VIEW $duckdbName AS SELECT 101 AS answer")
+                    stmt.execute("COMMENT ON VIEW $duckdbName IS 'duckdb after trino drop'")
+                }
+            }
+
+            val (beforeSnapshot, original) = withCatalog { catalog ->
+                val snap = catalog.currentSnapshotId
+                snap to requireNotNull(catalog.getView("test_schema", viewName, snap))
+            }
+            assertThat(original.dialect).isEqualTo("duckdb")
+            assertThat(original.comment).isEqualTo("duckdb after trino drop")
+
+            val pinnedSession = Session.builder(session)
+                .setCatalogSessionProperty("ducklake", READ_SNAPSHOT_ID, trinoViewSnapshot.toString())
+                .build()
+            assertThat(computeActual(
+                pinnedSession,
+                "SELECT table_name FROM information_schema.views " +
+                    "WHERE table_schema = 'test_schema' AND table_name = '$viewName'",
+            ).rowCount).isEqualTo(1)
+
+            assertThatThrownBy { computeActual(pinnedSession, "DROP VIEW $trinoName") }
+                .hasMessageContaining(viewName)
+
+            withCatalog { catalog ->
+                val afterSnapshot = catalog.currentSnapshotId
+                val after = requireNotNull(catalog.getView("test_schema", viewName, afterSnapshot))
+                assertThat(afterSnapshot).isEqualTo(beforeSnapshot)
+                assertThat(after.viewId).isEqualTo(original.viewId)
+                assertThat(after.dialect).isEqualTo("duckdb")
+                assertThat(after.sql).isEqualTo(original.sql)
+                assertThat(after.columnAliases).isEqualTo(original.columnAliases)
+                assertThat(after.tags).isEqualTo(original.tags)
+            }
+
+            createDuckdbConnection().use { duck ->
+                assertThat(queryLong(duck, "SELECT answer FROM $duckdbName")).isEqualTo(101L)
+                assertThat(queryString(
+                    duck,
+                    "SELECT comment FROM duckdb_views() " +
+                        "WHERE database_name = 'ducklake_db' AND schema_name = 'test_schema' AND view_name = '$viewName'",
+                )).isEqualTo("duckdb after trino drop")
+            }
+        }
+        finally {
+            tryDropTrinoView(trinoName)
+            tryDropDuckdbView(duckdbName)
+        }
+    }
+
+    @Test
+    fun pinnedSnapshotDirectDropLeavesCurrentDuckdbViewIntact() {
+        val viewName = "pinned_direct_drop_view"
+        val schemaTableName = SchemaTableName("test_schema", viewName)
+        val trinoName = "test_schema.$viewName"
+        val duckdbName = "ducklake_db.test_schema.$viewName"
+
+        try {
+            computeActual("CREATE VIEW $trinoName AS SELECT 2 AS v")
+            val trinoViewSnapshot = withCatalog { it.currentSnapshotId }
+            computeActual("DROP VIEW $trinoName")
+
+            createDuckdbConnection().use { duck ->
+                duck.createStatement().use { stmt ->
+                    stmt.execute("CREATE VIEW $duckdbName AS SELECT 202 AS answer")
+                    stmt.execute("COMMENT ON VIEW $duckdbName IS 'duckdb direct pinned guard'")
+                }
+            }
+
+            val pinnedSession = TestingConnectorSession.builder()
+                .setPropertyMetadata(DucklakeSessionProperties().getSessionProperties())
+                .setPropertyValues(mapOf(READ_SNAPSHOT_ID to trinoViewSnapshot))
+                .build()
+
+            withMetadata { catalog, metadata, _ ->
+                val beforeSnapshot = catalog.currentSnapshotId
+                val original = requireNotNull(catalog.getView("test_schema", viewName, beforeSnapshot))
+                assertThat(original.dialect).isEqualTo("duckdb")
+                assertThat(metadata.isView(pinnedSession, schemaTableName)).isTrue()
+
+                assertThatThrownBy { metadata.dropView(pinnedSession, schemaTableName) }
+                    .isInstanceOf(ViewNotFoundException::class.java)
+
+                val afterSnapshot = catalog.currentSnapshotId
+                val after = requireNotNull(catalog.getView("test_schema", viewName, afterSnapshot))
+                assertThat(afterSnapshot).isEqualTo(beforeSnapshot)
+                assertThat(after.viewId).isEqualTo(original.viewId)
+                assertThat(after.dialect).isEqualTo("duckdb")
+                assertThat(after.sql).isEqualTo(original.sql)
+                assertThat(after.columnAliases).isEqualTo(original.columnAliases)
+                assertThat(after.tags).isEqualTo(original.tags)
+            }
+
+            createDuckdbConnection().use { duck ->
+                assertThat(queryLong(duck, "SELECT answer FROM $duckdbName")).isEqualTo(202L)
+                assertThat(queryString(
+                    duck,
+                    "SELECT comment FROM duckdb_views() " +
+                        "WHERE database_name = 'ducklake_db' AND schema_name = 'test_schema' AND view_name = '$viewName'",
+                )).isEqualTo("duckdb direct pinned guard")
+            }
+        }
+        finally {
+            tryDropTrinoView(trinoName)
             tryDropDuckdbView(duckdbName)
         }
     }

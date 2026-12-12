@@ -366,6 +366,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             val stoppedOnProbeBudget: Boolean,
             val stoppedWithRemainingFiles: Boolean,
             val lastResolvedSplit: DucklakeSplit?,
+            val nextUnprocessedSplit: DucklakeSplit?,
             val resumedFromCursor: DucklakeRewriteDiscoveryCursors.DiscoveryCursor?)
 
     private fun scanUntrustedSplits(
@@ -392,8 +393,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         var stoppedOnProbeBudget = false
         var stoppedForOddRemainingBudget = false
 
-        val iterator = splitsToScan.iterator()
-        while (iterator.hasNext() && remainingBudget > 0L && !stoppedForOddRemainingBudget) {
+        var nextIndex = 0
+        while (nextIndex < splitsToScan.size && remainingBudget > 0L && !stoppedForOddRemainingBudget) {
             if (discoveryBudget.discoveryExhausted) {
                 break
             }
@@ -401,7 +402,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 stoppedOnProbeBudget = true
             }
             else {
-                val split = iterator.next()
+                val split = splitsToScan[nextIndex]
                 val file = candidatesByPath[split.dataFilePath]
                 val resolved = file?.let { eraResolver.tryResolveEra(it) }
                 if (file != null && resolved == null) {
@@ -416,14 +417,20 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                         lastResolvedSplit = split
                         eraEndSnapshots.putIfAbsent(eraKey, resolved.endSnapshot)
                         remainingBudget = recordEraSplit(eraKey, split, byEra, admittedEras, remainingBudget)
+                        nextIndex++
                     }
+                }
+                else {
+                    nextIndex++
                 }
             }
         }
-        val stoppedWithRemainingFiles = stoppedForOddRemainingBudget || (remainingBudget == 0L && iterator.hasNext())
+        val nextUnprocessedSplit = splitsToScan.getOrNull(nextIndex)
+        val stoppedWithRemainingFiles = nextUnprocessedSplit != null &&
+                (stoppedForOddRemainingBudget || remainingBudget == 0L)
         return UntrustedScanState(
                 byEra, eraEndSnapshots, admittedEras, stoppedOnQueryBudget, stoppedOnProbeBudget,
-                stoppedWithRemainingFiles, lastResolvedSplit, skipThrough)
+                stoppedWithRemainingFiles, lastResolvedSplit, nextUnprocessedSplit, skipThrough)
     }
 
     /**
@@ -493,8 +500,11 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             return scan.resumedFromCursor ?: DucklakeRewriteDiscoveryCursors.DiscoveryCursor(
                     coarse.sourcePartitionId, coarse.sourcePartitionValues, Long.MIN_VALUE, "")
         }
+        // Prune dead eras against the FIRST UNPROCESSED split's beginSnapshot (not anchor), because
+        // every remaining split in beginSnapshot-sorted order has beginSnapshot >= nextUnprocessed.
+        val pruneCutoffSnapshot = scan.nextUnprocessedSplit?.beginSnapshot ?: anchor.beginSnapshot
         val pending = collectLivePendingUnmatched(
-                scan.byEra, scan.admittedEras, scan.eraEndSnapshots, anchor.beginSnapshot, discoveryBudget.maxPendingEras)
+                scan.byEra, scan.admittedEras, scan.eraEndSnapshots, pruneCutoffSnapshot, discoveryBudget.maxPendingEras)
         return DucklakeRewriteDiscoveryCursors.DiscoveryCursor(
                 coarse.sourcePartitionId, coarse.sourcePartitionValues, anchor.beginSnapshot, anchor.dataFilePath, pending)
     }
@@ -503,18 +513,18 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             byEra: Map<DucklakeRewriteDiscoveryCursors.SourceEraKey, List<DucklakeSplit>>,
             admittedEras: Set<DucklakeRewriteDiscoveryCursors.SourceEraKey>,
             eraEndSnapshots: Map<DucklakeRewriteDiscoveryCursors.SourceEraKey, Long?>,
-            anchorBeginSnapshot: Long,
+            pruneCutoffSnapshot: Long,
             maxPendingEras: Int): Map<DucklakeRewriteDiscoveryCursors.SourceEraKey, DucklakeRewriteDiscoveryCursors.PendingEra> {
         val livePending = LinkedHashMap<DucklakeRewriteDiscoveryCursors.SourceEraKey, DucklakeRewriteDiscoveryCursors.PendingEra>()
         for ((eraKey, splits) in byEra) {
             val endSnapshot = eraEndSnapshots[eraKey]
-            // Drop only mathematically dead eras that can never match any future split in
-            // beginSnapshot-sorted order: older ByFileSnapshot keys or ended ByPartitionColumns eras.
+            // Drop only mathematically dead eras that can never match any remaining unprocessed
+            // split: ByFileSnapshot keys older than pruneCutoffSnapshot or ended ByPartitionColumns eras.
             val isDead = when (eraKey) {
                 is DucklakeRewriteDiscoveryCursors.SourceEraKey.ByFileSnapshot ->
-                    eraKey.beginSnapshot < anchorBeginSnapshot
+                    eraKey.beginSnapshot < pruneCutoffSnapshot
                 is DucklakeRewriteDiscoveryCursors.SourceEraKey.ByPartitionColumns ->
-                    endSnapshot != null && endSnapshot <= anchorBeginSnapshot
+                    endSnapshot != null && endSnapshot <= pruneCutoffSnapshot
             }
             if (eraKey !in admittedEras && splits.size == 1 && !isDead) {
                 livePending[eraKey] = DucklakeRewriteDiscoveryCursors.PendingEra(splits[0].dataFilePath, endSnapshot)
@@ -525,7 +535,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                     NOT_SUPPORTED,
                     "Cannot carry ${livePending.size} live unmatched partition-column eras across bounded " +
                             "rewrite_data_files resume cursor (limit $maxPendingEras): increase max_compacted_files " +
-                            "or reduce candidate scope (e.g. smaller target_file_size_bytes) so matching eras can " +
+                            "or reduce candidate scope (e.g. smaller file_size_threshold) so matching eras can " +
                             "be resolved within budget")
         }
         return livePending

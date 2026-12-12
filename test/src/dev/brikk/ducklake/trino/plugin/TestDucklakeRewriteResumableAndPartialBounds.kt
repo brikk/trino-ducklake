@@ -238,6 +238,7 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
                 }
                         .isInstanceOf(TrinoException::class.java)
                         .hasMessageContaining("max_compacted_files")
+                        .hasMessageContaining("file_size_threshold")
                 val failedStats = harness.snapshotStats()
                 assertThat(failedStats.commits).isZero()
                 assertThat(failedStats.outputFilesCreated).isZero()
@@ -250,6 +251,7 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
                 }
                         .isInstanceOf(TrinoException::class.java)
                         .hasMessageContaining("max_compacted_files")
+                        .hasMessageContaining("file_size_threshold")
                 assertThat(harness.pendingEraCount(tableName)).isEqualTo(64)
 
                 // Retrying with a larger cap (max_compacted_files=16 -> probe=128, pending cap=128)
@@ -716,7 +718,8 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
     private fun withInstrumentedProcedure(block: (RewriteProcedureHarness) -> Unit) {
         val isolated = getIsolatedCatalog()
         RewriteProcedureTestSupport.withInstrumentedProcedure(
-                isolated.jdbcUrl, isolated.user, isolated.password, isolated.dataDir.toAbsolutePath().toString(), block)
+                isolated.jdbcUrl, isolated.user, isolated.password,
+                isolated.dataDir.toAbsolutePath().toString(), block = block)
     }
 
     private fun currentSnapshotId(): Long {

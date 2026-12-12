@@ -17,54 +17,66 @@ package dev.brikk.ducklake.trino.plugin
  * Bounded, thread-safe coordinator-local LRU cache of untrusted-era discovery resume cursors,
  * keyed by `tableId`. Caps resident entries at [maxEntries] so repeated bounded
  * `rewrite_data_files` calls resume past previously scanned singleton-era prefixes without
- * accumulating unbounded coordinator state, while monotonic epochs prevent stale concurrent calls
- * from overwriting newer compaction or cursor advancements.
+ * accumulating unbounded coordinator state, while per-table monotonic versions plus an LRU
+ * eviction epoch ensure unrelated table activity never discards another table's cursor updates
+ * while stale concurrent calls still cannot overwrite same-table compactions or evicted tombstones.
  */
 internal class DucklakeRewriteDiscoveryCursors(
         private val maxEntries: Int = MAX_CURSOR_ENTRIES) {
     private val lock = Any()
-    private var epoch: Long = 0L
-    private val cursors = object : LinkedHashMap<Long, DiscoveryCursor>(maxEntries, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, DiscoveryCursor>): Boolean =
-            size > maxEntries
+    private var nextVersion: Long = 1L
+    private var evictionEpoch: Long = 0L
+    private val entries = object : LinkedHashMap<Long, TableState>(maxEntries, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, TableState>): Boolean {
+            if (size > maxEntries) {
+                evictionEpoch++
+                return true
+            }
+            return false
+        }
     }
 
     fun get(tableId: Long): CursorSnapshot = synchronized(lock) {
-        CursorSnapshot(cursors[tableId], epoch)
+        val state = entries[tableId]
+        CursorSnapshot(state?.cursor, state?.version ?: NO_ENTRY_VERSION, evictionEpoch)
     }
 
     /**
-     * Advances [tableId]'s cursor to [next] only if no concurrent call has modified or invalidated
-     * cursor state since [snapshot] was observed.
+     * Advances [tableId]'s cursor to [next] only if no concurrent call on [tableId] modified or
+     * cleared its cursor (and no LRU eviction invalidated an absent observation) since [snapshot].
+     * Unrelated table updates and no-ops do not interfere with [tableId].
      */
     fun advanceIfUnchanged(tableId: Long, snapshot: CursorSnapshot, next: DiscoveryCursor?) {
         synchronized(lock) {
-            if (epoch == snapshot.epoch) {
-                if (next == null) {
-                    cursors.remove(tableId)
-                }
-                else {
-                    cursors[tableId] = next
-                }
-                epoch++
-            }
-        }
-    }
-
-    /** Updates [tableId]'s cursor after a committed compaction (clears when [next] is null). */
-    fun updateAfterCompaction(tableId: Long, next: DiscoveryCursor?) {
-        synchronized(lock) {
-            if (next == null) {
-                cursors.remove(tableId)
+            val current = entries[tableId]
+            val unchanged = if (current != null) {
+                current.version == snapshot.version
             }
             else {
-                cursors[tableId] = next
+                snapshot.version == NO_ENTRY_VERSION && evictionEpoch == snapshot.evictionEpoch
             }
-            epoch++
+            if (!unchanged || (next == null && current?.cursor == null)) {
+                return
+            }
+            entries[tableId] = TableState(next, nextVersion++)
         }
     }
 
-    fun size(): Int = synchronized(lock) { cursors.size }
+    /**
+     * Updates [tableId]'s cursor after a committed compaction. When [next] is null, stores a
+     * bounded tombstone version so stale concurrent scans of [tableId] cannot restore an old
+     * cursor even if they observed [tableId] before the compaction.
+     */
+    fun updateAfterCompaction(tableId: Long, next: DiscoveryCursor?) {
+        synchronized(lock) {
+            entries[tableId] = TableState(next, nextVersion++)
+        }
+    }
+
+    /** Number of resident non-null resume cursors (tombstones excluded; total entries <= [maxEntries]). */
+    fun size(): Int = synchronized(lock) { entries.values.count { it.cursor != null } }
+
+    private data class TableState(val cursor: DiscoveryCursor?, val version: Long)
 
     sealed interface SourceEraKey {
         data class ByPartitionColumns(val versions: List<Triple<Long, Long?, String?>>) : SourceEraKey
@@ -81,9 +93,10 @@ internal class DucklakeRewriteDiscoveryCursors(
             val resumeAfterPath: String,
             val pendingUnmatchedByEra: Map<SourceEraKey, PendingEra> = emptyMap())
 
-    data class CursorSnapshot(val cursor: DiscoveryCursor?, val epoch: Long)
+    data class CursorSnapshot(val cursor: DiscoveryCursor?, val version: Long, val evictionEpoch: Long)
 
     companion object {
+        private const val NO_ENTRY_VERSION: Long = 0L
         const val MAX_CURSOR_ENTRIES: Int = 128
         const val MIN_PENDING_ERAS_PER_CURSOR: Int = 64
         const val MAX_PENDING_ERAS_PER_CURSOR: Int = 1024

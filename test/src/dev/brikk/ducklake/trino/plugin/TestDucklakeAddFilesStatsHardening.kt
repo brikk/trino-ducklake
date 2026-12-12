@@ -188,6 +188,44 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
     }
 
     @Test
+    fun unicodeChunkPathUsesEnglishLowercaseMatchingTrino() {
+        val dir = outputDir("unicode_chunk_path")
+        val validI = writeParquet(
+                dir.resolve("valid_i.parquet"),
+                "SELECT 10::INTEGER AS i UNION ALL SELECT 20::INTEGER")
+        val dotlessChunk = rewriteFooter(validI, dir.resolve("schema_i_chunk_dotless.parquet")) { metadata ->
+            metadata.row_groups[0].columns[0].meta_data.setPath_in_schema(listOf("\u0131"))
+        }
+        val validDottedCapitalI = writeParquet(
+                dir.resolve("valid_dotted_capital_i.parquet"),
+                "SELECT 10::INTEGER AS \"\u0130\" UNION ALL SELECT 20::INTEGER")
+        val dottedFooter = readParquetFooter(validDottedCapitalI)
+        assertThat(dottedFooter.schema[1].name).isEqualTo("\u0130")
+        assertThat(dottedFooter.row_groups[0].columns[0].meta_data.path_in_schema).containsExactly("\u0130")
+
+        val iTable = "test_schema.add_files_unicode_i"
+        val dottedTable = "test_schema.add_files_unicode_dotted_i"
+        computeActual("CREATE TABLE $iTable (i BIGINT)")
+        computeActual("CREATE TABLE $dottedTable (\"\u0130\" BIGINT)")
+        try {
+            val before = catalogCounts("add_files_unicode_i")
+            assertTrinoExceptionThrownBy {
+                addFiles("add_files_unicode_i", validI, dotlessChunk)
+            }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+            assertThat(catalogCounts("add_files_unicode_i")).isEqualTo(before)
+
+            addFiles("add_files_unicode_dotted_i", validDottedCapitalI)
+            assertThat(computeActual("SELECT \"\u0130\" FROM $dottedTable ORDER BY 1").materializedRows.map {
+                it.getField(0) as Long
+            }).containsExactly(10L, 20L)
+        }
+        finally {
+            tryDropTable(iTable)
+            tryDropTable(dottedTable)
+        }
+    }
+
+    @Test
     fun invalidChunkOffsetsAndRangesAreAtomicallyRejectedBeforeCommit() {
         val dir = outputDir("invalid_chunk_offsets")
         val validFile = writeParquet(

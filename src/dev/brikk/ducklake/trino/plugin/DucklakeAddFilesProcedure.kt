@@ -47,6 +47,7 @@ import io.trino.spi.type.ArrayType
 import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.VarcharType.VARCHAR
 import java.io.IOException
+import java.util.Locale
 import java.util.Optional
 import java.util.OptionalLong
 
@@ -738,7 +739,8 @@ class DucklakeAddFilesProcedure @Inject constructor(
             if (actualPath == null || actualPath.size != expectedPath.size) {
                 return false
             }
-            return actualPath.indices.all { actualPath[it].equals(expectedPath[it], ignoreCase = true) }
+            // Match Trino ParquetMetadata.getPath / readParquetSchema normalization (Locale.ENGLISH lowercase).
+            return actualPath.indices.all { actualPath[it].lowercase(Locale.ENGLISH) == expectedPath[it] }
         }
 
         private fun checkStatWidth(bytes: ByteArray?, fieldName: String, expectedWidth: Int, location: String) {

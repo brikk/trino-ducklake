@@ -18,11 +18,13 @@ import io.trino.spi.Page
 import io.trino.spi.block.Block
 import io.trino.spi.block.RunLengthEncodedBlock
 import io.trino.spi.connector.ConnectorPageSource
+import io.trino.spi.connector.ConnectorPageSource.NOT_BLOCKED
 import io.trino.spi.connector.SourcePage
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.TypeUtils.writeNativeValue
 import io.trino.spi.type.VarcharType.VARCHAR
 import java.io.IOException
+import java.util.concurrent.CompletableFuture
 
 /**
  * One data file to read for the change feed. [baseSource] lazily opens the connector's normal
@@ -102,6 +104,9 @@ class ChangeFeedPageSource(
 
     override fun isFinished(): Boolean = finished
 
+    override fun isBlocked(): CompletableFuture<*> =
+        if (finished || closed) NOT_BLOCKED else currentSource?.isBlocked() ?: NOT_BLOCKED
+
     override fun getMemoryUsage(): Long = if (closed) 0 else retainedFileBytes + retainedUnitBytes + (currentSource?.memoryUsage ?: 0L)
 
     private fun retainedUnitBytes(): Long {
@@ -119,24 +124,21 @@ class ChangeFeedPageSource(
 
     override fun getNextSourcePage(): SourcePage? {
         while (!finished) {
-            val source: ConnectorPageSource = currentSource ?: run {
-                if (unitIndex >= units.size) {
-                    finished = true
-                    close()
-                    return null
-                }
-                currentUnit = units[unitIndex]
-                units[unitIndex].baseSource().also { currentSource = it }
+            val source: ConnectorPageSource = nextActiveSource() ?: return null
+            val blocked = source.isBlocked()
+            if (!blocked.isDone) {
+                return null
+            }
+            if (blocked.isCompletedExceptionally) {
+                DucklakePageSourceDrains.awaitUnblocked(blocked)
             }
 
             val page: SourcePage? = source.nextSourcePage
             if (page == null) {
-                completedBytes += source.completedBytes
-                readTimeNanos += source.readTimeNanos
-                source.close()
-                currentSource = null
-                currentUnit = null
-                unitIndex++
+                if (!source.isFinished) {
+                    return null
+                }
+                advanceUnit(source)
                 continue
             }
             val transformed: SourcePage? = transform(currentUnit!!, page)
@@ -145,6 +147,40 @@ class ChangeFeedPageSource(
             }
         }
         return null
+    }
+
+    private fun nextActiveSource(): ConnectorPageSource? {
+        while (!finished) {
+            val source = currentSource
+            if (source != null) {
+                if (!source.isFinished) {
+                    return source
+                }
+                advanceUnit(source)
+                continue
+            }
+            if (unitIndex >= units.size) {
+                finished = true
+                close()
+                return null
+            }
+            currentUnit = units[unitIndex]
+            currentSource = units[unitIndex].baseSource()
+        }
+        return null
+    }
+
+    private fun advanceUnit(source: ConnectorPageSource) {
+        try {
+            completedBytes += source.completedBytes
+            readTimeNanos += source.readTimeNanos
+            source.close()
+        }
+        finally {
+            currentSource = null
+            currentUnit = null
+            unitIndex++
+        }
     }
 
     private fun transform(unit: ChangeFeedUnit, page: SourcePage): SourcePage? {
@@ -225,12 +261,15 @@ class ChangeFeedPageSource(
 
     @Throws(IOException::class)
     override fun close() {
+        val wasClosed = closed
         try { currentSource?.close() }
         finally {
             currentSource = null
             currentUnit = null
             units.clear()
-            releaseFiles()
+            if (!wasClosed) {
+                releaseFiles()
+            }
             finished = true
             closed = true
         }

@@ -399,11 +399,8 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         var fragment: DucklakeWriteFragment? = null
         try {
             // Use the same native-row → bounded-page path as inlined reads (including 484 JSON).
-            DucklakeNativeRowsPageSource(writeTypes, rowsWithLineage).use { source ->
-                while (!source.isFinished) {
-                    val sourcePage = source.nextSourcePage ?: continue
-                    writer.write(sourcePage.page)
-                }
+            DucklakePageSourceDrains.drain(DucklakeNativeRowsPageSource(writeTypes, rowsWithLineage)) { sourcePage ->
+                writer.write(sourcePage.page)
             }
             fragment = writer.finishAndBuildFragment()
         }

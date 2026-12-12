@@ -176,19 +176,16 @@ object DucklakeDeleteFileReader {
         }
     }
 
-    private fun collectInternalColumns(pages: ConnectorPageSource, columns: List<Column>, rows: Long, path: String): List<LongArray> {
+    internal fun collectInternalColumns(pages: ConnectorPageSource, columns: List<Column>, rows: Long, path: String): List<LongArray> {
         val arrays = List(columns.size) { LongArray(Math.toIntExact(rows)) }
-        pages.use {
-            var position = 0
-            while (!pages.isFinished) {
-                val page = pages.nextSourcePage ?: continue
-                for (channel in columns.indices) {
-                    copyInternalValues(page.getBlock(channel), arrays[channel], position, columns[channel].name, path)
-                }
-                position += page.positionCount
+        var position = 0
+        DucklakePageSourceDrains.drain(pages) { page ->
+            for (channel in columns.indices) {
+                copyInternalValues(page.getBlock(channel), arrays[channel], position, columns[channel].name, path)
             }
-            check(position.toLong() == rows) { "Embedded DuckLake column row count differs from footer: $path" }
+            position += page.positionCount
         }
+        check(position.toLong() == rows) { "Embedded DuckLake column row count differs from footer: $path" }
         return arrays
     }
 
@@ -241,18 +238,15 @@ object DucklakeDeleteFileReader {
     }
 
     /** A present lineage column is authoritative; malformed values must not become positional IDs. */
-    private fun collectRowIdsInOrder(pageSource: ConnectorPageSource, nullMessage: String): LongArray {
+    internal fun collectRowIdsInOrder(pageSource: ConnectorPageSource, nullMessage: String): LongArray {
         val values = ArrayList<Long>()
-        pageSource.use { source ->
-            while (!source.isFinished) {
-                val page = source.nextSourcePage ?: continue
-                val block = page.getBlock(0)
-                for (i in 0 until block.positionCount) {
-                    if (block.isNull(i)) {
-                        throw TrinoException(GENERIC_INTERNAL_ERROR, nullMessage)
-                    }
-                    values.add(BIGINT.getLong(block, i))
+        DucklakePageSourceDrains.drain(pageSource) { page ->
+            val block = page.getBlock(0)
+            for (i in 0 until block.positionCount) {
+                if (block.isNull(i)) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR, nullMessage)
                 }
+                values.add(BIGINT.getLong(block, i))
             }
         }
         return values.toLongArray()
@@ -354,20 +348,17 @@ object DucklakeDeleteFileReader {
     }
 
     /** File-local positions whose BIGINT value is strictly greater than [threshold], in file order. */
-    private fun collectPositionsAbove(pageSource: ConnectorPageSource, threshold: Long): DucklakeLongSet {
+    internal fun collectPositionsAbove(pageSource: ConnectorPageSource, threshold: Long): DucklakeLongSet {
         val positions = DucklakeLongSet()
         var base = 0L
-        pageSource.use { source ->
-            while (!source.isFinished) {
-                val page = source.nextSourcePage ?: continue
-                val block = page.getBlock(0)
-                for (i in 0 until block.positionCount) {
-                    if (!block.isNull(i) && BIGINT.getLong(block, i) > threshold) {
-                        positions.addLong(base + i)
-                    }
+        DucklakePageSourceDrains.drain(pageSource) { page ->
+            val block = page.getBlock(0)
+            for (i in 0 until block.positionCount) {
+                if (!block.isNull(i) && BIGINT.getLong(block, i) > threshold) {
+                    positions.addLong(base + i)
                 }
-                base += block.positionCount
             }
+            base += block.positionCount
         }
         return positions
     }
@@ -465,24 +456,21 @@ object DucklakeDeleteFileReader {
     }
 
     /** Block 0 = `pos`, block 1 = snapshot id; returns pos → deletion snapshot (both non-null). */
-    private fun collectPositionSnapshots(pageSource: ConnectorPageSource, deleteFilePath: String): Map<Long, Long> {
+    internal fun collectPositionSnapshots(pageSource: ConnectorPageSource, deleteFilePath: String): Map<Long, Long> {
         val result = HashMap<Long, Long>()
-        pageSource.use { source ->
-            while (!source.isFinished) {
-                val page = source.nextSourcePage ?: continue
-                val posBlock = page.getBlock(0)
-                val snapBlock = page.getBlock(1)
-                for (i in 0 until posBlock.positionCount) {
-                    if (posBlock.isNull(i) || snapBlock.isNull(i)) {
-                        throw TrinoException(GENERIC_INTERNAL_ERROR,
-                                "Partial delete file has a null pos/$INTERNAL_SNAPSHOT_ID_COLUMN value: $deleteFilePath")
-                    }
-                    // A position folded across snapshots keeps its earliest deletion snapshot (a row
-                    // is deleted once); MIN is defensive — consolidation writes each pos once.
-                    val pos = BIGINT.getLong(posBlock, i)
-                    val snap = BIGINT.getLong(snapBlock, i)
-                    result.merge(pos, snap) { a, b -> minOf(a, b) }
+        DucklakePageSourceDrains.drain(pageSource) { page ->
+            val posBlock = page.getBlock(0)
+            val snapBlock = page.getBlock(1)
+            for (i in 0 until posBlock.positionCount) {
+                if (posBlock.isNull(i) || snapBlock.isNull(i)) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR,
+                            "Partial delete file has a null pos/$INTERNAL_SNAPSHOT_ID_COLUMN value: $deleteFilePath")
                 }
+                // A position folded across snapshots keeps its earliest deletion snapshot (a row
+                // is deleted once); MIN is defensive — consolidation writes each pos once.
+                val pos = BIGINT.getLong(posBlock, i)
+                val snap = BIGINT.getLong(snapBlock, i)
+                result.merge(pos, snap) { a, b -> minOf(a, b) }
             }
         }
         return result
@@ -501,17 +489,14 @@ object DucklakeDeleteFileReader {
             ?: throw TrinoException(GENERIC_INTERNAL_ERROR, "Partial delete file missing '$name' column: $deleteFilePath")
 
     /** Block 0 = `pos`, block 1 = snapshot id; keep `pos` where snapshot id <= [threshold]. */
-    private fun collectPositionsAtOrBelow(pageSource: ConnectorPageSource, threshold: Long): DucklakeLongSet {
+    internal fun collectPositionsAtOrBelow(pageSource: ConnectorPageSource, threshold: Long): DucklakeLongSet {
         val positions = DucklakeLongSet()
-        pageSource.use { source ->
-            while (!source.isFinished) {
-                val page = source.nextSourcePage ?: continue
-                val posBlock = page.getBlock(0)
-                val snapBlock = page.getBlock(1)
-                for (i in 0 until posBlock.positionCount) {
-                    if (!posBlock.isNull(i) && !snapBlock.isNull(i) && BIGINT.getLong(snapBlock, i) <= threshold) {
-                        positions.addLong(BIGINT.getLong(posBlock, i))
-                    }
+        DucklakePageSourceDrains.drain(pageSource) { page ->
+            val posBlock = page.getBlock(0)
+            val snapBlock = page.getBlock(1)
+            for (i in 0 until posBlock.positionCount) {
+                if (!posBlock.isNull(i) && !snapBlock.isNull(i) && BIGINT.getLong(snapBlock, i) <= threshold) {
+                    positions.addLong(BIGINT.getLong(posBlock, i))
                 }
             }
         }
@@ -601,16 +586,13 @@ object DucklakeDeleteFileReader {
     }
 
     /** Drains the page source, collecting every non-null value of its single column. */
-    private fun readNonNullValues(pageSource: ConnectorPageSource, columnType: Type): DucklakeLongSet {
+    internal fun readNonNullValues(pageSource: ConnectorPageSource, columnType: Type): DucklakeLongSet {
         val values = DucklakeLongSet()
-        pageSource.use { source ->
-            while (!source.isFinished) {
-                val page = source.nextSourcePage ?: continue
-                val block = page.getBlock(0)
-                for (position in 0 until block.positionCount) {
-                    if (!block.isNull(position)) {
-                        values.addLong(readDeleteValue(columnType, block, position))
-                    }
+        DucklakePageSourceDrains.drain(pageSource) { page ->
+            val block = page.getBlock(0)
+            for (position in 0 until block.positionCount) {
+                if (!block.isNull(position)) {
+                    values.addLong(readDeleteValue(columnType, block, position))
                 }
             }
         }

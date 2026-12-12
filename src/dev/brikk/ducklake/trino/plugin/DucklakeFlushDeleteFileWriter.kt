@@ -64,10 +64,8 @@ internal class DucklakeFlushDeleteFileWriter(
         var closed = false
         try {
             val rows = deletions.map { listOf<Any?>(dataFilePath, it.position, it.snapshotId) }
-            RecordPageSource(InMemoryRecordSet(columnTypes, rows)).use { source ->
-                while (!source.isFinished) {
-                    parquetWriter.write((source.nextSourcePage ?: continue).page)
-                }
+            DucklakePageSourceDrains.drain(RecordPageSource(InMemoryRecordSet(columnTypes, rows))) { sourcePage ->
+                parquetWriter.write(sourcePage.page)
             }
             parquetWriter.close()
             closed = true

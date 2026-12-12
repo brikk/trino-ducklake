@@ -944,11 +944,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 // recompaction keeps original ids, and is injected before delete filtering.
                 val readColumns = columnHandles + VirtualKind.ROW_SNAPSHOT_ID.columnHandle() + VirtualKind.ROW_ID.columnHandle()
                 for (split in splits) {
-                    pageSource(session, tableHandle, split, readColumns).use { source ->
-                        while (!source.isFinished) {
-                            val sourcePage = source.nextSourcePage ?: continue
-                            addPage(sourcePage.page, split.beginSnapshot)
-                        }
+                    DucklakePageSourceDrains.drain(pageSource(session, tableHandle, split, readColumns)) { sourcePage ->
+                        addPage(sourcePage.page, split.beginSnapshot)
                     }
                 }
                 if (writer != null) {

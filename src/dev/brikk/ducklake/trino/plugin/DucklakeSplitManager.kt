@@ -42,13 +42,14 @@ import io.trino.spi.connector.FixedSplitSource
 import io.trino.spi.predicate.Domain
 import io.trino.spi.predicate.Range
 import io.trino.spi.predicate.TupleDomain
+import io.trino.spi.type.TimestampType
+import io.trino.spi.type.TimestampWithTimeZoneType
 import io.trino.spi.type.Type
 
 import java.util.Locale
 import java.util.ArrayList
 import java.util.LinkedHashMap
 import java.util.Optional
-import java.util.OptionalInt
 
 /**
  * Split manager for Ducklake connector.
@@ -414,16 +415,18 @@ class DucklakeSplitManager @Inject constructor(
         val filePartValues: Map<Long, List<DucklakeFilePartitionValue>> =
                 catalog.getFilePartitionValues(tableHandle.tableId, tableHandle.snapshotId)
 
-        val columnToPartKeys: Map<Long, List<PartitionKeyMapping>> = partitionKeysByColumn(specs)
+        val partKeysBySpecId: Map<Long, Map<Long, List<PartitionKeyMapping>>> = specs.associate { spec ->
+            spec.partitionId to partitionKeysByColumn(spec)
+        }
+        val singleSpecPartKeys: Map<Long, List<PartitionKeyMapping>>? =
+                if (specs.size == 1) partKeysBySpecId.getValue(specs.single().partitionId) else null
 
         // Partition-evolution guard (see buildIdentityPartitionValues): a file's partition
         // values are keyed by the key indices of the spec it was written under, and specs
         // number keys from 0. getPartitionSpecs returns only the spec(s) active at this
         // snapshot, so a file written under a retired spec would have its values matched
         // against the active spec's key->column mapping — pruning the wrong column and
-        // dropping correct rows. Skip pruning any file whose partition_id isn't one of the
-        // specs we actually have the field mapping for.
-        val specPartitionIds: Set<Long> = specs.map { it.partitionId }.toSet()
+        // dropping correct rows. Match each file strictly against its own spec's mappings.
         val partitionIdByFileId: Map<Long, Long?> = dataFiles.associate { it.dataFileId to it.partitionId }
 
         val candidateFileIds: MutableSet<Long> = dataFiles.mapTo(linkedSetOf()) { it.dataFileId }
@@ -431,13 +434,15 @@ class DucklakeSplitManager @Inject constructor(
         for (entry in enforced.getDomains().orElse(mapOf<DucklakeColumnHandle, Domain>()).entries) {
             val column: DucklakeColumnHandle = entry.key
             val domain: Domain = entry.value
-            val mappings: List<PartitionKeyMapping> = columnToPartKeys[column.columnId] ?: continue
 
             candidateFileIds.removeIf { fileId ->
                 val filePartitionId: Long? = partitionIdByFileId[fileId]
-                if (filePartitionId != null && !specPartitionIds.contains(filePartitionId)) {
-                    return@removeIf false // foreign/retired spec — can't map key indices, don't prune
+                val specPartKeys: Map<Long, List<PartitionKeyMapping>> = when {
+                    filePartitionId != null -> partKeysBySpecId[filePartitionId] ?: return@removeIf false
+                    singleSpecPartKeys != null -> singleSpecPartKeys
+                    else -> return@removeIf false
                 }
+                val mappings: List<PartitionKeyMapping> = specPartKeys[column.columnId] ?: return@removeIf false
                 val values: List<DucklakeFilePartitionValue> = filePartValues.getOrDefault(fileId, listOf())
                 mappings.any { mapping -> transformExcludesFile(column, domain, mapping, values) }
             }
@@ -454,21 +459,14 @@ class DucklakeSplitManager @Inject constructor(
     }
 
     /**
-     * columnId -> list of (partitionKeyIndex, transform, arity) for all fields. A single column can
-     * have multiple transforms (e.g., year + month on the same date column). Arity is populated only
-     * for BUCKET transforms; other kinds carry empty.
+     * columnId -> list of (partitionKeyIndex, transform) for all fields in [spec]. A single column
+     * can have multiple transforms (e.g., year + month on the same date column, or identity + bucket).
      */
-    private fun partitionKeysByColumn(specs: List<DucklakePartitionSpec>): Map<Long, List<PartitionKeyMapping>> {
+    private fun partitionKeysByColumn(spec: DucklakePartitionSpec): Map<Long, List<PartitionKeyMapping>> {
         val columnToPartKeys: MutableMap<Long, MutableList<PartitionKeyMapping>> = mutableMapOf()
-        for (field in specs.flatMap { it.fields }) {
+        for (field in spec.fields) {
             columnToPartKeys.getOrPut(field.columnId) { mutableListOf() }
-                    .add(
-                        PartitionKeyMapping(
-                            field.partitionKeyIndex,
-                            field.transform,
-                            field.arity?.let { OptionalInt.of(it) } ?: OptionalInt.empty(),
-                        ),
-                    )
+                    .add(PartitionKeyMapping(field.partitionKeyIndex, field.transform))
         }
         return columnToPartKeys
     }
@@ -478,27 +476,28 @@ class DucklakeSplitManager @Inject constructor(
             domain: Domain,
             mapping: PartitionKeyMapping,
             values: List<DucklakeFilePartitionValue>): Boolean {
+        if (!DucklakeFilterPushdown.supportsPartitionPruning(mapping.transform, column.columnType)) {
+            return false
+        }
         val partEntry: DucklakeFilePartitionValue = values.firstOrNull { v -> v.partitionKeyIndex == mapping.keyIndex }
                 ?: return false
-        // NULL partition value: every row's source value is NULL (transforms map
-        // NULL to NULL), so a domain that excludes NULL definitively excludes the
-        // file. This is the ENFORCED predicate — the engine adds no residual
-        // filter — so merely "not pruning" would leak the file's NULL rows into
-        // `col = 'x'` results. A null-allowing domain keeps the file.
-        val partValue: String = partEntry.partitionValue ?: return !domain.isNullAllowed
-        return !partitionValueMatchesDomain(column.columnType, partValue, domain, mapping.transform, mapping.arity)
+        // NULL partition value: for IDENTITY every row's source value is NULL, so a domain
+        // excluding NULL definitively excludes the file. Temporal transforms (year/month/day/hour)
+        // also map non-NULL DuckDB DATE/TIMESTAMP infinity and -infinity to NULL, so a NULL
+        // temporal partition value cannot prove the file holds only NULLs — keep it conservatively.
+        val partValue: String = partEntry.partitionValue
+                ?: return mapping.transform.isIdentity() && !domain.isNullAllowed
+        return !partitionValueMatchesDomain(column.columnType, partValue, domain, mapping.transform)
     }
 
     private fun partitionValueMatchesDomain(
             columnType: Type,
             partitionValue: String,
             domain: Domain,
-            transform: DucklakePartitionTransform,
-            arity: java.util.OptionalInt): Boolean {
+            transform: DucklakePartitionTransform): Boolean {
         try {
             if (transform.isIdentity()) {
-                val nativeValue: Any = parsePartitionValue(columnType, partitionValue)
-                return domain.includesNullableValue(nativeValue)
+                return identityPartitionValueMatchesDomain(columnType, partitionValue, domain)
             }
             if (transform.isTemporal()) {
                 return DucklakeTemporalPartitionMatcher.partitionValueMatchesDomain(
@@ -509,17 +508,51 @@ class DucklakeSplitManager @Inject constructor(
                         temporalPartitionEncoding,
                         temporalPartitionEncodingReadLeniency)
             }
-            if (transform.isBucket()) {
-                return DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(
-                        columnType,
-                        partitionValue,
-                        domain,
-                        arity.orElseThrow { IllegalStateException("BUCKET partition field missing arity") })
-            }
-            return true // unknown transform — don't prune
+            return true // unknown/non-pruning transform — don't prune
         }
         catch (_: RuntimeException) {
             return true // parse failure — don't prune to avoid false negatives
+        }
+    }
+
+    /**
+     * Matches an identity partition value against [domain]. For `TIMESTAMP` and `TIMESTAMPTZ`,
+     * unsigned or `+`-prefixed positive-year values without an explicit `(BC)` era marker are
+     * ambiguous with legacy Trino metadata (where `yyyy` formatted year `0` as `0001`, `-43` as
+     * `0044`, `-9999` as `+10000`, etc.): test both the CE value and, if valid, its legacy BCE
+     * counterpart so matching BCE rows are never pruned while CE queries retain exact pruning.
+     * Exclude only when at least one valid interpretation proves non-match and no other
+     * interpretation matches or is unevaluable; if neither interpretation is valid (e.g.
+     * `0002-02-29`), retain conservatively.
+     */
+    internal fun identityPartitionValueMatchesDomain(
+            columnType: Type,
+            partitionValue: String,
+            domain: Domain): Boolean {
+        if (columnType !is TimestampType && columnType !is TimestampWithTimeZoneType) {
+            return domain.includesNullableValue(parsePartitionValue(columnType, partitionValue))
+        }
+        val legacyBce = DucklakeTimestampValues.legacyBceCounterpart(
+                partitionValue,
+                withTimeZone = columnType is TimestampWithTimeZoneType)
+        val primary = DucklakeTimestampValues.parseForPruning(columnType, partitionValue)
+        val primaryValid = when (primary) {
+            is ParsedIdentityTimestamp.Value -> {
+                if (domain.includesNullableValue(primary.nativeValue)) {
+                    return true
+                }
+                true
+            }
+            ParsedIdentityTimestamp.InvalidCalendarDate -> false
+            ParsedIdentityTimestamp.Unevaluable -> return true
+        }
+        if (legacyBce == null) {
+            return !primaryValid
+        }
+        return when (val bce = DucklakeTimestampValues.parseForPruning(columnType, legacyBce)) {
+            is ParsedIdentityTimestamp.Value -> domain.includesNullableValue(bce.nativeValue)
+            ParsedIdentityTimestamp.InvalidCalendarDate -> !primaryValid
+            ParsedIdentityTimestamp.Unevaluable -> true
         }
     }
 
@@ -535,7 +568,7 @@ class DucklakeSplitManager @Inject constructor(
         return deleteFormat == "parquet" || deleteFormat == "puffin"
     }
 
-    private data class PartitionKeyMapping(val keyIndex: Int, val transform: DucklakePartitionTransform, val arity: java.util.OptionalInt)
+    private data class PartitionKeyMapping(val keyIndex: Int, val transform: DucklakePartitionTransform)
 
     private fun createMergedSplit(
             dataFileGroup: List<DucklakeDataFile>,

@@ -28,6 +28,8 @@ import io.trino.spi.predicate.TupleDomain
 import io.trino.spi.predicate.ValueSet
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.RowType
+import io.trino.spi.type.TimestampType.TIMESTAMP_MICROS
+import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS
 import io.trino.spi.type.VarcharType.VARCHAR
 import io.trino.testing.connector.TestingConnectorSession.SESSION
 import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
@@ -302,5 +304,45 @@ class TestDucklakePartitionPruning {
 
         assertThat(newHandle.enforcedPredicate.isAll).isTrue()
         assertThat(newHandle.unenforcedPredicate.isAll).isFalse()
+    }
+
+    @Test
+    fun testLegacyBceIdentityPruningHandlesMinValueEdgeAndRetainsUnevaluableOverflows() {
+        val splitManager = DucklakeSplitManager(
+            catalog, config, DucklakePathResolver(catalog, config), NoopSplitAffinityProvider()
+        )
+        val nearMinMicros = Long.MIN_VALUE + 1_000L
+        val nearMinLegacy = "+290309-12-21 19:59:05.225192"
+        val year2024Micros = java.time.LocalDateTime.of(2024, 1, 3, 10, 30, 15)
+            .toEpochSecond(java.time.ZoneOffset.UTC) * 1_000_000L
+
+        // Exact evaluation without intermediate overflow: matches Long.MIN_VALUE + 1000 and prunes 2024.
+        assertThat(splitManager.identityPartitionValueMatchesDomain(
+            TIMESTAMP_MICROS, nearMinLegacy, Domain.singleValue(TIMESTAMP_MICROS, nearMinMicros)
+        )).isTrue()
+        assertThat(splitManager.identityPartitionValueMatchesDomain(
+            TIMESTAMP_MICROS, nearMinLegacy, Domain.singleValue(TIMESTAMP_MICROS, year2024Micros)
+        )).isFalse()
+
+        // Valid BCE counterpart genuinely overflows Long.MIN_VALUE micros -> must retain conservatively.
+        assertThat(splitManager.identityPartitionValueMatchesDomain(
+            TIMESTAMP_MICROS, "+294247-01-01 00:00:00", Domain.singleValue(TIMESTAMP_MICROS, year2024Micros)
+        )).isTrue()
+
+        // Valid BCE counterpart overflows 52-bit TIMESTAMP_TZ_MILLIS -> must retain conservatively.
+        val year2024TzMillis = io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone(
+            year2024Micros / 1_000L, io.trino.spi.type.TimeZoneKey.UTC_KEY
+        )
+        assertThat(splitManager.identityPartitionValueMatchesDomain(
+            TIMESTAMP_TZ_MILLIS, "+71000-01-01 00:00:00+00", Domain.singleValue(TIMESTAMP_TZ_MILLIS, year2024TzMillis)
+        )).isTrue()
+        // Neither CE nor legacy BCE is a valid calendar date (e.g. 0002-02-29, -0001-02-29) ->
+        // must retain conservatively rather than exclude when no valid interpretation exists.
+        assertThat(splitManager.identityPartitionValueMatchesDomain(
+            TIMESTAMP_MICROS, "0002-02-29 00:00:00", Domain.singleValue(TIMESTAMP_MICROS, year2024Micros)
+        )).isTrue()
+        assertThat(splitManager.identityPartitionValueMatchesDomain(
+            TIMESTAMP_TZ_MILLIS, "0002-02-29 00:00:00+00", Domain.singleValue(TIMESTAMP_TZ_MILLIS, year2024TzMillis)
+        )).isTrue()
     }
 }

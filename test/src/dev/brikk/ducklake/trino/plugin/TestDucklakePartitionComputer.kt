@@ -20,16 +20,21 @@ import io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone
 import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.IntegerType.INTEGER
+import io.trino.spi.type.LongTimestamp
 import io.trino.spi.type.LongTimestampWithTimeZone
 import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimeZoneKey.getTimeZoneKey
 import io.trino.spi.type.TimestampType.TIMESTAMP_MICROS
+import io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS
+import io.trino.spi.type.TimestampType.TIMESTAMP_NANOS
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS
 import io.trino.spi.type.VarcharType.VARCHAR
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneOffset
 
 internal class TestDucklakePartitionComputer {
     @Test
@@ -97,6 +102,81 @@ internal class TestDucklakePartitionComputer {
         assertThat(DucklakePartitionComputer.computePartitionValue(
                 TIMESTAMP_TZ_MILLIS, millisBuilder.build(), 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR))
                 .isEqualTo("1969-12-31 23:59:59.999+00")
+    }
+
+    @Test
+    fun identityTimestampPreservesBceEarlyCeAndFiveDigitYears() {
+        val cases = listOf(
+                LocalDateTime.of(-10000, 1, 1, 0, 0, 0) to "10001-01-01 (BC) 00:00:00",
+                LocalDateTime.of(-43, 3, 15, 12, 34, 56, 500_000_000) to "0044-03-15 (BC) 12:34:56.5",
+                LocalDateTime.of(-1, 12, 31, 23, 59, 59) to "0002-12-31 (BC) 23:59:59",
+                LocalDateTime.of(0, 1, 1, 0, 0, 0) to "0001-01-01 (BC) 00:00:00",
+                LocalDateTime.of(0, 2, 29, 12, 30, 45, 123_456_000) to "0001-02-29 (BC) 12:30:45.123456",
+                LocalDateTime.of(1, 1, 1, 0, 0, 0) to "0001-01-01 00:00:00",
+                LocalDateTime.of(44, 3, 15, 12, 34, 56, 123_456_000) to "0044-03-15 12:34:56.123456",
+                LocalDateTime.of(10000, 1, 1, 0, 0, 0) to "10000-01-01 00:00:00",
+        )
+        for ((ldt, expected) in cases) {
+            val epochMicros = ldt.toEpochSecond(ZoneOffset.UTC) * 1_000_000L + ldt.nano / 1_000L
+            val encoded = DucklakePartitionComputer.computePartitionValue(
+                    TIMESTAMP_MICROS, buildTimestampMicrosBlock(epochMicros), 0,
+                    DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR)
+            assertThat(encoded).`as`("TIMESTAMP(6) %s", ldt).isEqualTo(expected)
+            assertThat(DucklakePartitionValueParser.parseIdentity(TIMESTAMP_MICROS, encoded!!))
+                    .isEqualTo(epochMicros)
+        }
+
+        // TIMESTAMP(3) (short)
+        val msMicros = LocalDateTime.of(0, 1, 1, 0, 0, 0, 123_000_000).toEpochSecond(ZoneOffset.UTC) * 1_000_000L + 123_000L
+        val msBlock = TIMESTAMP_MILLIS.createBlockBuilder(null, 1).also { TIMESTAMP_MILLIS.writeLong(it, msMicros) }.build()
+        val msEncoded = DucklakePartitionComputer.computePartitionValue(
+                TIMESTAMP_MILLIS, msBlock, 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR)
+        assertThat(msEncoded).isEqualTo("0001-01-01 (BC) 00:00:00.123")
+        assertThat(DucklakePartitionValueParser.parseIdentity(TIMESTAMP_MILLIS, msEncoded!!)).isEqualTo(msMicros)
+
+        // TIMESTAMP(9) (LongTimestamp in memory; Parquet INT64 nanos file-body overflow is a separate layer)
+        val nsSeconds = LocalDateTime.of(-1, 12, 31, 23, 59, 59).toEpochSecond(ZoneOffset.UTC)
+        val longTs = LongTimestamp(nsSeconds * 1_000_000L + 999_999L, 123_000)
+        val nsBlock = TIMESTAMP_NANOS.createBlockBuilder(null, 1).also { TIMESTAMP_NANOS.writeObject(it, longTs) }.build()
+        val nsEncoded = DucklakePartitionComputer.computePartitionValue(
+                TIMESTAMP_NANOS, nsBlock, 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR)
+        assertThat(nsEncoded).isEqualTo("0002-12-31 (BC) 23:59:59.999999123")
+        assertThat(DucklakePartitionValueParser.parseIdentity(TIMESTAMP_NANOS, nsEncoded!!)).isEqualTo(longTs)
+    }
+
+    @Test
+    fun identityTimestampWithTimeZonePreservesBceEarlyCeAndUtcNormalization() {
+        // 0001-01-01 01:00:00+02:00 == 0000-12-31 23:00:00Z (crosses into 1 BC when normalized to UTC)
+        val boundarySeconds = LocalDateTime.of(0, 12, 31, 23, 0, 0).toEpochSecond(ZoneOffset.UTC)
+        val boundaryTz = LongTimestampWithTimeZone.fromEpochMillisAndFraction(
+                boundarySeconds * 1_000L, 456_000_000, getTimeZoneKey("+02:00"))
+        val boundaryBlock = TIMESTAMP_TZ_MICROS.createBlockBuilder(null, 1)
+                .also { TIMESTAMP_TZ_MICROS.writeObject(it, boundaryTz) }.build()
+        val boundaryEncoded = DucklakePartitionComputer.computePartitionValue(
+                TIMESTAMP_TZ_MICROS, boundaryBlock, 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR)
+        assertThat(boundaryEncoded).isEqualTo("0001-12-31 (BC) 23:00:00.000456+00")
+        assertThat(DucklakePartitionValueParser.parseIdentity(TIMESTAMP_TZ_MICROS, boundaryEncoded!!))
+                .isEqualTo(LongTimestampWithTimeZone.fromEpochMillisAndFraction(boundarySeconds * 1_000L, 456_000_000, UTC_KEY))
+
+        // Early CE 0001-01-01 UTC stays without (BC)
+        val ce1Millis = LocalDateTime.of(1, 1, 1, 0, 0, 0).toEpochSecond(ZoneOffset.UTC) * 1_000L
+        val ce1Block = TIMESTAMP_TZ_MICROS.createBlockBuilder(null, 1)
+                .also { TIMESTAMP_TZ_MICROS.writeObject(it, LongTimestampWithTimeZone.fromEpochMillisAndFraction(ce1Millis, 0, UTC_KEY)) }
+                .build()
+        assertThat(DucklakePartitionComputer.computePartitionValue(
+                TIMESTAMP_TZ_MICROS, ce1Block, 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR))
+                .isEqualTo("0001-01-01 00:00:00+00")
+
+        // Short TIMESTAMP(3) WITH TIME ZONE in BCE year 0 (1 BC)
+        val bc1Millis = LocalDateTime.of(0, 1, 1, 0, 0, 0).toEpochSecond(ZoneOffset.UTC) * 1_000L + 123L
+        val shortTzBlock = TIMESTAMP_TZ_MILLIS.createBlockBuilder(null, 1)
+                .also { TIMESTAMP_TZ_MILLIS.writeLong(it, packDateTimeWithZone(bc1Millis, getTimeZoneKey("America/New_York"))) }
+                .build()
+        val shortTzEncoded = DucklakePartitionComputer.computePartitionValue(
+                TIMESTAMP_TZ_MILLIS, shortTzBlock, 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR)
+        assertThat(shortTzEncoded).isEqualTo("0001-01-01 (BC) 00:00:00.123+00")
+        assertThat(DucklakePartitionValueParser.parseIdentity(TIMESTAMP_TZ_MILLIS, shortTzEncoded!!))
+                .isEqualTo(packDateTimeWithZone(bc1Millis, UTC_KEY))
     }
 
     @Test

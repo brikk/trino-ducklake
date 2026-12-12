@@ -17,10 +17,15 @@ import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.DecimalType
 import io.trino.spi.type.Int128
 import io.trino.spi.type.LongTimestamp
+import io.trino.spi.type.LongTimestampWithTimeZone
+import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimestampType
+import io.trino.spi.type.TimestampWithTimeZoneType
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import java.time.LocalDateTime
+import java.time.ZoneOffset
 
 /**
  * Identity partition-value parsing. Boolean parsing must accept the "1"/"0" encoding an
@@ -86,5 +91,24 @@ class TestDucklakePartitionValueParser {
             .toEpochSecond(java.time.ZoneOffset.UTC) * 1_000_000
         assertThat(ts.epochMicros).isEqualTo(expectedMicros)
         assertThat(ts.picosOfMicro).isEqualTo(123_000)
+    }
+
+    @Test
+    fun bcTimestampAndTimestamptzParseToNegativeProlepticEpochs() {
+        val tsType = TimestampType.createTimestampType(6)
+        val tzType = TimestampWithTimeZoneType.createTimestampWithTimeZoneType(6)
+
+        val expected1BcMicros = LocalDateTime.of(0, 1, 1, 0, 0, 0).toEpochSecond(ZoneOffset.UTC) * 1_000_000L
+        assertThat(DucklakePartitionValueParser.parseIdentity(tsType, "0001-01-01 (BC) 00:00:00"))
+                .isEqualTo(expected1BcMicros)
+
+        val expected44BcSeconds = LocalDateTime.of(-43, 3, 15, 12, 34, 56).toEpochSecond(ZoneOffset.UTC)
+        assertThat(DucklakePartitionValueParser.parseIdentity(tzType, "0044-03-15 (BC) 12:34:56.123456+00"))
+                .isEqualTo(LongTimestampWithTimeZone.fromEpochMillisAndFraction(
+                        expected44BcSeconds * 1_000L + 123L, 456_000_000, UTC_KEY))
+
+        assertThatThrownBy {
+            DucklakePartitionValueParser.parseIdentity(tsType, "0000-01-01 (BC) 00:00:00")
+        }.isInstanceOf(IllegalArgumentException::class.java)
     }
 }

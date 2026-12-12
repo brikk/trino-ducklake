@@ -19,12 +19,32 @@ import io.trino.spi.type.LongTimestampWithTimeZone
 import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
+import java.time.DateTimeException
 import java.time.LocalDateTime
+import java.time.Month
 import java.time.OffsetDateTime
+import java.time.Year
 import java.time.ZoneOffset
+import java.time.chrono.IsoChronology
 import java.time.format.DateTimeParseException
+import java.util.Locale
+
+internal sealed interface ParsedIdentityTimestamp {
+    data class Value(val nativeValue: Any) : ParsedIdentityTimestamp
+    /** Provably impossible calendar date (e.g. Feb 29 in a non-leap year). */
+    data object InvalidCalendarDate : ParsedIdentityTimestamp
+    /** Valid or unrecognized text that cannot be represented/evaluated in the target Trino type. */
+    data object Unevaluable : ParsedIdentityTimestamp
+}
 
 internal object DucklakeTimestampValues {
+    private val BC_TIMESTAMP = Regex("^([0-9]{4,})(-[0-9]{2}-[0-9]{2})\\s+\\(BC\\)[ T](.+)$", RegexOption.IGNORE_CASE)
+    private val LONG_CE_TIMESTAMP = Regex("^([0-9]{5,})(-[0-9]{2}-[0-9]{2})[ T](.+)$")
+    private val ISO_DATE_PREFIX = Regex("^([+-]?[0-9]{4,})-([0-9]{2})-([0-9]{2})T.*")
+    private val LEGACY_AMBIGUOUS_TIMESTAMP =
+            Regex("^(?:\\+([0-9]{5,})|([0-9]{4,}))(-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?)$")
+    private val LEGACY_AMBIGUOUS_TIMESTAMPTZ =
+            Regex("^(?:\\+([0-9]{5,})|([0-9]{4,}))(-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?(?:\\+00)?)$")
     private val HOUR_OFFSET = Regex(".*[+-][0-9]{2}$")
     private val COMPACT_OFFSET = Regex(".*[+-][0-9]{4}$")
 
@@ -35,16 +55,94 @@ internal object DucklakeTimestampValues {
     }
 
     fun timestampWithTimeZone(value: Any, type: TimestampWithTimeZoneType): Any {
-        val offset = if (value is Number) null else offset(value)
-        val micros = if (offset == null) (value as Number).toLong() else epochMicros(offset.toEpochSecond(), offset.nano)
-        val millis = Math.floorDiv(micros, 1_000)
-        val picos = Math.floorMod(micros, 1_000) * 1_000_000 + (offset?.nano ?: 0) % 1_000 * 1_000
-        return if (type.isShort) packDateTimeWithZone(millis, UTC_KEY)
-            else LongTimestampWithTimeZone.fromEpochMillisAndFraction(millis, picos, UTC_KEY)
+        if (value is Number) {
+            val micros = value.toLong()
+            val millis = Math.floorDiv(micros, 1_000)
+            val picos = Math.floorMod(micros, 1_000) * 1_000_000
+            return packTimestampWithTimeZone(type, millis, picos)
+        }
+        val offset = offset(value)
+        val millis = epochMillis(offset.toEpochSecond(), offset.nano)
+        val picos = (offset.nano % 1_000_000) * 1_000
+        return packTimestampWithTimeZone(type, millis, picos)
     }
 
-    private fun epochMicros(seconds: Long, nanos: Int): Long =
-        Math.addExact(Math.multiplyExact(seconds, 1_000_000), nanos / 1_000L)
+    /**
+     * Parses [value] for identity partition pruning, distinguishing a provably impossible
+     * calendar date (e.g. Feb 29 in a non-leap year, safe to treat as non-matching for a legacy
+     * BCE counterpart) from any value that cannot be evaluated into [type]'s native representation
+     * (e.g. `Long` epoch overflow, 52-bit packed millis overflow, or `infinity`), which the caller
+     * must conservatively retain.
+     */
+    fun parseForPruning(type: io.trino.spi.type.Type, value: String): ParsedIdentityTimestamp {
+        val normalized = try {
+            normalize(value)
+        }
+        catch (_: IllegalArgumentException) {
+            return ParsedIdentityTimestamp.Unevaluable
+        }
+        if (isInvalidCalendarDate(normalized)) {
+            return ParsedIdentityTimestamp.InvalidCalendarDate
+        }
+        return try {
+            val nativeValue = when (type) {
+                is TimestampType -> timestamp(value, type)
+                is TimestampWithTimeZoneType -> timestampWithTimeZone(value, type)
+                else -> throw IllegalArgumentException("Unsupported timestamp type: $type")
+            }
+            ParsedIdentityTimestamp.Value(nativeValue)
+        }
+        catch (_: IllegalArgumentException) {
+            ParsedIdentityTimestamp.Unevaluable
+        }
+        catch (_: DateTimeException) {
+            ParsedIdentityTimestamp.Unevaluable
+        }
+        catch (_: ArithmeticException) {
+            ParsedIdentityTimestamp.Unevaluable
+        }
+    }
+
+    private fun packTimestampWithTimeZone(type: TimestampWithTimeZoneType, millis: Long, picos: Int): Any =
+        if (type.isShort) packDateTimeWithZone(millis, UTC_KEY)
+        else LongTimestampWithTimeZone.fromEpochMillisAndFraction(millis, picos, UTC_KEY)
+
+    private fun epochMicros(seconds: Long, nanos: Int): Long {
+        val microsOfSecond = (nanos / 1_000).toLong()
+        return if (seconds < 0L) {
+            // Avoid premature Long.MIN_VALUE underflow on seconds * 1_000_000 when seconds ==
+            // floorDiv(Long.MIN_VALUE, 1_000_000) and the final sum with microsOfSecond fits.
+            Math.subtractExact(Math.multiplyExact(seconds + 1L, 1_000_000L), 1_000_000L - microsOfSecond)
+        }
+        else {
+            Math.addExact(Math.multiplyExact(seconds, 1_000_000L), microsOfSecond)
+        }
+    }
+
+    private fun epochMillis(seconds: Long, nanos: Int): Long {
+        val millisOfSecond = (nanos / 1_000_000).toLong()
+        return if (seconds < 0L) {
+            Math.subtractExact(Math.multiplyExact(seconds + 1L, 1_000L), 1_000L - millisOfSecond)
+        }
+        else {
+            Math.addExact(Math.multiplyExact(seconds, 1_000L), millisOfSecond)
+        }
+    }
+
+    private fun isInvalidCalendarDate(normalized: String): Boolean {
+        val match = ISO_DATE_PREFIX.matchEntire(normalized) ?: return false
+        val isoYear = match.groupValues[1].toLongOrNull() ?: return false
+        if (isoYear !in Year.MIN_VALUE.toLong()..Year.MAX_VALUE.toLong()) {
+            return false
+        }
+        val month = match.groupValues[2].toInt()
+        val day = match.groupValues[3].toInt()
+        if (month !in 1..12) {
+            return true
+        }
+        val maxDay = Month.of(month).length(IsoChronology.INSTANCE.isLeapYear(isoYear))
+        return day !in 1..maxDay
+    }
 
     private fun local(value: Any, jdbcOffsetAsInstant: Boolean): LocalDateTime {
         if (value is LocalDateTime) return value
@@ -71,12 +169,44 @@ internal object DucklakeTimestampValues {
     private fun parseOffset(text: String, value: Any): OffsetDateTime = try { OffsetDateTime.parse(text) }
         catch (e: DateTimeParseException) { throw IllegalArgumentException("Invalid timestamp value: $value", e) }
 
+    /**
+     * Returns the `(BC)` counterpart of a legacy Trino-written `yyyy-MM-dd HH:mm:ss[.fraction][+00]`
+     * partition value (including Java's `SignStyle.EXCEEDS_PAD` `+` prefix for 5+ digit BCE years,
+     * e.g. `+10000-...` for proleptic `-9999`), or null when [value] already carries an era/minus
+     * sign or cannot have been emitted by the legacy `yyyy` formatter for a BCE timestamp.
+     */
+    fun legacyBceCounterpart(value: String, withTimeZone: Boolean): String? {
+        val pattern = if (withTimeZone) LEGACY_AMBIGUOUS_TIMESTAMPTZ else LEGACY_AMBIGUOUS_TIMESTAMP
+        val match = pattern.matchEntire(value.trim()) ?: return null
+        val yearDigits = match.groupValues[1].ifEmpty { match.groupValues[2] }
+        val year = yearDigits.toLongOrNull() ?: return null
+        if (year <= 0L) {
+            return null
+        }
+        return "$yearDigits${match.groupValues[3]} (BC) ${match.groupValues[4]}"
+    }
+
     private fun normalize(value: String): String {
-        val text = value.trim().replace(' ', 'T')
+        val trimmed = value.trim()
+        val text = BC_TIMESTAMP.matchEntire(trimmed)?.let { match ->
+            val bcYear = match.groupValues[1].toLongOrNull()
+            if (bcYear == null || bcYear !in 1L..Year.MAX_VALUE.toLong()) {
+                throw IllegalArgumentException("Invalid BC timestamp value: $value")
+            }
+            "${formatIsoYear(1L - bcYear)}${match.groupValues[2]}T${match.groupValues[3]}"
+        } ?: LONG_CE_TIMESTAMP.matchEntire(trimmed)?.let { match ->
+            "+${match.groupValues[1]}${match.groupValues[2]}T${match.groupValues[3]}"
+        } ?: trimmed.replace(' ', 'T')
         return when {
             text.matches(HOUR_OFFSET) -> "$text:00"
             text.matches(COMPACT_OFFSET) -> text.dropLast(2) + ":" + text.takeLast(2)
             else -> text
         }
+    }
+
+    private fun formatIsoYear(isoYear: Long): String = when {
+        isoYear < 0L -> "-${String.format(Locale.ROOT, "%04d", -isoYear)}"
+        isoYear > 9999L -> "+$isoYear"
+        else -> String.format(Locale.ROOT, "%04d", isoYear)
     }
 }

@@ -379,4 +379,29 @@ class TestDucklakePartitionedWrite : AbstractDucklakeIntegrationTest() {
             tryDropTable("test_schema.part_bucket_meta")
         }
     }
+
+    @Test
+    fun testMixedIdentityAndBucketPartitionedInsertAndRead() {
+        for ((suffix, spec) in listOf(
+                "id_first" to "ARRAY['region', 'bucket(4, region)']",
+                "bucket_first" to "ARRAY['bucket(4, region)', 'region']")) {
+            val table = "test_schema.part_mixed_$suffix"
+            computeActual("CREATE TABLE $table (id INTEGER, region VARCHAR) WITH (partitioned_by = $spec)")
+            try {
+                computeActual("INSERT INTO $table VALUES (1, 'US'), (2, 'EU'), (3, NULL)")
+
+                assertThat(computeActual("SELECT id FROM $table WHERE region = 'US'").onlyColumnAsSet)
+                        .containsExactly(1)
+                assertThat(computeActual("SELECT id FROM $table WHERE region = 'EU'").onlyColumnAsSet)
+                        .containsExactly(2)
+                assertThat(computeActual("SELECT id FROM $table WHERE region IS NULL").onlyColumnAsSet)
+                        .containsExactly(3)
+                assertThat(computeActual("SELECT id FROM $table WHERE region = 'APAC'").rowCount)
+                        .isEqualTo(0)
+            }
+            finally {
+                tryDropTable(table)
+            }
+        }
+    }
 }

@@ -20,10 +20,17 @@ import io.trino.spi.connector.Constraint
 import io.trino.spi.connector.DynamicFilterSnapshot
 import io.trino.spi.predicate.Domain
 import io.trino.spi.predicate.TupleDomain
+import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.DoubleType.DOUBLE
+import io.trino.spi.type.SmallintType.SMALLINT
+import io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS
 import io.trino.testing.connector.TestingConnectorSession.SESSION
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.parallel.Execution
+import org.junit.jupiter.api.parallel.ExecutionMode
+import java.time.LocalDateTime
+import java.time.ZoneOffset
 
 /**
  * Catalog-stats file pruning through real SQL. Every case asserts the row count AND the number of
@@ -35,6 +42,7 @@ import org.junit.jupiter.api.Test
  *
  * Range bounds reach the catalog as inclusive, so `c < 11` keeps a file whose min is 11.
  */
+@Execution(ExecutionMode.SAME_THREAD)
 class TestDucklakeStatsFilePruning : AbstractDucklakeCrossEngineTest() {
     override fun isolatedCatalogName(): String = "stats-file-pruning"
 
@@ -313,6 +321,176 @@ class TestDucklakeStatsFilePruning : AbstractDucklakeCrossEngineTest() {
     }
 
     @Test
+    fun duckdbMixedIdentityAndBucketPartitionDoesNotDropMatchingUtinyintRow() {
+        // DuckLake hashes UTINYINT via its VARCHAR cast (bucket(8, 1::UTINYINT) == 3), whereas
+        // Trino's widened SMALLINT bucket hash hashes int64(1) (bucket 4). In a mixed
+        // (x, bucket(8, x)) spec, identity pruning is safe and must stay active, while the bucket
+        // transform must never exclude a matching file.
+        val table = "test_schema.duck_utinyint_mixed_bucket"
+        try {
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("CREATE TABLE ducklake_db.$table (x UTINYINT, label VARCHAR)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => 'duck_utinyint_mixed_bucket')")
+                    statement.execute("ALTER TABLE ducklake_db.$table SET PARTITIONED BY (x, bucket(8, x))")
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (1, 'one')")
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (2, 'two')")
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (10, 'ten')")
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (NULL, 'null_row')")
+                }
+            }
+            assertFileCount(table, 4)
+
+            // Confirm the fixture actually hits DuckLake bucket 3 vs Trino bucket 4 for x = 1.
+            assertThat(partitionValuesByKeyIndex("duck_utinyint_mixed_bucket"))
+                    .contains(mapOf(0 to "1", 1 to "3"))
+            val oneBlock = SMALLINT.createBlockBuilder(null, 1).also { SMALLINT.writeLong(it, 1L) }.build()
+            assertThat(DucklakePartitionComputer.computeBucket(SMALLINT, oneBlock, 0, 8)).isEqualTo(4)
+
+            assertScan("SELECT count(*) FROM $table WHERE x = SMALLINT '1'", rows = 1, splits = 1)
+            assertThat(computeActual("SELECT label FROM $table WHERE x = SMALLINT '1'").onlyColumnAsSet)
+                    .containsExactly("one")
+            assertScan("SELECT count(*) FROM $table WHERE x = SMALLINT '2'", rows = 1, splits = 1)
+            assertScan("SELECT count(*) FROM $table WHERE x = SMALLINT '99'", rows = 0, splits = 0)
+            assertScan("SELECT count(*) FROM $table WHERE x IS NULL", rows = 1, splits = 1)
+            assertScan("SELECT count(*) FROM $table WHERE x IS NULL OR x = SMALLINT '1'", rows = 2, splits = 2)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun duckdbMixedBucketBeforeIdentityDoesNotPruneAndPreservesResiduals() {
+        val table = "test_schema.duck_utinyint_bucket_first"
+        try {
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("CREATE TABLE ducklake_db.$table (x UTINYINT, label VARCHAR)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => 'duck_utinyint_bucket_first')")
+                    // Pre-partition file has no partition values; residual filtering must still
+                    // drop non-matching rows from it.
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (1, 'pre_one'), (2, 'pre_two')")
+                    statement.execute("ALTER TABLE ducklake_db.$table SET PARTITIONED BY (bucket(8, x), x)")
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (1, 'part_one')")
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (2, 'part_two')")
+                }
+            }
+            assertFileCount(table, 3)
+
+            // First-field admission does not admit bucket-first specs to partition pruning (and
+            // UTINYINT skips catalog-stats pruning), so all 3 splits are scanned while residuals
+            // still return the exact matching rows.
+            assertScan("SELECT count(*) FROM $table WHERE x = SMALLINT '1'", rows = 2, splits = 3)
+            assertThat(computeActual("SELECT label FROM $table WHERE x = SMALLINT '1'").onlyColumnAsSet)
+                    .containsExactlyInAnyOrder("pre_one", "part_one")
+            assertScan("SELECT count(*) FROM $table WHERE x = SMALLINT '2'", rows = 2, splits = 3)
+            assertThat(computeActual("SELECT label FROM $table WHERE x = SMALLINT '2'").onlyColumnAsSet)
+                    .containsExactlyInAnyOrder("pre_two", "part_two")
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun duckdbMixedTemporalAndBucketDoesNotDropTimestampMsRow() {
+        // DuckLake hashes TIMESTAMP_MS as its int64 epoch milliseconds; Trino hashes microseconds.
+        // In a mixed (year(ts), bucket(8, ts)) spec, year pruning stays active while the bucket
+        // mismatch must not drop the matching file.
+        val table = "test_schema.duck_tsms_mixed_bucket"
+        try {
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("CREATE TABLE ducklake_db.$table (ts TIMESTAMP_MS, label VARCHAR)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => 'duck_tsms_mixed_bucket')")
+                    statement.execute("ALTER TABLE ducklake_db.$table SET PARTITIONED BY (year(ts), bucket(8, ts))")
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES " +
+                            "(TIMESTAMP_MS '2023-06-01 00:00:00.001', 'old')")
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES " +
+                            "(TIMESTAMP_MS '2024-01-01 00:00:00.001', 'target')")
+                }
+            }
+            assertFileCount(table, 2)
+
+            // Confirm DuckLake's millisecond-based bucket differs from Trino's microsecond-based bucket.
+            val targetMicros = LocalDateTime.of(2024, 1, 1, 0, 0, 0, 1_000_000).toEpochSecond(ZoneOffset.UTC) * 1_000_000L + 1_000L
+            val tsBlock = TIMESTAMP_MILLIS.createBlockBuilder(null, 1).also { TIMESTAMP_MILLIS.writeLong(it, targetMicros) }.build()
+            val trinoBucket = DucklakePartitionComputer.computeBucket(TIMESTAMP_MILLIS, tsBlock, 0, 8)
+            val duckBucket2024 = requireNotNull(
+                    partitionValuesByKeyIndex("duck_tsms_mixed_bucket").single { it[0] == "2024" }[1]).toInt()
+            assertThat(duckBucket2024).`as`("DuckLake ms hash vs Trino us hash").isNotEqualTo(trinoBucket)
+
+            assertScan("SELECT count(*) FROM $table WHERE ts = TIMESTAMP '2024-01-01 00:00:00.001'",
+                    rows = 1, splits = 1)
+            assertThat(computeActual("SELECT label FROM $table WHERE ts = TIMESTAMP '2024-01-01 00:00:00.001'")
+                    .onlyColumnAsSet)
+                    .containsExactly("target")
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun duckdbBucketOnlyPartitionIsNotExpandedForPruning() {
+        // Bucket-only specs must keep all files whose stats do not exclude the predicate:
+        // 1) UTINYINT skips catalog-stats pruning, so both bucket files remain scanned.
+        val uintTable = "test_schema.duck_utinyint_bucket_only"
+        try {
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("CREATE TABLE ducklake_db.$uintTable (x UTINYINT, label VARCHAR)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => 'duck_utinyint_bucket_only')")
+                    statement.execute("ALTER TABLE ducklake_db.$uintTable SET PARTITIONED BY (bucket(8, x))")
+                    statement.execute("INSERT INTO ducklake_db.$uintTable VALUES (1, 'one')")
+                    statement.execute("INSERT INTO ducklake_db.$uintTable VALUES (2, 'two')")
+                }
+            }
+            assertFileCount(uintTable, 2)
+
+            assertScan("SELECT count(*) FROM $uintTable WHERE x = SMALLINT '1'", rows = 1, splits = 2)
+        }
+        finally {
+            tryDropTable(uintTable)
+        }
+
+        // 2) Signed BIGINT with overlapping min/max ranges across two bucket(2) files: catalog
+        // stats keep both files, so bucket-only pruning must also leave both splits scanned.
+        val bucketOf = { v: Long ->
+            val b = BIGINT.createBlockBuilder(null, 1).also { BIGINT.writeLong(it, v) }.build()
+            DucklakePartitionComputer.computeBucket(BIGINT, b, 0, 2)
+        }
+        val b0Low = (1L..50L).first { bucketOf(it) == 0 }
+        val b1Mid = ((b0Low + 1)..50L).first { bucketOf(it) == 1 }
+        val b0High = ((b1Mid + 1)..50L).first { bucketOf(it) == 0 }
+
+        val bigintTable = "test_schema.duck_bigint_bucket_only"
+        try {
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("CREATE TABLE ducklake_db.$bigintTable (id BIGINT)")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => 'duck_bigint_bucket_only')")
+                    statement.execute("ALTER TABLE ducklake_db.$bigintTable SET PARTITIONED BY (bucket(2, id))")
+                    statement.execute("INSERT INTO ducklake_db.$bigintTable VALUES ($b0Low), ($b0High)")
+                    statement.execute("INSERT INTO ducklake_db.$bigintTable VALUES ($b1Mid)")
+                }
+            }
+            assertFileCount(bigintTable, 2)
+
+            assertScan("SELECT count(*) FROM $bigintTable WHERE id = BIGINT '$b1Mid'", rows = 1, splits = 2)
+        }
+        finally {
+            tryDropTable(bigintTable)
+        }
+    }
+
+    @Test
     fun unsupportedTypesRetainAllFiles() {
         withDuckdbFiles("duck_uint", "u UTINYINT", listOf("(1)", "(100)", "(200)")) { t ->
             assertScan("SELECT count(*) FROM $t WHERE u = SMALLINT '100'", rows = 1, splits = 3)
@@ -346,6 +524,22 @@ class TestDucklakeStatsFilePruning : AbstractDucklakeCrossEngineTest() {
         }
         finally {
             tryDropTable(table)
+        }
+    }
+
+    private fun partitionValuesByKeyIndex(tableName: String): List<Map<Int, String?>> {
+        val isolated = getIsolatedCatalog()
+        val config = DucklakeConfig()
+                .setCatalogDatabaseUrl(isolated.jdbcUrl)
+                .setCatalogDatabaseUser(isolated.user)
+                .setCatalogDatabasePassword(isolated.password)
+                .setDataPath(isolated.dataDir.toAbsolutePath().toString())
+        JdbcDucklakeCatalog(config.toCatalogConfig()).use { catalog: DucklakeCatalog ->
+            val snapshotId = catalog.currentSnapshotId
+            val table = catalog.getTable("test_schema", tableName, snapshotId)!!
+            return catalog.getFilePartitionValues(table.tableId, snapshotId).values.map { entries ->
+                entries.associate { it.partitionKeyIndex to it.partitionValue }
+            }
         }
     }
 

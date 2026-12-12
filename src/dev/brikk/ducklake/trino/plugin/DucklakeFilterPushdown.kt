@@ -15,8 +15,8 @@ package dev.brikk.ducklake.trino.plugin
 
 import com.google.common.collect.ImmutableMap
 import dev.brikk.ducklake.catalog.DucklakeCatalog
-import dev.brikk.ducklake.catalog.DucklakePartitionField
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
+import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 import io.trino.spi.connector.ColumnHandle
 import io.trino.spi.connector.ConnectorTableHandle
 import io.trino.spi.connector.Constraint
@@ -61,16 +61,12 @@ internal class DucklakeFilterPushdown(private val catalog: DucklakeCatalog)
 
             if (!newPredicate.isNone) {
                 for (entry in newPredicate.getDomains().orElse(emptyMap()).entries) {
-                    when (classifyColumnConstraint(partitionSpecs, entry.key)) {
-                        ConstraintEnforcement.FULLY_ENFORCED -> enforced.put(entry.key, entry.value)
-                        ConstraintEnforcement.PARTIALLY_ENFORCED -> {
-                            // Keep in both predicates: connector can use partition transforms for pruning,
-                            // but engine must still evaluate original predicate for correctness.
-                            enforced.put(entry.key, entry.value)
-                            unenforced.put(entry.key, entry.value)
-                        }
-                        ConstraintEnforcement.NOT_ENFORCED -> unenforced.put(entry.key, entry.value)
+                    if (isPartitionPrunable(partitionSpecs, entry.key)) {
+                        // Keep in both predicates: connector can use safe partition transforms for
+                        // file pruning, while Trino still evaluates the residual predicate.
+                        enforced.put(entry.key, entry.value)
                     }
+                    unenforced.put(entry.key, entry.value)
                 }
             }
 
@@ -105,61 +101,40 @@ internal class DucklakeFilterPushdown(private val catalog: DucklakeCatalog)
                 false))
     }
 
-    private enum class ConstraintEnforcement
-    {
-        FULLY_ENFORCED,
-        PARTIALLY_ENFORCED,
-        NOT_ENFORCED
-    }
+    internal companion object {
+        private val TEMPORAL_PARTITION_TYPES: Set<Type> = setOf(DATE, TIMESTAMP_MILLIS, TIMESTAMP_MICROS, TIMESTAMP_TZ_MILLIS, TIMESTAMP_TZ_MICROS)
 
-    private companion object {
-        val TEMPORAL_PARTITION_TYPES: Set<Type> = setOf(DATE, TIMESTAMP_MILLIS, TIMESTAMP_MICROS, TIMESTAMP_TZ_MILLIS, TIMESTAMP_TZ_MICROS)
+        /**
+         * Single source of truth for which (transform, columnType) pairs may prune data files.
+         * Both filter pushdown and split pruning consult this rule so mixed-transform specs (such
+         * as `(x, bucket(8, x))` or `(year(ts), bucket(8, ts))`) keep safe identity/temporal
+         * pruning without letting an unverified transform exclude matching files.
+         */
+        fun supportsPartitionPruning(transform: DucklakePartitionTransform, columnType: Type): Boolean =
+                transform.isIdentity() || (transform.isTemporal() && columnType in TEMPORAL_PARTITION_TYPES)
 
         /** Table handles with no TupleDomain pushdown surface (predicates stay in the engine filter). */
-        fun isFilterExemptHandle(handle: ConnectorTableHandle): Boolean =
+        private fun isFilterExemptHandle(handle: ConnectorTableHandle): Boolean =
                 handle is DucklakeMetadataTableHandle || handle is ChangeFeedTableHandle
 
-        fun classifyColumnConstraint(
+        private fun isPartitionPrunable(
                 specs: List<DucklakePartitionSpec>,
-                column: DucklakeColumnHandle): ConstraintEnforcement
+                column: DucklakeColumnHandle): Boolean
         {
             if (specs.isEmpty()) {
-                return ConstraintEnforcement.NOT_ENFORCED
+                return false
             }
 
-            var fullyEnforced = true
-            // A predicate can only be enforced (fully or partially) if it is enforceable in EVERY active spec
-            // (spec evolution means different files may have different partition schemes)
-            for (spec in specs) {
-                val field: DucklakePartitionField = spec.fields.firstOrNull { it.columnId == column.columnId }
-                        ?: return ConstraintEnforcement.NOT_ENFORCED
-
-                val fieldEnforcement: ConstraintEnforcement = classifyTransformEnforcement(field, column)
-                if (fieldEnforcement == ConstraintEnforcement.NOT_ENFORCED) {
-                    return ConstraintEnforcement.NOT_ENFORCED
-                }
-                if (fieldEnforcement == ConstraintEnforcement.PARTIALLY_ENFORCED) {
-                    fullyEnforced = false
-                }
+            // A predicate can only prune files if EVERY active spec's first partition field on the
+            // column uses a safely prunable transform (preserving baseline first-field admission so
+            // bucket-first specs such as `(bucket(N, c), c)` or `(bucket(N, c), year(c))` are not
+            // admitted to partition pruning). Residuals always remain in Trino because
+            // pre-partition files, retired-spec files, imported files without partition values,
+            // and inlined rows cannot be proved by active-spec partition values.
+            return specs.all { spec ->
+                val firstField = spec.fields.firstOrNull { it.columnId == column.columnId }
+                firstField != null && supportsPartitionPruning(firstField.transform, column.columnType)
             }
-            return if (fullyEnforced) ConstraintEnforcement.FULLY_ENFORCED else ConstraintEnforcement.PARTIALLY_ENFORCED
-        }
-
-        fun classifyTransformEnforcement(field: DucklakePartitionField, column: DucklakeColumnHandle): ConstraintEnforcement
-        {
-            if (field.transform.isIdentity()) {
-                // Identity values allow exact FILE pruning only when every split carries a
-                // parseable value for the active spec. Files written before partitioning, under a
-                // retired spec, imported without partition values, and inlined rows do not. Keep
-                // the predicate as a residual so those rows are still filtered by Trino.
-                return ConstraintEnforcement.PARTIALLY_ENFORCED
-            }
-            // Temporal transforms support safe partition pruning but do not fully enforce
-            // original predicates (e.g. day equality with month transform).
-            if (field.transform.isTemporal() && column.columnType in TEMPORAL_PARTITION_TYPES) {
-                return ConstraintEnforcement.PARTIALLY_ENFORCED
-            }
-            return ConstraintEnforcement.NOT_ENFORCED
         }
 
         fun extractDucklakePredicate(summary: TupleDomain<ColumnHandle>): TupleDomain<DucklakeColumnHandle>

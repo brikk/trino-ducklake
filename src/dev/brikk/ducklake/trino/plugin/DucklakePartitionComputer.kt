@@ -49,8 +49,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneOffset
-import java.time.format.DateTimeFormatterBuilder
-import java.time.temporal.ChronoField
+import java.util.Locale
 
 /**
  * Computes partition values from Trino block data for DuckLake partitioned writes.
@@ -105,14 +104,32 @@ object DucklakePartitionComputer {
         else -> false
     }
 
-    // `yyyy-MM-dd HH:mm:ss` with an optional fractional part (0-9 digits, dot only when non-zero).
-    // Matches the form DucklakePartitionValueParser accepts and DuckDB's hive-path convention.
-    private val IDENTITY_TIMESTAMP_FORMAT = DateTimeFormatterBuilder()
-            .appendPattern("yyyy-MM-dd HH:mm:ss")
-            .optionalStart()
-            .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true)
-            .optionalEnd()
-            .toFormatter()
+    /**
+     * Formats a UTC-normalized [LocalDateTime] using DuckDB/DuckLake's native `Timestamp::ToString`
+     * spelling: `YYYY-MM-DD[ (BC)] HH:MM:SS[.fraction]` (trimmed fractional digits, dot only when
+     * non-zero; year padded to at least 4 digits with no leading `+`). Proleptic years `<= 0` map
+     * to BC year `1 - year` (`0 -> 0001 (BC)`, `-43 -> 0044 (BC)`), matching native DuckLake
+     * partition values and Hive directory paths.
+     */
+    private fun formatIdentityTimestamp(value: LocalDateTime): String {
+        val year = value.year
+        val displayYear = if (year <= 0) 1L - year.toLong() else year.toLong()
+        val eraSuffix = if (year <= 0) " (BC)" else ""
+        val base = String.format(
+                Locale.ROOT,
+                "%04d-%02d-%02d%s %02d:%02d:%02d",
+                displayYear,
+                value.monthValue,
+                value.dayOfMonth,
+                eraSuffix,
+                value.hour,
+                value.minute,
+                value.second)
+        if (value.nano == 0) {
+            return base
+        }
+        return "$base.${value.nano.toString().padStart(9, '0').trimEnd('0')}"
+    }
 
     private fun computeIdentityValue(type: Type, block: Block, position: Int): String {
         when (type) {
@@ -133,8 +150,8 @@ object DucklakePartitionComputer {
             // extractLocalDateTime normalizes all four short/long timestamp[tz] forms to a UTC
             // LocalDateTime. DuckDB's `Value::ToString` renders a timestamptz in UTC with a `+00`
             // suffix; without it DuckDB would read the value in its session time zone.
-            is TimestampType -> extractLocalDateTime(type, block, position).format(IDENTITY_TIMESTAMP_FORMAT)
-            is TimestampWithTimeZoneType -> extractLocalDateTime(type, block, position).format(IDENTITY_TIMESTAMP_FORMAT) + "+00"
+            is TimestampType -> formatIdentityTimestamp(extractLocalDateTime(type, block, position))
+            is TimestampWithTimeZoneType -> formatIdentityTimestamp(extractLocalDateTime(type, block, position)) + "+00"
             is VarcharType -> type.getSlice(block, position).toStringUtf8()
             // Everything else (VARBINARY, UUID, CHAR, TIME, …) has no canonical identity-partition
             // text the read side can parse back — fail loud rather than write a value that reads

@@ -86,12 +86,15 @@ object DucklakeStatsExtractor {
         private var maxValue: String? = null
         private var hasBounds = false
         private var boundsKnown = true
+        private var anyNanSeen = false
+        private var nanCountKnown = true
 
         fun add(rowGroup: org.apache.parquet.format.RowGroup) {
             val columnMeta = rowGroup.columns?.getOrNull(target.parquetColumnIndex)?.meta_data
             if (columnMeta == null) {
                 countsKnown = false
                 boundsKnown = false
+                nanCountKnown = false
                 return
             }
             totalCompressedSize += columnMeta.total_compressed_size
@@ -103,18 +106,37 @@ object DucklakeStatsExtractor {
             if (nullCount == null || nullCount < 0 || nullCount > columnMeta.num_values) {
                 countsKnown = false
                 boundsKnown = false
+                nanCountKnown = false
                 return
             }
             totalNullCount += nullCount
             val valueCount = columnMeta.num_values - nullCount
             totalValueCount += valueCount
+            if (isFloatTrinoType(target.leafType) && valueCount > 0) {
+                recordNanCount(statistics, valueCount)
+            }
             if (!hasMinMax(columnMeta)) {
                 if (valueCount > 0) {
                     boundsKnown = false
                 }
                 return
             }
+            if (hasInexactBounds(statistics)) {
+                boundsKnown = false
+                return
+            }
             mergeBounds(columnMeta, statistics.getMin_value(), statistics.getMax_value())
+        }
+
+        private fun recordNanCount(statistics: org.apache.parquet.format.Statistics?, valueCount: Long) {
+            val nanCount = statistics?.let(DucklakeTrinoApi::parquetStatNanCount)
+            if (nanCount == null || nanCount < 0 || nanCount > valueCount) {
+                nanCountKnown = false
+                return
+            }
+            if (nanCount > 0) {
+                anyNanSeen = true
+            }
         }
 
         private fun mergeBounds(
@@ -133,6 +155,11 @@ object DucklakeStatsExtractor {
             val groupMin = convertStatValue(minBytes, target.leafType, physicalType, timeUnit, unsignedInt)
             val groupMax = convertStatValue(maxBytes, target.leafType, physicalType, timeUnit, unsignedInt)
             if (groupMin == null || groupMax == null) {
+                boundsKnown = false
+                return
+            }
+            val order = compareBounds(target.leafType, groupMin, groupMax)
+            if (order == null || order > 0) {
                 boundsKnown = false
                 return
             }
@@ -156,7 +183,27 @@ object DucklakeStatsExtractor {
                 if (countsKnown) totalNullCount else null,
                 if (boundsKnown && hasBounds) minValue else null,
                 if (boundsKnown && hasBounds) maxValue else null,
-                null) // Parquet footer has no NaN flag; writers that inspect values overwrite it.
+                containsNan())
+
+        /**
+         * DuckDB treats SQL-NULL `contains_nan` on float/double columns as "no NaN" and can prune
+         * `<>` / `>` against finite bounds even when NaN is present. Without scanning data pages,
+         * `false` is emitted only when every non-empty row group explicitly reports `nan_count = 0`
+         * or when zero non-null values exist; otherwise `true` is persisted conservatively.
+         * Non-float columns must keep `null` (DuckDB rejects boolean `contains_nan` on non-floats).
+         */
+        private fun containsNan(): Boolean? {
+            if (!isFloatTrinoType(target.leafType)) {
+                return null
+            }
+            if (anyNanSeen) {
+                return true
+            }
+            if (countsKnown && totalValueCount == 0L) {
+                return false
+            }
+            return !nanCountKnown
+        }
     }
 
     internal fun convertStatValue(value: ByteArray?, type: Type): String? {
@@ -341,7 +388,7 @@ object DucklakeStatsExtractor {
         return BigInteger(value)
     }
 
-    private fun primitiveLeaves(schema: MessageType): List<PrimitiveType> {
+    internal fun primitiveLeaves(schema: MessageType): List<PrimitiveType> {
         val leaves = mutableListOf<PrimitiveType>()
         fun visit(type: org.apache.parquet.schema.Type) {
             if (type.isPrimitive) {
@@ -355,7 +402,7 @@ object DucklakeStatsExtractor {
         return leaves
     }
 
-    private fun physicalType(leaf: PrimitiveType?): org.apache.parquet.format.Type? {
+    internal fun physicalType(leaf: PrimitiveType?): org.apache.parquet.format.Type? {
         if (leaf == null) {
             return null
         }
@@ -372,6 +419,10 @@ object DucklakeStatsExtractor {
         columnMeta.isSetStatistics &&
                 columnMeta.statistics.isSetMin_value &&
                 columnMeta.statistics.isSetMax_value
+
+    private fun hasInexactBounds(statistics: org.apache.parquet.format.Statistics): Boolean =
+        (statistics.isSetIs_min_value_exact() && !statistics.isIs_min_value_exact()) ||
+                (statistics.isSetIs_max_value_exact() && !statistics.isIs_max_value_exact())
 
     private fun temporalUnit(leaf: PrimitiveType?, type: Type): TimeUnit? =
         when (val annotation = leaf?.logicalTypeAnnotation) {
@@ -413,6 +464,28 @@ object DucklakeStatsExtractor {
 
     private const val UUID_BYTES = 16
 
+    private fun compareBounds(type: Type, left: String, right: String): Int? = when (type) {
+        is RealType, is DoubleType -> compareFloatBounds(left, right)
+        is TinyintType, is SmallintType, is IntegerType, is BigintType, is DecimalType ->
+            runCatching { BigDecimal(left).compareTo(BigDecimal(right)) }.getOrNull()
+        is BooleanType -> (left == "true").compareTo(right == "true")
+        is DateType -> DucklakeStatTypes.compareOrNull(left, right, "date")
+        is TimeType -> DucklakeStatTypes.compareOrNull(left, right, "time")
+        is TimestampType -> DucklakeStatTypes.compareOrNull(left, right, "timestamp")
+        is TimestampWithTimeZoneType -> DucklakeStatTypes.compareOrNull(left, right, "timestamptz")
+        is VarcharType, is UuidType -> DucklakeStatTypes.compare(left, right, numeric = false)
+        else -> null
+    }
+
+    private fun compareFloatBounds(left: String, right: String): Int? {
+        val a = left.toDoubleOrNull() ?: return null
+        val b = right.toDoubleOrNull() ?: return null
+        if (a.isNaN() || b.isNaN()) {
+            return null
+        }
+        return if (a == b) 0 else a.compareTo(b)
+    }
+
     private fun mergeBound(type: Type, current: String, incoming: String, takeMin: Boolean): String? =
         when (type) {
             is RealType, is DoubleType -> mergeFloatBound(current, incoming, takeMin)
@@ -436,6 +509,9 @@ object DucklakeStatsExtractor {
         val cmp = left.compareTo(right)
         return if (takeMin) (if (cmp <= 0) current else incoming) else (if (cmp >= 0) current else incoming)
     }
+
+    private fun isFloatTrinoType(type: Type): Boolean =
+        type is RealType || type is DoubleType
 
     private fun isNumericTrinoType(type: Type): Boolean {
         return type is TinyintType

@@ -52,15 +52,6 @@ import java.sql.DriverManager
 internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTest() {
     override fun isolatedCatalogName(): String = "add-files-widened-stats"
 
-    private data class StoredColumnStats(
-            val path: String,
-            val columnSizeBytes: Long,
-            val valueCount: Long?,
-            val nullCount: Long?,
-            val minValue: String?,
-            val maxValue: String?,
-            val containsNan: Boolean?)
-
     @Test
     fun int32IntoBigintPreservesExactBoundsCountsAndPruning() {
         val dir = outputDir("int32_to_bigint")
@@ -84,34 +75,10 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
 
             val statsByPath = storedStats("add_files_int32_to_bigint", "v")
             assertThat(statsByPath).hasSize(4)
-
-            val negStats = statsByPath.getValue(negFile.toString())
-            assertThat(negStats.columnSizeBytes).isGreaterThan(0L)
-            assertThat(negStats.valueCount).isEqualTo(2L)
-            assertThat(negStats.nullCount).isEqualTo(1L)
-            assertThat(negStats.minValue).isEqualTo("-2147483648")
-            assertThat(negStats.maxValue).isEqualTo("-10")
-
-            val posStats = statsByPath.getValue(posFile.toString())
-            assertThat(posStats.columnSizeBytes).isGreaterThan(0L)
-            assertThat(posStats.valueCount).isEqualTo(2L)
-            assertThat(posStats.nullCount).isEqualTo(0L)
-            assertThat(posStats.minValue).isEqualTo("100")
-            assertThat(posStats.maxValue).isEqualTo("2147483647")
-
-            val allNullStats = statsByPath.getValue(allNullFile.toString())
-            assertThat(allNullStats.columnSizeBytes).isGreaterThan(0L)
-            assertThat(allNullStats.valueCount).isEqualTo(0L)
-            assertThat(allNullStats.nullCount).isEqualTo(2L)
-            assertThat(allNullStats.minValue).isNull()
-            assertThat(allNullStats.maxValue).isNull()
-
-            val ctrlStats = statsByPath.getValue(controlInt64File.toString())
-            assertThat(ctrlStats.columnSizeBytes).isGreaterThan(0L)
-            assertThat(ctrlStats.valueCount).isEqualTo(2L)
-            assertThat(ctrlStats.nullCount).isEqualTo(0L)
-            assertThat(ctrlStats.minValue).isEqualTo("5000000000")
-            assertThat(ctrlStats.maxValue).isEqualTo("6000000000")
+            assertColumnStats(statsByPath.getValue(negFile.toString()), 2L, 1L, "-2147483648" to "-10")
+            assertColumnStats(statsByPath.getValue(posFile.toString()), 2L, 0L, "100" to "2147483647")
+            assertColumnStats(statsByPath.getValue(allNullFile.toString()), 0L, 2L, null to null)
+            assertColumnStats(statsByPath.getValue(controlInt64File.toString()), 2L, 0L, "5000000000" to "6000000000")
 
             // Real Trino SQL reads & pruning: exact rows + pruned split counts.
             // The all-null file has unknown bounds, so non-null range predicates keep it (at most 1 extra split),
@@ -160,6 +127,9 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
         val finiteAndNanFile = writeParquet(
                 dir.resolve("finite_nan_float.parquet"),
                 "SELECT 2.5::FLOAT AS v UNION ALL SELECT 'NaN'::FLOAT")
+        val midFile = writeParquet(
+                dir.resolve("mid_float.parquet"),
+                "SELECT 2.5::FLOAT AS v UNION ALL SELECT 3.5::FLOAT")
         val trinoFiniteFile = writeTrinoRealParquet(
                 "add_files_trino_real_src",
                 "(REAL '2.5'), (REAL '3.5')")
@@ -177,107 +147,124 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
                     infFile,
                     nanOnlyFile,
                     finiteAndNanFile,
+                    midFile,
                     trinoFiniteFile,
                     controlDoubleFile)
 
             val statsByPath = storedStats("add_files_float_to_double", "v")
-            assertThat(statsByPath).hasSize(7)
+            assertThat(statsByPath).hasSize(8)
+            // Parquet format 1.18+ (Trino 484) exposes Statistics.nan_count, so DuckDB-written
+            // finite files with nan_count = 0 persist contains_nan = false and exact widened bounds.
+            // Parquet format 1.17 (Trino 483) lacks nan_count, so add_files conservatively persists
+            // contains_nan = true (causing ducklake-catalog to store unknown bounds so DuckDB cannot
+            // mis-prune on `<>` / `>`).
+            val nanCountReadable = DucklakeTrinoApi.supportsParquetStatNanCount
+            assertColumnStats(
+                    statsByPath.getValue(negFile.toString()),
+                    2L,
+                    1L,
+                    if (nanCountReadable) "-3.5" to (-0.1f).toDouble().toString() else null to null,
+                    !nanCountReadable)
+            assertColumnStats(
+                    statsByPath.getValue(posFile.toString()),
+                    2L,
+                    0L,
+                    if (nanCountReadable) 0.1f.toDouble().toString() to 1.2f.toDouble().toString() else null to null,
+                    !nanCountReadable)
+            assertColumnStats(
+                    statsByPath.getValue(infFile.toString()),
+                    2L,
+                    0L,
+                    if (nanCountReadable) "-Infinity" to "Infinity" else null to null,
+                    !nanCountReadable)
+            assertColumnStats(statsByPath.getValue(nanOnlyFile.toString()), 2L, 0L, null to null, true)
+            // Parquet chunks containing NaN report nan_count > 0 -> contains_nan = true, unknown bounds, counts preserved.
+            assertColumnStats(statsByPath.getValue(finiteAndNanFile.toString()), 2L, 0L, null to null, true)
+            assertColumnStats(
+                    statsByPath.getValue(midFile.toString()),
+                    2L,
+                    0L,
+                    if (nanCountReadable) "2.5" to "3.5" else null to null,
+                    !nanCountReadable)
+            // Trino 484's ParquetWriter (1.18+) writes nan_count = 0 so exact bounds persist with
+            // contains_nan = false; Trino 483 (1.17) lacks nan_count so contains_nan = true.
+            assertColumnStats(
+                    statsByPath.getValue(trinoFiniteFile.toString()),
+                    2L,
+                    0L,
+                    if (nanCountReadable) "2.5" to "3.5" else null to null,
+                    !nanCountReadable)
+            assertColumnStats(
+                    statsByPath.getValue(controlDoubleFile.toString()),
+                    2L,
+                    0L,
+                    if (nanCountReadable) "10.25" to "20.5" else null to null,
+                    !nanCountReadable)
 
-            val negStats = statsByPath.getValue(negFile.toString())
-            assertThat(negStats.columnSizeBytes).isGreaterThan(0L)
-            assertThat(negStats.valueCount).isEqualTo(2L)
-            assertThat(negStats.nullCount).isEqualTo(1L)
-            assertThat(negStats.minValue).isEqualTo("-3.5")
-            assertThat(negStats.maxValue).isEqualTo((-0.1f).toDouble().toString())
-
-            val posStats = statsByPath.getValue(posFile.toString())
-            assertThat(posStats.columnSizeBytes).isGreaterThan(0L)
-            assertThat(posStats.valueCount).isEqualTo(2L)
-            assertThat(posStats.nullCount).isEqualTo(0L)
-            assertThat(posStats.minValue).isEqualTo(0.1f.toDouble().toString())
-            assertThat(posStats.maxValue).isEqualTo(1.2f.toDouble().toString())
-
-            val infStats = statsByPath.getValue(infFile.toString())
-            assertThat(infStats.columnSizeBytes).isGreaterThan(0L)
-            assertThat(infStats.valueCount).isEqualTo(2L)
-            assertThat(infStats.nullCount).isEqualTo(0L)
-            assertThat(infStats.minValue).isEqualTo("-Infinity")
-            assertThat(infStats.maxValue).isEqualTo("Infinity")
-
-            val nanOnlyStats = statsByPath.getValue(nanOnlyFile.toString())
-            assertThat(nanOnlyStats.columnSizeBytes).isGreaterThan(0L)
-            assertThat(nanOnlyStats.valueCount).isEqualTo(2L)
-            assertThat(nanOnlyStats.nullCount).isEqualTo(0L)
-            assertThat(nanOnlyStats.minValue).isNull()
-            assertThat(nanOnlyStats.maxValue).isNull()
-
-            // Parquet chunks containing NaN omit/invalidate bounds -> conservative unknown, counts preserved.
-            val finiteAndNanStats = statsByPath.getValue(finiteAndNanFile.toString())
-            assertThat(finiteAndNanStats.columnSizeBytes).isGreaterThan(0L)
-            assertThat(finiteAndNanStats.valueCount).isEqualTo(2L)
-            assertThat(finiteAndNanStats.nullCount).isEqualTo(0L)
-            assertThat(finiteAndNanStats.minValue).isNull()
-            assertThat(finiteAndNanStats.maxValue).isNull()
-
-            // Trino-written finite REAL Parquet file widens cleanly to exact DOUBLE bounds.
-            val trinoFiniteStats = statsByPath.getValue(trinoFiniteFile.toString())
-            assertThat(trinoFiniteStats.columnSizeBytes).isGreaterThan(0L)
-            assertThat(trinoFiniteStats.valueCount).isEqualTo(2L)
-            assertThat(trinoFiniteStats.nullCount).isEqualTo(0L)
-            assertThat(trinoFiniteStats.minValue).isEqualTo("2.5")
-            assertThat(trinoFiniteStats.maxValue).isEqualTo("3.5")
-            assertThat(trinoFiniteStats.containsNan).isNull()
-
-            val ctrlStats = statsByPath.getValue(controlDoubleFile.toString())
-            assertThat(ctrlStats.columnSizeBytes).isGreaterThan(0L)
-            assertThat(ctrlStats.valueCount).isEqualTo(2L)
-            assertThat(ctrlStats.nullCount).isEqualTo(0L)
-            assertThat(ctrlStats.minValue).isEqualTo("10.25")
-            assertThat(ctrlStats.maxValue).isEqualTo("20.5")
-
-            // Unfiltered Trino scan reads all 15 rows from the widened Parquet files.
-            assertThat(computeScalar("SELECT count(*) FROM $table")).isEqualTo(15L)
+            // Unfiltered Trino scan reads all 17 rows from the widened Parquet files.
+            assertThat(computeScalar("SELECT count(*) FROM $table")).isEqualTo(17L)
 
             // Catalog-stats pruning via DucklakeSplitManager (driven directly because Trino's
             // row-group predicate on promoted FLOAT -> DOUBLE is a separate known issue).
-            // Exact widened 0.1f (= 0.10000000149011612) must keep posFile and prune files whose
-            // finite min exceeds it (trinoFiniteFile [2.5, 3.5] and controlDoubleFile [10.25, 20.5]).
             val atWidenedPosPointOne = splitPaths(
                     "add_files_float_to_double", "v", Domain.singleValue(DOUBLE, 0.1f.toDouble()))
             assertThat(atWidenedPosPointOne)
                     .contains(posFile.toString(), infFile.toString(), nanOnlyFile.toString(), finiteAndNanFile.toString())
-                    .doesNotContain(trinoFiniteFile.toString(), controlDoubleFile.toString())
+            if (nanCountReadable) {
+                assertThat(atWidenedPosPointOne)
+                        .doesNotContain(
+                                negFile.toString(),
+                                midFile.toString(),
+                                trinoFiniteFile.toString(),
+                                controlDoubleFile.toString())
+            }
 
-            // Predicate `v <= 0.1` (double 0.1 < 0.1f.toDouble()) must prune posFile, trinoFiniteFile,
-            // and controlDoubleFile, while keeping negFile (-3.5, -0.1f), infFile, nanOnlyFile, finiteAndNanFile.
             val atMostDoublePointOne = splitPaths(
                     "add_files_float_to_double",
                     "v",
                     Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(DOUBLE, 0.1)), false))
             assertThat(atMostDoublePointOne)
                     .contains(negFile.toString(), infFile.toString(), nanOnlyFile.toString(), finiteAndNanFile.toString())
-                    .doesNotContain(posFile.toString(), trinoFiniteFile.toString(), controlDoubleFile.toString())
+            if (nanCountReadable) {
+                assertThat(atMostDoublePointOne)
+                        .doesNotContain(
+                                posFile.toString(),
+                                midFile.toString(),
+                                trinoFiniteFile.toString(),
+                                controlDoubleFile.toString())
+            }
 
-            // Predicate `v < -0.1` must keep negFile because (-0.1f).toDouble() = -0.10000000149011612 < -0.1.
             val belowNegPointOne = splitPaths(
                     "add_files_float_to_double",
                     "v",
                     Domain.create(ValueSet.ofRanges(Range.lessThan(DOUBLE, -0.1)), false))
             assertThat(belowNegPointOne)
                     .contains(negFile.toString(), infFile.toString(), nanOnlyFile.toString(), finiteAndNanFile.toString())
-                    .doesNotContain(posFile.toString(), trinoFiniteFile.toString(), controlDoubleFile.toString())
+            if (nanCountReadable) {
+                assertThat(belowNegPointOne)
+                        .doesNotContain(
+                                posFile.toString(),
+                                midFile.toString(),
+                                trinoFiniteFile.toString(),
+                                controlDoubleFile.toString())
+            }
 
-            // Predicate `v <= -10.0` prunes every file with a finite min > -10.0, keeping only
-            // infFile (-Infinity) and files with unknown bounds (nanOnlyFile, finiteAndNanFile).
             val belowNegTen = splitPaths(
                     "add_files_float_to_double",
                     "v",
                     Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(DOUBLE, -10.0)), false))
             assertThat(belowNegTen)
-                    .containsExactlyInAnyOrder(infFile.toString(), nanOnlyFile.toString(), finiteAndNanFile.toString())
+                    .contains(infFile.toString(), nanOnlyFile.toString(), finiteAndNanFile.toString())
+            if (nanCountReadable) {
+                assertThat(belowNegTen)
+                        .doesNotContain(
+                                negFile.toString(),
+                                posFile.toString(),
+                                midFile.toString(),
+                                trinoFiniteFile.toString(),
+                                controlDoubleFile.toString())
+            }
 
-            // Predicate `v > 5.0` keeps trinoFiniteFile because contains_nan is unknown (NULL),
-            // so upper-bound pruning conservatively retains files whose NaN status is unverified.
             val aboveFive = splitPaths(
                     "add_files_float_to_double",
                     "v",
@@ -287,10 +274,12 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
                             infFile.toString(),
                             nanOnlyFile.toString(),
                             finiteAndNanFile.toString(),
-                            trinoFiniteFile.toString(),
                             controlDoubleFile.toString())
+            if (nanCountReadable) {
+                assertThat(aboveFive)
+                        .doesNotContain(negFile.toString(), posFile.toString(), midFile.toString(), trinoFiniteFile.toString())
+            }
 
-            // Predicate `v > 0.1` must keep posFile (contains 0.1f.toDouble() > 0.1 and 1.2f.toDouble()).
             val aboveDoublePointOne = splitPaths(
                     "add_files_float_to_double",
                     "v",
@@ -301,12 +290,16 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
                             infFile.toString(),
                             nanOnlyFile.toString(),
                             finiteAndNanFile.toString(),
+                            midFile.toString(),
                             trinoFiniteFile.toString(),
                             controlDoubleFile.toString())
+            if (nanCountReadable) {
+                assertThat(aboveDoublePointOne).doesNotContain(negFile.toString())
+            }
 
             // Cross-engine check: DuckDB SQL predicates over the same catalog stats lose zero rows.
             assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v = CAST(0.1::FLOAT AS DOUBLE)", 1L)
-            assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v > 0.1::DOUBLE AND NOT isnan(v)", 8L)
+            assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v > 0.1::DOUBLE AND NOT isnan(v)", 10L)
             assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v = CAST((-0.1)::FLOAT AS DOUBLE)", 1L)
             assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v < (-0.1)::DOUBLE", 3L)
             assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v = '-Infinity'::DOUBLE", 1L)
@@ -364,66 +357,6 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
     }
 
     @Test
-    fun malformedFooterStatWidthsSucceedWithUnknownBoundsAndPreservedCounts() {
-        val dir = outputDir("malformed_footer_widths")
-        val baseInt32 = writeParquet(
-                dir.resolve("base_int32.parquet"),
-                "SELECT 10::INTEGER AS v UNION ALL SELECT 20::INTEGER UNION ALL SELECT NULL::INTEGER")
-        val baseFloat = writeParquet(
-                dir.resolve("base_float.parquet"),
-                "SELECT 1.5::FLOAT AS v UNION ALL SELECT 2.5::FLOAT UNION ALL SELECT NULL::FLOAT")
-
-        val int32Short3 = rewriteFooterStats(
-                baseInt32, dir.resolve("int32_short3.parquet"), byteArrayOf(10, 0, 0), byteArrayOf(20, 0, 0))
-        val int32Wide5 = rewriteFooterStats(
-                baseInt32, dir.resolve("int32_wide5.parquet"), byteArrayOf(10, 0, 0, 0, 99), byteArrayOf(20, 0, 0, 0, 99))
-        val floatShort3 = rewriteFooterStats(
-                baseFloat, dir.resolve("float_short3.parquet"), byteArrayOf(0, 0, -64), byteArrayOf(0, 0, 32))
-        val floatWide5 = rewriteFooterStats(
-                baseFloat,
-                dir.resolve("float_wide5.parquet"),
-                byteArrayOf(0, 0, -64, 63, 99),
-                byteArrayOf(0, 0, 32, 64, 99))
-
-        val intTable = "test_schema.add_files_malformed_int32"
-        val floatTable = "test_schema.add_files_malformed_float"
-        computeActual("CREATE TABLE $intTable (v BIGINT)")
-        computeActual("CREATE TABLE $floatTable (v DOUBLE)")
-        try {
-            addFiles("add_files_malformed_int32", int32Short3, int32Wide5)
-            addFiles("add_files_malformed_float", floatShort3, floatWide5)
-
-            val intStats = storedStats("add_files_malformed_int32", "v")
-            for (path in listOf(int32Short3, int32Wide5)) {
-                val stat = intStats.getValue(path.toString())
-                assertThat(stat.columnSizeBytes).isGreaterThan(0L)
-                assertThat(stat.valueCount).isEqualTo(2L)
-                assertThat(stat.nullCount).isEqualTo(1L)
-                assertThat(stat.minValue).isNull()
-                assertThat(stat.maxValue).isNull()
-            }
-            assertThat(splitPaths("add_files_malformed_int32", "v", Domain.singleValue(BIGINT, 999L)))
-                    .containsExactlyInAnyOrder(int32Short3.toString(), int32Wide5.toString())
-
-            val floatStats = storedStats("add_files_malformed_float", "v")
-            for (path in listOf(floatShort3, floatWide5)) {
-                val stat = floatStats.getValue(path.toString())
-                assertThat(stat.columnSizeBytes).isGreaterThan(0L)
-                assertThat(stat.valueCount).isEqualTo(2L)
-                assertThat(stat.nullCount).isEqualTo(1L)
-                assertThat(stat.minValue).isNull()
-                assertThat(stat.maxValue).isNull()
-            }
-            assertThat(splitPaths("add_files_malformed_float", "v", Domain.singleValue(DOUBLE, -999.0)))
-                    .containsExactlyInAnyOrder(floatShort3.toString(), floatWide5.toString())
-        }
-        finally {
-            tryDropTable(intTable)
-            tryDropTable(floatTable)
-        }
-    }
-
-    @Test
     fun multiRowGroupNegativeInfinityFloatPreservesMinAndRetainsSplits() {
         val dir = outputDir("multi_rg_neg_inf")
         val floatMultiRg = writeMultiRowGroupParquet(
@@ -451,30 +384,35 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
             addFiles("add_files_multi_rg_neg_inf", floatMultiRg, doubleMultiRg, finitePositive)
 
             val statsByPath = storedStats("add_files_multi_rg_neg_inf", "v")
+            val nanCountReadable = DucklakeTrinoApi.supportsParquetStatNanCount
             for (path in listOf(floatMultiRg, doubleMultiRg)) {
-                val stat = statsByPath.getValue(path.toString())
-                assertThat(stat.columnSizeBytes).isGreaterThan(0L)
-                assertThat(stat.valueCount).isEqualTo(4096L)
-                assertThat(stat.nullCount).isEqualTo(0L)
-                assertThat(stat.minValue).isEqualTo("-Infinity")
-                assertThat(stat.maxValue).isEqualTo("-0.5")
+                assertColumnStats(
+                        statsByPath.getValue(path.toString()),
+                        4096L,
+                        0L,
+                        if (nanCountReadable) "-Infinity" to "-0.5" else null to null,
+                        !nanCountReadable)
             }
 
-            // Predicate `v < -10.0` must retain both -Infinity files (and prune finitePositive [5, 10]).
+            // Predicate `v < -10.0` must retain both -Infinity files (and prune finitePositive on 484).
             val belowNegTen = splitPaths(
                     "add_files_multi_rg_neg_inf",
                     "v",
                     Domain.create(ValueSet.ofRanges(Range.lessThan(DOUBLE, -10.0)), false))
-            assertThat(belowNegTen)
-                    .containsExactlyInAnyOrder(floatMultiRg.toString(), doubleMultiRg.toString())
+            assertThat(belowNegTen).contains(floatMultiRg.toString(), doubleMultiRg.toString())
+            if (nanCountReadable) {
+                assertThat(belowNegTen).doesNotContain(finitePositive.toString())
+            }
 
             // Predicate `v <= -2.0` must also retain both -Infinity files.
             val atMostNegTwo = splitPaths(
                     "add_files_multi_rg_neg_inf",
                     "v",
                     Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(DOUBLE, -2.0)), false))
-            assertThat(atMostNegTwo)
-                    .containsExactlyInAnyOrder(floatMultiRg.toString(), doubleMultiRg.toString())
+            assertThat(atMostNegTwo).contains(floatMultiRg.toString(), doubleMultiRg.toString())
+            if (nanCountReadable) {
+                assertThat(atMostNegTwo).doesNotContain(finitePositive.toString())
+            }
 
             // Cross-engine DuckDB query verifies no rows are lost.
             assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v < -10.0::DOUBLE", 2L)
@@ -493,37 +431,6 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
             }
         }
         return absolute
-    }
-
-    private fun readParquetFooter(path: Path): FileMetaData {
-        val bytes = Files.readAllBytes(path)
-        val footerLen = ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
-        val footerStart = bytes.size - 8 - footerLen
-        return Util.readFileMetaData(ByteArrayInputStream(bytes, footerStart, footerLen))
-    }
-
-    private fun rewriteFooterStats(source: Path, destination: Path, minBytes: ByteArray, maxBytes: ByteArray): Path {
-        val bytes = Files.readAllBytes(source)
-        val oldFooterLen = ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
-        val oldFooterStart = bytes.size - 8 - oldFooterLen
-        val metadata = Util.readFileMetaData(ByteArrayInputStream(bytes, oldFooterStart, oldFooterLen))
-        for (rg in metadata.row_groups) {
-            for (chunk in rg.columns) {
-                val stats = chunk.meta_data.statistics
-                stats.setMin_value(minBytes)
-                stats.setMax_value(maxBytes)
-            }
-        }
-        val newFooter = ByteArrayOutputStream()
-        Util.writeFileMetaData(metadata, newFooter)
-        val footerBytes = newFooter.toByteArray()
-        val out = ByteArrayOutputStream(oldFooterStart + footerBytes.size + 8)
-        out.write(bytes, 0, oldFooterStart)
-        out.write(footerBytes)
-        out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(footerBytes.size).array())
-        out.write("PAR1".toByteArray(Charsets.US_ASCII))
-        Files.write(destination, out.toByteArray())
-        return destination.toAbsolutePath()
     }
 
     private fun writeTrinoRealParquet(unqualifiedTable: String, valuesSql: String): Path {
@@ -654,3 +561,77 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
         }
     }
 }
+
+internal fun assertColumnStats(
+        stat: StoredColumnStats,
+        expectedValues: Long,
+        expectedNulls: Long,
+        bounds: Pair<String?, String?>,
+        expectedContainsNan: Boolean? = null) {
+    assertThat(stat.columnSizeBytes).isGreaterThan(0L)
+    assertThat(stat.valueCount).isEqualTo(expectedValues)
+    assertThat(stat.nullCount).isEqualTo(expectedNulls)
+    assertThat(stat.minValue).isEqualTo(bounds.first)
+    assertThat(stat.maxValue).isEqualTo(bounds.second)
+    assertThat(stat.containsNan).isEqualTo(expectedContainsNan)
+}
+
+internal data class StoredColumnStats(
+        val path: String,
+        val columnSizeBytes: Long,
+        val valueCount: Long?,
+        val nullCount: Long?,
+        val minValue: String?,
+        val maxValue: String?,
+        val containsNan: Boolean?)
+
+internal fun readParquetFooter(path: Path): FileMetaData {
+    val bytes = Files.readAllBytes(path)
+    val footerLen = ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
+    val footerStart = bytes.size - 8 - footerLen
+    return Util.readFileMetaData(ByteArrayInputStream(bytes, footerStart, footerLen))
+}
+
+internal data class FooterStatPatch(
+        val minBytes: ByteArray,
+        val maxBytes: ByteArray,
+        val minExact: Boolean? = null,
+        val maxExact: Boolean? = null,
+        val nanCount: Long? = null,
+        val unsetNanCount: Boolean = false)
+
+internal fun rewriteFooterStats(source: Path, destination: Path, patch: FooterStatPatch): Path {
+    val bytes = Files.readAllBytes(source)
+    val oldFooterLen = ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
+    val oldFooterStart = bytes.size - 8 - oldFooterLen
+    val metadata = Util.readFileMetaData(ByteArrayInputStream(bytes, oldFooterStart, oldFooterLen))
+    for (rg in metadata.row_groups) {
+        for (chunk in rg.columns) {
+            val stats = chunk.meta_data.statistics
+            stats.setMin_value(patch.minBytes)
+            stats.setMax_value(patch.maxBytes)
+            patch.minExact?.let { stats.setIs_min_value_exact(it) }
+            patch.maxExact?.let { stats.setIs_max_value_exact(it) }
+            patch.nanCount?.let { ParquetStatNanCountTestSupport.setNanCount(stats, it) }
+            if (patch.unsetNanCount) {
+                ParquetStatNanCountTestSupport.unsetNanCount(stats)
+            }
+        }
+    }
+    val newFooter = ByteArrayOutputStream()
+    Util.writeFileMetaData(metadata, newFooter)
+    val footerBytes = newFooter.toByteArray()
+    val out = ByteArrayOutputStream(oldFooterStart + footerBytes.size + 8)
+    out.write(bytes, 0, oldFooterStart)
+    out.write(footerBytes)
+    out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(footerBytes.size).array())
+    out.write("PAR1".toByteArray(Charsets.US_ASCII))
+    Files.write(destination, out.toByteArray())
+    return destination.toAbsolutePath()
+}
+
+internal fun intBytes(v: Int): ByteArray =
+    ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
+
+internal fun floatBytes(v: Float): ByteArray =
+    ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(v).array()

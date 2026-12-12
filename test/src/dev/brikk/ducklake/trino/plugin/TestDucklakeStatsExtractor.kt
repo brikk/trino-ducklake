@@ -443,18 +443,18 @@ internal class TestDucklakeStatsExtractor {
         // Widening 0.1f to double yields 0.10000000149011612 (not "0.1"), which matches
         // DucklakeStatTypes.parseStat("float64", ...) and predicate normalization exactly.
         assertThat(stats[0]).isEqualTo(DucklakeFileColumnStats(
-                1L, 50L, 3L, 1L, (-0.1f).toDouble().toString(), 0.1f.toDouble().toString(), null))
+                1L, 50L, 3L, 1L, (-0.1f).toDouble().toString(), 0.1f.toDouble().toString(), true))
         assertThat(DucklakeStatTypes.parseStat("float64", stats[0].maxValue))
                 .isEqualTo(DucklakeStatTypes.parseStat("float64",
                         DucklakeStatsPredicateNormalizer.toStatText(DOUBLE, 0.1f.toDouble())))
         assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(
-                2L, 60L, 4L, 0L, (-Float.MAX_VALUE).toDouble().toString(), Float.MAX_VALUE.toDouble().toString(), null))
+                2L, 60L, 4L, 0L, (-Float.MAX_VALUE).toDouble().toString(), Float.MAX_VALUE.toDouble().toString(), true))
         assertThat(stats[2]).isEqualTo(DucklakeFileColumnStats(
-                3L, 70L, 4L, 0L, "-Infinity", "Infinity", null))
+                3L, 70L, 4L, 0L, "-Infinity", "Infinity", true))
         assertThat(stats[3]).isEqualTo(DucklakeFileColumnStats(
-                4L, 80L, 3L, 1L, null, null, null))
+                4L, 80L, 3L, 1L, null, null, true))
         assertThat(stats[4]).isEqualTo(DucklakeFileColumnStats(
-                5L, 90L, 3L, 1L, "-3.25", "9.5", null))
+                5L, 90L, 3L, 1L, "-3.25", "9.5", true))
     }
 
     @Test
@@ -509,7 +509,7 @@ internal class TestDucklakeStatsExtractor {
                 schema)
 
         assertThat(stats[0]).isEqualTo(DucklakeFileColumnStats(1L, 150L, 11L, 4L, null, null, null))
-        assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(2L, 260L, 12L, 3L, null, null, null))
+        assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(2L, 260L, 12L, 3L, null, null, true))
         assertThat(stats[2]).isEqualTo(DucklakeFileColumnStats(3L, 370L, 13L, 2L, null, null, null))
         assertThat(stats[3]).isEqualTo(DucklakeFileColumnStats(4L, 480L, 14L, 1L, null, null, null))
     }
@@ -551,12 +551,81 @@ internal class TestDucklakeStatsExtractor {
                         LeafStatsTarget(6L, REAL, 5)),
                 schema)
 
-        assertThat(stats[0]).isEqualTo(DucklakeFileColumnStats(1L, 25L, 7L, 1L, "-Infinity", "-0.5", null))
-        assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(2L, 45L, 7L, 1L, "-Infinity", "-0.5", null))
-        assertThat(stats[2]).isEqualTo(DucklakeFileColumnStats(3L, 65L, 8L, 0L, "-Infinity", "-0.5", null))
-        assertThat(stats[3]).isEqualTo(DucklakeFileColumnStats(4L, 85L, 7L, 1L, "1.0", "Infinity", null))
-        assertThat(stats[4]).isEqualTo(DucklakeFileColumnStats(5L, 105L, 7L, 1L, "-Infinity", "-0.5", null))
-        assertThat(stats[5]).isEqualTo(DucklakeFileColumnStats(6L, 125L, 7L, 1L, "-Infinity", "-0.5", null))
+        assertThat(stats[0]).isEqualTo(DucklakeFileColumnStats(1L, 25L, 7L, 1L, "-Infinity", "-0.5", true))
+        assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(2L, 45L, 7L, 1L, "-Infinity", "-0.5", true))
+        assertThat(stats[2]).isEqualTo(DucklakeFileColumnStats(3L, 65L, 8L, 0L, "-Infinity", "-0.5", true))
+        assertThat(stats[3]).isEqualTo(DucklakeFileColumnStats(4L, 85L, 7L, 1L, "1.0", "Infinity", true))
+        assertThat(stats[4]).isEqualTo(DucklakeFileColumnStats(5L, 105L, 7L, 1L, "-Infinity", "-0.5", true))
+        assertThat(stats[5]).isEqualTo(DucklakeFileColumnStats(6L, 125L, 7L, 1L, "-Infinity", "-0.5", true))
+    }
+
+    @Test
+    fun invertedRowGroupBoundsAndInexactFlagsYieldUnknownBoundsAndPreserveCounts() {
+        val schema = Types.buildMessage()
+                .addField(Types.optional(PrimitiveTypeName.INT32).named("inverted_int"))
+                .addField(Types.optional(PrimitiveTypeName.FLOAT).named("inverted_float"))
+                .addField(Types.optional(PrimitiveTypeName.INT32).named("inexact_min"))
+                .addField(Types.optional(PrimitiveTypeName.FLOAT).named("inexact_max"))
+                .addField(Types.optional(PrimitiveTypeName.INT32).named("explicit_exact"))
+                .addField(Types.optional(PrimitiveTypeName.FLOAT).named("all_null_float"))
+                .named("root")
+        // RG1 has inverted / inexact bounds; RG2 has plausible valid bounds that must NOT mask RG1.
+        val file = fileMetaData(
+                rowGroup(4L,
+                        column(Type.INT32, intBytes(20), intBytes(10), 1L, compressedSize = 11L),
+                        column(Type.FLOAT, floatBytes(2.5f), floatBytes(1.5f), 1L, compressedSize = 12L),
+                        column(Type.INT32, intBytes(1), intBytes(10), 0L, compressedSize = 13L, minExact = false),
+                        column(Type.FLOAT, floatBytes(1.0f), floatBytes(5.0f), 1L, compressedSize = 14L, maxExact = false),
+                        column(Type.INT32, intBytes(1), intBytes(5), 0L, compressedSize = 15L, minExact = true, maxExact = true),
+                        columnWithoutBounds(Type.FLOAT, 4L, compressedSize = 16L)),
+                rowGroup(3L,
+                        column(Type.INT32, intBytes(5), intBytes(25), 0L, compressedSize = 21L),
+                        column(Type.FLOAT, floatBytes(0.5f), floatBytes(5.0f), 0L, compressedSize = 22L),
+                        column(Type.INT32, intBytes(2), intBytes(8), 1L, compressedSize = 23L, minExact = true, maxExact = true),
+                        column(Type.FLOAT, floatBytes(2.0f), floatBytes(4.0f), 0L, compressedSize = 24L, minExact = true, maxExact = true),
+                        column(Type.INT32, intBytes(-3), intBytes(9), 1L, compressedSize = 25L, minExact = true, maxExact = true),
+                        columnWithoutBounds(Type.FLOAT, 3L, compressedSize = 26L)))
+
+        val stats = DucklakeStatsExtractor.extractStats(
+                file,
+                listOf(
+                        LeafStatsTarget(1L, BIGINT, 0),
+                        LeafStatsTarget(2L, DOUBLE, 1),
+                        LeafStatsTarget(3L, BIGINT, 2),
+                        LeafStatsTarget(4L, DOUBLE, 3),
+                        LeafStatsTarget(5L, BIGINT, 4),
+                        LeafStatsTarget(6L, DOUBLE, 5)),
+                schema)
+
+        assertThat(stats[0]).isEqualTo(DucklakeFileColumnStats(1L, 32L, 6L, 1L, null, null, null))
+        assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(2L, 34L, 6L, 1L, null, null, true))
+        assertThat(stats[2]).isEqualTo(DucklakeFileColumnStats(3L, 36L, 6L, 1L, null, null, null))
+        assertThat(stats[3]).isEqualTo(DucklakeFileColumnStats(4L, 38L, 6L, 1L, null, null, true))
+        assertThat(stats[4]).isEqualTo(DucklakeFileColumnStats(5L, 40L, 6L, 1L, "-3", "9", null))
+        assertThat(stats[5]).isEqualTo(DucklakeFileColumnStats(6L, 42L, 0L, 7L, null, null, false))
+
+        // Explicit nan_count = 0 on every non-empty float RG yields containsNan = false;
+        // any nan_count > 0 or missing nan_count conservatively yields containsNan = true.
+        val nanSchema = Types.buildMessage()
+                .addField(Types.optional(PrimitiveTypeName.FLOAT).named("zero_nan"))
+                .addField(Types.optional(PrimitiveTypeName.FLOAT).named("positive_nan"))
+                .addField(Types.optional(PrimitiveTypeName.FLOAT).named("missing_nan_in_one_rg"))
+                .named("root")
+        val nanFile = fileMetaData(
+                rowGroup(2L,
+                        column(Type.FLOAT, floatBytes(1.0f), floatBytes(2.0f), 0L, nanCount = 0L),
+                        column(Type.FLOAT, floatBytes(1.0f), floatBytes(2.0f), 0L, nanCount = 1L),
+                        column(Type.FLOAT, floatBytes(1.0f), floatBytes(2.0f), 0L, nanCount = 0L)),
+                rowGroup(2L,
+                        column(Type.FLOAT, floatBytes(3.0f), floatBytes(4.0f), 0L, nanCount = 0L),
+                        column(Type.FLOAT, floatBytes(3.0f), floatBytes(4.0f), 0L, nanCount = 0L),
+                        column(Type.FLOAT, floatBytes(3.0f), floatBytes(4.0f), 0L, nanCount = null)))
+        val nanStats = DucklakeStatsExtractor.extractStats(
+                nanFile,
+                listOf(LeafStatsTarget(1L, DOUBLE, 0), LeafStatsTarget(2L, DOUBLE, 1), LeafStatsTarget(3L, DOUBLE, 2)),
+                nanSchema)
+        val expectedZeroNan = !DucklakeTrinoApi.supportsParquetStatNanCount
+        assertThat(nanStats.map { it.containsNan }).containsExactly(expectedZeroNan, true, true)
     }
 
     companion object {
@@ -590,7 +659,10 @@ internal class TestDucklakeStatsExtractor {
                 minValue: ByteArray,
                 maxValue: ByteArray,
                 nullCount: Long,
-                compressedSize: Long = 0L): ColumnChunk {
+                compressedSize: Long = 0L,
+                minExact: Boolean? = null,
+                maxExact: Boolean? = null,
+                nanCount: Long? = null): ColumnChunk {
             val meta = ColumnMetaData()
             meta.setType(type)
             meta.setEncodings(listOf(Encoding.PLAIN))
@@ -605,6 +677,9 @@ internal class TestDucklakeStatsExtractor {
             stats.setMin_value(minValue)
             stats.setMax_value(maxValue)
             stats.setNull_count(nullCount)
+            minExact?.let { stats.setIs_min_value_exact(it) }
+            maxExact?.let { stats.setIs_max_value_exact(it) }
+            nanCount?.let { ParquetStatNanCountTestSupport.setNanCount(stats, it) }
             meta.setStatistics(stats)
 
             val chunk = ColumnChunk()
@@ -613,7 +688,7 @@ internal class TestDucklakeStatsExtractor {
             return chunk
         }
 
-        private fun columnWithoutBounds(type: Type, nullCount: Long?): ColumnChunk {
+        private fun columnWithoutBounds(type: Type, nullCount: Long?, compressedSize: Long = 0L): ColumnChunk {
             val meta = ColumnMetaData()
             meta.setType(type)
             meta.setEncodings(listOf(Encoding.PLAIN))
@@ -621,7 +696,7 @@ internal class TestDucklakeStatsExtractor {
             meta.setCodec(CompressionCodec.UNCOMPRESSED)
             meta.setNum_values(0L)
             meta.setTotal_uncompressed_size(0L)
-            meta.setTotal_compressed_size(0L)
+            meta.setTotal_compressed_size(compressedSize)
             meta.setData_page_offset(0L)
             if (nullCount != null) {
                 meta.setStatistics(Statistics().setNull_count(nullCount))

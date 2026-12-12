@@ -137,9 +137,10 @@ class ParquetFileWriter(
 
         val extracted: List<DucklakeFileColumnStats> =
                 DucklakeStatsExtractor.extractStats(fileMetaData, leafStatsTargets, parquetSchema)
-        // Footer min/max can't express NaN, so the extractor leaves contains_nan NULL (unknown).
-        // We DID observe every value of the top-level REAL/DOUBLE columns as they streamed
-        // through, so for those we can assert TRUE or FALSE. Nested float leaves stay unknown —
+        // Footer min/max can't express NaN, so the extractor conservatively marks float leaves
+        // with possible non-null values as contains_nan = true. We DID observe every value of
+        // the top-level REAL/DOUBLE columns as they streamed through, so for those we can refine
+        // to exact TRUE or FALSE. Nested float leaves keep the extractor's conservative flag —
         // never claim "no NaN" for values we did not look at (DuckDB prunes on that claim).
         val scannedFloatColumnIds: Set<Long> = floatChannels.map { it.columnId }.toSet()
         val columnStats: List<DucklakeFileColumnStats> = extracted.map { stat ->

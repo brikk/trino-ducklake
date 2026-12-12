@@ -27,6 +27,7 @@ import io.trino.spi.connector.ConnectorTableHandle
 import io.trino.spi.connector.ConnectorTransactionHandle
 import io.trino.spi.statistics.ComputedStatistics
 import io.trino.spi.type.Type
+import org.apache.parquet.format.Statistics
 import org.apache.parquet.io.ColumnIO
 import java.util.Optional
 
@@ -62,4 +63,10 @@ abstract class DucklakePageSourceProviderFactorySpi : ConnectorPageSourceProvide
 internal object DucklakeTrinoApi {
     @Suppress("UnusedParameter") // 484's equivalent helper needs the logical element type.
     fun arrayElementColumn(elementType: Type, column: ColumnIO): ColumnIO = ParquetTypeUtils.getArrayElementColumn(column)
+
+    /** Parquet format 1.17.1 (Trino 483 BOM) does not expose Statistics.nan_count. */
+    const val supportsParquetStatNanCount: Boolean = false
+
+    @Suppress("UnusedParameter", "FunctionOnlyReturningConstant") // 484 reads Statistics.nan_count (1.18+).
+    fun parquetStatNanCount(statistics: Statistics): Long? = null
 }

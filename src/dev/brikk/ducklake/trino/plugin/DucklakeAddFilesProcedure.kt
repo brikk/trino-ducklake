@@ -224,8 +224,10 @@ class DucklakeAddFilesProcedure @Inject constructor(
             // Use the raw Thrift FileMetaData directly instead of ParquetMetadata.blocks:
             // getBlocks() eagerly decodes column statistics via ParquetMetadataConverter /
             // BytesUtils, which throws on truncated bounds (<4/8 bytes) and silently truncates
-            // oversized bounds (>4/8 bytes) before DucklakeStatsExtractor can inspect them.
+            // oversized bounds (>4/8 bytes). Validate fixed-width footer statistics atomically
+            // before commit so unreadable/corrupt footers are refused cleanly.
             val thriftMetadata: org.apache.parquet.format.FileMetaData = parquetMetadata.parquetMetadata
+            validateFooterStatistics(thriftMetadata, fileMetadata.schema, filePath)
 
             val stats: List<DucklakeFileColumnStats> = DucklakeStatsExtractor.extractStats(
                     thriftMetadata, result.leafStatsTargets, fileMetadata.schema)
@@ -247,6 +249,9 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     result.nameMap)
         }
         catch (e: IOException) {
+            throw TrinoException(INVALID_PROCEDURE_ARGUMENT, "Failed to read parquet footer: $filePath", e)
+        }
+        catch (e: org.apache.parquet.ParquetRuntimeException) {
             throw TrinoException(INVALID_PROCEDURE_ARGUMENT, "Failed to read parquet footer: $filePath", e)
         }
         finally {
@@ -468,5 +473,96 @@ class DucklakeAddFilesProcedure @Inject constructor(
             }
             return out
         }
+
+        private const val INT96_BYTES: Int = 12
+
+        /**
+         * Refuses Parquet files whose footer has malformed fixed-width statistics or mismatched
+         * column chunk metadata before `add_files` commits any catalog state. Trino's Parquet
+         * reader decodes row-group statistics eagerly via `BytesUtils`, which fails on short
+         * bounds and silently truncates oversized bounds.
+         */
+        private fun validateFooterStatistics(
+                thriftMetadata: org.apache.parquet.format.FileMetaData,
+                parquetSchema: org.apache.parquet.schema.MessageType,
+                filePath: String) {
+            val leaves = DucklakeStatsExtractor.primitiveLeaves(parquetSchema)
+            for ((rgIndex, rowGroup) in thriftMetadata.getRow_groups().orEmpty().withIndex()) {
+                val columns = rowGroup.columns
+                    ?: malformedFooter("Malformed parquet footer in '$filePath': row group $rgIndex is missing columns")
+                if (columns.size != leaves.size) {
+                    malformedFooter(
+                            "Malformed parquet footer in '$filePath': row group $rgIndex has ${columns.size} " +
+                                    "columns, expected ${leaves.size}")
+                }
+                for ((colIndex, chunk) in columns.withIndex()) {
+                    val meta = chunk.takeIf { it.isSetMeta_data() }?.meta_data ?: continue
+                    val location = "in '$filePath' (row group $rgIndex column $colIndex)"
+                    validateColumnChunkStats(leaves[colIndex], meta, location)
+                }
+            }
+        }
+
+        private fun validateColumnChunkStats(
+                leaf: org.apache.parquet.schema.PrimitiveType,
+                meta: org.apache.parquet.format.ColumnMetaData,
+                location: String) {
+            val expectedPhysical = DucklakeStatsExtractor.physicalType(leaf)
+            if (meta.isSetType() && expectedPhysical != null && meta.getType() != expectedPhysical) {
+                malformedFooter("Malformed parquet footer $location: chunk type ${meta.getType()}, expected $expectedPhysical")
+            }
+            if (!meta.isSetStatistics()) {
+                return
+            }
+            val stats = meta.statistics
+            if (stats.isSetNull_count() && (stats.null_count < 0 || stats.null_count > meta.num_values)) {
+                malformedFooter(
+                        "Malformed parquet statistics $location: invalid null_count=${stats.null_count} " +
+                                "for num_values=${meta.num_values}")
+            }
+            val nanCount = DucklakeTrinoApi.parquetStatNanCount(stats)
+            if (nanCount != null && (nanCount < 0 || nanCount > meta.num_values)) {
+                malformedFooter(
+                        "Malformed parquet statistics $location: invalid nan_count=$nanCount " +
+                                "for num_values=${meta.num_values}")
+            }
+            val expectedWidth = expectedFixedStatWidth(leaf) ?: return
+            if (stats.isSetMin_value()) {
+                checkStatWidth(stats.getMin_value(), "min_value", expectedWidth, location)
+            }
+            if (stats.isSetMax_value()) {
+                checkStatWidth(stats.getMax_value(), "max_value", expectedWidth, location)
+            }
+            if (stats.isSetMin()) {
+                checkStatWidth(stats.getMin(), "min", expectedWidth, location)
+            }
+            if (stats.isSetMax()) {
+                checkStatWidth(stats.getMax(), "max", expectedWidth, location)
+            }
+        }
+
+        private fun checkStatWidth(bytes: ByteArray?, fieldName: String, expectedWidth: Int, location: String) {
+            val actualWidth = bytes?.size ?: 0
+            if (actualWidth != expectedWidth) {
+                malformedFooter(
+                        "Malformed parquet statistics $location: $fieldName has $actualWidth bytes, " +
+                                "expected $expectedWidth")
+            }
+        }
+
+        private fun expectedFixedStatWidth(leaf: org.apache.parquet.schema.PrimitiveType): Int? =
+            when (leaf.primitiveTypeName) {
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BOOLEAN -> 1
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32 -> Int.SIZE_BYTES
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64 -> Long.SIZE_BYTES
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96 -> INT96_BYTES
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FLOAT -> Float.SIZE_BYTES
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.DOUBLE -> Double.SIZE_BYTES
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY,
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY -> null
+            }
+
+        private fun malformedFooter(message: String): Nothing =
+            throw TrinoException(INVALID_PROCEDURE_ARGUMENT, message)
     }
 }

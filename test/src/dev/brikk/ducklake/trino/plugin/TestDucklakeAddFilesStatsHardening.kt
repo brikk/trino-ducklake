@@ -1,0 +1,365 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package dev.brikk.ducklake.trino.plugin
+
+import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
+import io.trino.filesystem.cache.NoopSplitAffinityProvider
+import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
+import io.trino.spi.connector.Constraint
+import io.trino.spi.connector.DynamicFilterSnapshot
+import io.trino.spi.predicate.Domain
+import io.trino.spi.predicate.Range
+import io.trino.spi.predicate.TupleDomain
+import io.trino.spi.predicate.ValueSet
+import io.trino.spi.type.BigintType.BIGINT
+import io.trino.spi.type.DoubleType.DOUBLE
+import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
+import io.trino.testing.connector.TestingConnectorSession.SESSION
+import org.assertj.core.api.Assertions.assertThat
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.TestInstance
+import org.junit.jupiter.api.parallel.Execution
+import org.junit.jupiter.api.parallel.ExecutionMode
+import java.nio.file.Files
+import java.nio.file.Path
+import java.sql.DriverManager
+
+/**
+ * End-to-end hardening regressions for `add_files` Parquet footer statistics:
+ *  - Atomic pre-commit rejection of malformed fixed-width (3-byte / 5-byte) footer statistics,
+ *  - Conservative unknown bounds for inverted (`min > max`) and inexact (`is_*_value_exact = false`)
+ *    row-group statistics while preserving counts and split retention,
+ *  - Conservative `contains_nan = true` when finite float bounds lack NaN attestation and actual
+ *    `NaN` values exist, ensuring DuckDB `<>` / `>` / `isnan()` queries cannot drop rows.
+ */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+@Execution(ExecutionMode.SAME_THREAD)
+internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineTest() {
+    override fun isolatedCatalogName(): String = "add-files-stats-hardening"
+
+    private data class CatalogCounts(
+            val snapshotCount: Long,
+            val dataFileCount: Long,
+            val columnStatsCount: Long,
+            val columnMappingCount: Long)
+
+    @Test
+    fun malformedFooterStatWidthsAreAtomicallyRejectedBeforeCommit() {
+        val dir = outputDir("malformed_footer_widths")
+        val validInt32 = writeParquet(
+                dir.resolve("valid_int32.parquet"),
+                "SELECT 10::INTEGER AS v UNION ALL SELECT 20::INTEGER UNION ALL SELECT NULL::INTEGER")
+        val validFloat = writeParquet(
+                dir.resolve("valid_float.parquet"),
+                "SELECT 1.5::FLOAT AS v UNION ALL SELECT 2.5::FLOAT UNION ALL SELECT NULL::FLOAT")
+
+        val int32Short3 = rewriteFooterStats(
+                validInt32, dir.resolve("int32_short3.parquet"), FooterStatPatch(byteArrayOf(10, 0, 0), byteArrayOf(20, 0, 0)))
+        val int32Wide5 = rewriteFooterStats(
+                validInt32,
+                dir.resolve("int32_wide5.parquet"),
+                FooterStatPatch(byteArrayOf(10, 0, 0, 0, 99), byteArrayOf(20, 0, 0, 0, 99)))
+        val floatShort3 = rewriteFooterStats(
+                validFloat, dir.resolve("float_short3.parquet"), FooterStatPatch(byteArrayOf(0, 0, -64), byteArrayOf(0, 0, 32)))
+        val floatWide5 = rewriteFooterStats(
+                validFloat,
+                dir.resolve("float_wide5.parquet"),
+                FooterStatPatch(byteArrayOf(0, 0, -64, 63, 99), byteArrayOf(0, 0, 32, 64, 99)))
+
+        val intTable = "test_schema.add_files_malformed_int32"
+        val floatTable = "test_schema.add_files_malformed_float"
+        computeActual("CREATE TABLE $intTable (v BIGINT)")
+        computeActual("CREATE TABLE $floatTable (v DOUBLE)")
+        try {
+            val intBefore = catalogCounts("add_files_malformed_int32")
+            for (badFile in listOf(int32Short3, int32Wide5)) {
+                assertTrinoExceptionThrownBy {
+                    addFiles("add_files_malformed_int32", validInt32, badFile)
+                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                assertThat(catalogCounts("add_files_malformed_int32")).isEqualTo(intBefore)
+            }
+
+            val floatBefore = catalogCounts("add_files_malformed_float")
+            for (badFile in listOf(floatShort3, floatWide5)) {
+                assertTrinoExceptionThrownBy {
+                    addFiles("add_files_malformed_float", validFloat, badFile)
+                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                assertThat(catalogCounts("add_files_malformed_float")).isEqualTo(floatBefore)
+            }
+        }
+        finally {
+            tryDropTable(intTable)
+            tryDropTable(floatTable)
+        }
+    }
+
+    @Test
+    fun invertedBoundsAndInexactFlagsImportWithUnknownBoundsAndRetainSplits() {
+        val dir = outputDir("inverted_and_inexact")
+        val baseInt32 = writeParquet(
+                dir.resolve("base_int32.parquet"),
+                "SELECT 10::INTEGER AS v UNION ALL SELECT 20::INTEGER UNION ALL SELECT NULL::INTEGER")
+        val baseFloat = writeParquet(
+                dir.resolve("base_float.parquet"),
+                "SELECT 1.5::FLOAT AS v UNION ALL SELECT 2.5::FLOAT UNION ALL SELECT NULL::FLOAT")
+
+        val intInverted = rewriteFooterStats(
+                baseInt32, dir.resolve("int32_inverted.parquet"), FooterStatPatch(intBytes(20), intBytes(10)))
+        val intInexactMin = rewriteFooterStats(
+                baseInt32, dir.resolve("int32_inexact_min.parquet"), FooterStatPatch(intBytes(10), intBytes(20), minExact = false))
+        val floatInverted = rewriteFooterStats(
+                baseFloat, dir.resolve("float_inverted.parquet"), FooterStatPatch(floatBytes(2.5f), floatBytes(1.5f)))
+        val floatInexactMax = rewriteFooterStats(
+                baseFloat, dir.resolve("float_inexact_max.parquet"), FooterStatPatch(floatBytes(1.5f), floatBytes(2.5f), maxExact = false))
+
+        val intTable = "test_schema.add_files_inverted_int32"
+        val floatTable = "test_schema.add_files_inverted_float"
+        computeActual("CREATE TABLE $intTable (v BIGINT)")
+        computeActual("CREATE TABLE $floatTable (v DOUBLE)")
+        try {
+            addFiles("add_files_inverted_int32", intInverted, intInexactMin)
+            addFiles("add_files_inverted_float", floatInverted, floatInexactMax)
+
+            val intStats = storedStats("add_files_inverted_int32", "v")
+            for (path in listOf(intInverted, intInexactMin)) {
+                assertColumnStats(intStats.getValue(path.toString()), 2L, 1L, null to null, null)
+            }
+            assertThat(splitPaths("add_files_inverted_int32", "v", Domain.singleValue(BIGINT, 999L)))
+                    .containsExactlyInAnyOrder(intInverted.toString(), intInexactMin.toString())
+            assertThat(computeScalar("SELECT count(*) FROM $intTable")).isEqualTo(6L)
+
+            val floatStats = storedStats("add_files_inverted_float", "v")
+            for (path in listOf(floatInverted, floatInexactMax)) {
+                assertColumnStats(
+                        floatStats.getValue(path.toString()),
+                        2L,
+                        1L,
+                        null to null,
+                        !DucklakeTrinoApi.supportsParquetStatNanCount)
+            }
+            assertThat(splitPaths("add_files_inverted_float", "v", Domain.singleValue(DOUBLE, -999.0)))
+                    .containsExactlyInAnyOrder(floatInverted.toString(), floatInexactMax.toString())
+            assertThat(computeScalar("SELECT count(*) FROM $floatTable")).isEqualTo(6L)
+        }
+        finally {
+            tryDropTable(intTable)
+            tryDropTable(floatTable)
+        }
+    }
+
+    @Test
+    fun finiteFloatBoundsWithActualNanPersistContainsNanTrueAndKeepDuckdbNotEqual() {
+        val dir = outputDir("finite_bounds_with_nan")
+        // (1) Real Parquet data page holds 1.0f, 2.0f, and NaN; footer rewritten to finite
+        // [1.0f, 2.0f] with nan_count UNSET (PARQUET-1222 shape without nan_count).
+        val rawRangeNan = writeParquet(
+                dir.resolve("raw_range_nan.parquet"),
+                "SELECT 1.0::FLOAT AS v UNION ALL SELECT 2.0::FLOAT UNION ALL SELECT 'NaN'::FLOAT")
+        val finiteRangeNoNanCount = rewriteFooterStats(
+                rawRangeNan,
+                dir.resolve("finite_range_no_nan_count.parquet"),
+                FooterStatPatch(floatBytes(1.0f), floatBytes(2.0f), unsetNanCount = true))
+
+        // (2) Real Parquet data page holds 2.5f and NaN; footer rewritten to finite [2.5f, 2.5f]
+        // (on 484 with nan_count = 1 so DuckDB's Parquet reader itself does not prune RG on `v <> 2.5`,
+        // proving DuckLake catalog pruning does not discard the file either).
+        val rawEqNan = writeParquet(
+                dir.resolve("raw_eq_nan.parquet"),
+                "SELECT 2.5::FLOAT AS v UNION ALL SELECT 'NaN'::FLOAT")
+        val finiteEqWithNan = rewriteFooterStats(
+                rawEqNan,
+                dir.resolve("finite_eq_with_nan.parquet"),
+                FooterStatPatch(
+                        floatBytes(2.5f),
+                        floatBytes(2.5f),
+                        nanCount = if (DucklakeTrinoApi.supportsParquetStatNanCount) 1L else null,
+                        unsetNanCount = !DucklakeTrinoApi.supportsParquetStatNanCount))
+
+        val allNullFloat = writeParquet(
+                dir.resolve("all_null_float.parquet"),
+                "SELECT NULL::FLOAT AS v UNION ALL SELECT NULL::FLOAT")
+
+        val rangeTable = "test_schema.add_files_finite_range_nan"
+        val eqTable = "test_schema.add_files_finite_eq_nan"
+        computeActual("CREATE TABLE $rangeTable (v DOUBLE)")
+        computeActual("CREATE TABLE $eqTable (v DOUBLE)")
+        try {
+            addFiles("add_files_finite_range_nan", finiteRangeNoNanCount, allNullFloat)
+            addFiles("add_files_finite_eq_nan", finiteEqWithNan)
+
+            val rangeStats = storedStats("add_files_finite_range_nan", "v")
+            // Conservative contains_nan = true causes the catalog to store unknown bounds so neither
+            // DuckDB nor Trino can prune away the NaN row.
+            assertColumnStats(rangeStats.getValue(finiteRangeNoNanCount.toString()), 3L, 0L, null to null, true)
+            assertColumnStats(rangeStats.getValue(allNullFloat.toString()), 0L, 2L, null to null, false)
+
+            val eqStats = storedStats("add_files_finite_eq_nan", "v")
+            assertColumnStats(eqStats.getValue(finiteEqWithNan.toString()), 2L, 0L, null to null, true)
+
+            // DuckDB reads all 3 rows (1.0, 2.0, NaN) for `v <> 2.5`.
+            assertDuckdbCount("SELECT count(*) FROM ducklake_db.$rangeTable WHERE v <> 2.5::DOUBLE", 3L)
+
+            // With finite [2.5, 2.5] + nan_count = 1 (Parquet 1.18+ on 484), DuckLake catalog
+            // contains_nan = true keeps the file so DuckDB `v <> 2.5`, `v > 5.0`, and `isnan(v)`
+            // all return the NaN row instead of pruning to 0.
+            if (DucklakeTrinoApi.supportsParquetStatNanCount) {
+                assertDuckdbCount("SELECT count(*) FROM ducklake_db.$eqTable WHERE v <> 2.5::DOUBLE", 1L)
+                assertDuckdbCount("SELECT count(*) FROM ducklake_db.$eqTable WHERE v > 5.0::DOUBLE", 1L)
+                assertDuckdbCount("SELECT count(*) FROM ducklake_db.$eqTable WHERE isnan(v)", 1L)
+                assertDuckdbCount("SELECT count(*) FROM ducklake_db.$eqTable WHERE v = 2.5::DOUBLE", 1L)
+            }
+
+            // Trino catalog pruning retains both NaN-bearing files for all range predicates.
+            assertThat(splitPaths(
+                    "add_files_finite_eq_nan",
+                    "v",
+                    Domain.create(ValueSet.ofRanges(Range.greaterThan(DOUBLE, 5.0)), false)))
+                    .containsExactly(finiteEqWithNan.toString())
+            assertThat(splitPaths(
+                    "add_files_finite_eq_nan",
+                    "v",
+                    Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(DOUBLE, 0.0)), false)))
+                    .containsExactly(finiteEqWithNan.toString())
+        }
+        finally {
+            tryDropTable(rangeTable)
+            tryDropTable(eqTable)
+        }
+    }
+
+    private fun outputDir(name: String): Path {
+        val dir = getIsolatedCatalog().dataDir.parent.resolve("stats_hardening_$name")
+        Files.createDirectories(dir)
+        return dir
+    }
+
+    private fun writeParquet(path: Path, query: String): Path {
+        val absolute = path.toAbsolutePath()
+        createDuckdbConnection().use { duckdb ->
+            duckdb.createStatement().use { stmt ->
+                stmt.execute("COPY ($query) TO '$absolute' (FORMAT PARQUET)")
+            }
+        }
+        return absolute
+    }
+
+    private fun addFiles(tableName: String, vararg paths: Path) {
+        val arrayLiteral = paths.joinToString(", ") { "'${it.toAbsolutePath()}'" }
+        computeActual(
+                "CALL ducklake.system.add_files(" +
+                        "schema_name => 'test_schema', " +
+                        "table_name => '$tableName', " +
+                        "files => ARRAY[$arrayLiteral])")
+    }
+
+    private fun storedStats(tableName: String, columnName: String): Map<String, StoredColumnStats> {
+        val isolated = getIsolatedCatalog()
+        DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { connection ->
+            connection.prepareStatement(
+                    "SELECT f.path, s.column_size_bytes, s.value_count, s.null_count, " +
+                            "s.min_value, s.max_value, s.contains_nan " +
+                            "FROM ducklake_file_column_stats s " +
+                            "JOIN ducklake_data_file f ON f.data_file_id = s.data_file_id " +
+                            "JOIN ducklake_column c ON c.table_id = s.table_id AND c.column_id = s.column_id " +
+                            "JOIN ducklake_table t ON t.table_id = s.table_id " +
+                            "WHERE t.table_name = ? AND c.column_name = ? " +
+                            "AND t.end_snapshot IS NULL AND c.end_snapshot IS NULL AND f.end_snapshot IS NULL")
+                    .use { statement ->
+                        statement.setString(1, tableName)
+                        statement.setString(2, columnName)
+                        statement.executeQuery().use { rs ->
+                            val out = linkedMapOf<String, StoredColumnStats>()
+                            while (rs.next()) {
+                                val path = rs.getString(1)
+                                val size = rs.getLong(2)
+                                val valueCount = rs.getLong(3).takeUnless { rs.wasNull() }
+                                val nullCount = rs.getLong(4).takeUnless { rs.wasNull() }
+                                val minValue = rs.getString(5)
+                                val maxValue = rs.getString(6)
+                                val containsNan = rs.getBoolean(7).takeUnless { rs.wasNull() }
+                                out[path] = StoredColumnStats(
+                                        path, size, valueCount, nullCount, minValue, maxValue, containsNan)
+                            }
+                            return out
+                        }
+                    }
+        }
+    }
+
+    private fun catalogCounts(tableName: String): CatalogCounts {
+        val isolated = getIsolatedCatalog()
+        DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { connection ->
+            fun scalar(sql: String): Long = connection.prepareStatement(sql).use { stmt ->
+                if (sql.contains("?")) {
+                    stmt.setString(1, tableName)
+                }
+                stmt.executeQuery().use { rs ->
+                    check(rs.next())
+                    rs.getLong(1)
+                }
+            }
+            return CatalogCounts(
+                    snapshotCount = scalar("SELECT count(*) FROM ducklake_snapshot"),
+                    dataFileCount = scalar(
+                            "SELECT count(*) FROM ducklake_data_file f " +
+                                    "JOIN ducklake_table t ON t.table_id = f.table_id " +
+                                    "WHERE t.table_name = ? AND t.end_snapshot IS NULL"),
+                    columnStatsCount = scalar(
+                            "SELECT count(*) FROM ducklake_file_column_stats s " +
+                                    "JOIN ducklake_table t ON t.table_id = s.table_id " +
+                                    "WHERE t.table_name = ? AND t.end_snapshot IS NULL"),
+                    columnMappingCount = scalar("SELECT count(*) FROM ducklake_column_mapping"))
+        }
+    }
+
+    private fun splitPaths(tableName: String, columnName: String, domain: Domain): List<String> {
+        val isolated = getIsolatedCatalog()
+        val config = DucklakeConfig()
+                .setCatalogDatabaseUrl(isolated.jdbcUrl)
+                .setCatalogDatabaseUser(isolated.user)
+                .setCatalogDatabasePassword(isolated.password)
+                .setDataPath(isolated.dataDir.toAbsolutePath().toString())
+        JdbcDucklakeCatalog(config.toCatalogConfig()).use { catalog: DucklakeCatalog ->
+            val snapshotId = catalog.currentSnapshotId
+            val table = catalog.getTable("test_schema", tableName, snapshotId)!!
+            val column = catalog.getTableColumns(table.tableId, snapshotId).single { it.columnName == columnName }
+            val handle = DucklakeColumnHandle(column.columnId, columnName, domain.type, true)
+            val tableHandle = DucklakeTableHandle(
+                    "test_schema", tableName, table.tableId, snapshotId,
+                    TupleDomain.withColumnDomains(mapOf(handle to domain)), TupleDomain.all())
+            val splitManager = DucklakeSplitManager(
+                    catalog, config, DucklakePathResolver(catalog, config), NoopSplitAffinityProvider())
+            splitManager.getSplits(null, SESSION, tableHandle, mutableSetOf(), Constraint.alwaysTrue()).use { source ->
+                val paths = mutableListOf<String>()
+                while (!source.isFinished) {
+                    source.getNextBatch(1000, DynamicFilterSnapshot.EMPTY).get()
+                            .forEach { paths += (it as DucklakeSplit).dataFilePath }
+                }
+                return paths
+            }
+        }
+    }
+
+    private fun assertDuckdbCount(sql: String, expected: Long) {
+        createDuckdbConnection().use { duckdb ->
+            duckdb.createStatement().use { stmt ->
+                stmt.executeQuery(sql).use { rs ->
+                    assertThat(rs.next()).isTrue()
+                    assertThat(rs.getLong(1)).`as`(sql).isEqualTo(expected)
+                }
+            }
+        }
+    }
+}

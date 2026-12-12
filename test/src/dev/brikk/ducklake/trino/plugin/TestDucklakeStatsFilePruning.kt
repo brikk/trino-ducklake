@@ -20,6 +20,7 @@ import io.trino.spi.connector.Constraint
 import io.trino.spi.connector.DynamicFilterSnapshot
 import io.trino.spi.predicate.Domain
 import io.trino.spi.predicate.TupleDomain
+import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.testing.connector.TestingConnectorSession.SESSION
 import org.assertj.core.api.Assertions.assertThat
@@ -346,6 +347,65 @@ class TestDucklakeStatsFilePruning : AbstractDucklakeCrossEngineTest() {
         }
         finally {
             tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun legacyContradictoryRequiredNullCountStatsSuppressCoordinatorPruning() {
+        val dir = getIsolatedCatalog().dataDir.parent.resolve("prune_legacy_required_nulls")
+        java.nio.file.Files.createDirectories(dir)
+        val legacyNotNullFile = writeRequiredInt64Parquet(dir.resolve("legacy_not_null.parquet"), "c", listOf(10L, 20L))
+        val cleanNotNullFile = writeRequiredInt64Parquet(dir.resolve("clean_not_null.parquet"), "c", listOf(100L, 200L))
+        val cleanOnlyFile = writeRequiredInt64Parquet(dir.resolve("clean_only.parquet"), "c", listOf(100L, 200L))
+
+        val mixedNotNullTable = "test_schema.prune_legacy_not_null"
+        val cleanNotNullTable = "test_schema.prune_clean_not_null"
+        createDuckdbConnection().use { duckdb ->
+            duckdb.createStatement().use { stmt ->
+                stmt.execute("CREATE TABLE ducklake_db.$mixedNotNullTable (c BIGINT NOT NULL)")
+                stmt.execute("CREATE TABLE ducklake_db.$cleanNotNullTable (c BIGINT NOT NULL)")
+            }
+        }
+        try {
+            computeActual(
+                    "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                            "table_name => 'prune_legacy_not_null', " +
+                            "files => ARRAY['$legacyNotNullFile', '$cleanNotNullFile'])")
+            computeActual(
+                    "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                            "table_name => 'prune_clean_not_null', " +
+                            "files => ARRAY['$cleanOnlyFile'])")
+
+            // Rewrite legacy file footer AND catalog stats to simulate an old importer having persisted
+            // [0, 0] with value_count = 0 and null_count = 2 on a REQUIRED INT64 / NOT NULL column.
+            rewriteFooter(legacyNotNullFile, legacyNotNullFile) { metadata ->
+                val stats = metadata.row_groups[0].columns[0].meta_data.statistics
+                val zeroBytes = java.nio.ByteBuffer.allocate(Long.SIZE_BYTES)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(0L).array()
+                stats.setNull_count(2L)
+                stats.setMin_value(zeroBytes)
+                stats.setMax_value(zeroBytes)
+                if (stats.isSetMin()) stats.setMin(zeroBytes)
+                if (stats.isSetMax()) stats.setMax(zeroBytes)
+            }
+            corruptLegacyCatalogStats(
+                    getIsolatedCatalog(), "prune_legacy_not_null", legacyNotNullFile.toString(), nullCount = 2L)
+
+            // Coordinator pruning must suppress on the impossible NOT NULL null_count > 0 so v = 10 is retained
+            // even with a second clean [100, 200] file in the same table.
+            assertThat(splitPaths("prune_legacy_not_null", Domain.singleValue(BIGINT, 10L)))
+                    .contains(legacyNotNullFile.toString())
+            assertThat(computeActual("SELECT c FROM $mixedNotNullTable WHERE c = BIGINT '10'").materializedRows.map {
+                it.getField(0) as Long
+            }).containsExactly(10L)
+            assertThat(computeScalar("SELECT count(*) FROM $mixedNotNullTable WHERE c IS NOT NULL")).isEqualTo(4L)
+
+            // Normal clean NOT NULL table (null_count = 0) still prunes [100, 200] on c = 10.
+            assertThat(splitPaths("prune_clean_not_null", Domain.singleValue(BIGINT, 10L))).isEmpty()
+        }
+        finally {
+            tryDropTable(mixedNotNullTable)
+            tryDropTable(cleanNotNullTable)
         }
     }
 

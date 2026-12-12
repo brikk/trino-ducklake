@@ -341,18 +341,28 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
                 assertThat(catalogCounts("add_files_required_null_count")).isEqualTo(before)
             }
 
-            // Simulate an already-registered Parquet file carrying the required-leaf null_count == num_values
-            // contradiction: register a clean copy, then rewrite its footer null_count 0 -> 2 in place
-            // (identical file size and footer size in Thrift compact varint encoding).
-            val registeredCopy = dir.resolve("registered_required.parquet")
-            Files.copy(validRequired, registeredCopy)
+            // Simulate an already-registered legacy import carrying the required-leaf null_count == num_values
+            // contradiction with [0, 0] bounds BOTH in the Parquet footer and persisted in catalog stats.
+            val registeredCopy = dir.resolve("registered_required.parquet").toAbsolutePath()
+            val validRequiredInt64 = writeRequiredInt64Parquet(dir.resolve("valid_required_i64.parquet"), listOf(10L, 20L))
+            Files.copy(validRequiredInt64, registeredCopy)
             addFiles("add_files_required_null_count", registeredCopy)
             val originalSize = Files.size(registeredCopy)
             rewriteFooter(registeredCopy, registeredCopy) { metadata ->
-                metadata.row_groups[0].columns[0].meta_data.statistics.setNull_count(2L)
+                val stats = metadata.row_groups[0].columns[0].meta_data.statistics
+                val zeroBytes = ByteBuffer.allocate(Long.SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN).putLong(0L).array()
+                stats.setNull_count(2L)
+                stats.setMin_value(zeroBytes)
+                stats.setMax_value(zeroBytes)
+                if (stats.isSetMin()) stats.setMin(zeroBytes)
+                if (stats.isSetMax()) stats.setMax(zeroBytes)
             }
             assertThat(Files.size(registeredCopy)).isEqualTo(originalSize)
+            corruptLegacyCatalogStats(
+                    getIsolatedCatalog(), "add_files_required_null_count", registeredCopy.toString(), nullCount = 2L)
 
+            assertThat(splitPaths("add_files_required_null_count", "v", Domain.singleValue(BIGINT, 10L)))
+                    .containsExactly(registeredCopy.toString())
             assertThat(computeActual("SELECT v FROM $table WHERE v = BIGINT '10'").materializedRows.map {
                 it.getField(0) as Long
             }).containsExactly(10L)
@@ -895,6 +905,65 @@ private fun writeRequiredInt32Parquet(path: Path, values: List<Int>): Path {
         }
     }
     return absolute
+}
+
+internal fun writeRequiredInt64Parquet(path: Path, columnName: String = "v", values: List<Long>): Path {
+    val absolute = path.toAbsolutePath()
+    val schema = Types.buildMessage()
+            .addField(Types.required(PrimitiveTypeName.INT64).named(columnName))
+            .named("root")
+    val blockBuilder = BIGINT.createBlockBuilder(null, values.size)
+    for (v in values) {
+        BIGINT.writeLong(blockBuilder, v)
+    }
+    Files.newOutputStream(absolute).use { out ->
+        ParquetWriter(
+                out,
+                schema,
+                mapOf(listOf(columnName) to BIGINT),
+                ParquetWriterOptions.builder().build(),
+                CompressionCodec.UNCOMPRESSED,
+                "test",
+                Optional.empty(),
+                Optional.empty()).use { writer ->
+            writer.write(Page(blockBuilder.build()))
+        }
+    }
+    return absolute
+}
+
+internal fun writeRequiredInt64Parquet(path: Path, values: List<Long>): Path =
+    writeRequiredInt64Parquet(path, "v", values)
+
+internal fun corruptLegacyCatalogStats(
+        isolated: DucklakeCatalogGenerator.IsolatedCatalog,
+        tableName: String,
+        filePath: String,
+        nullCount: Long) {
+    DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { connection ->
+        connection.prepareStatement(
+                "UPDATE ducklake_file_column_stats " +
+                        "SET value_count = 0, null_count = ?, min_value = '0', max_value = '0' " +
+                        "WHERE data_file_id IN (" +
+                        "  SELECT f.data_file_id FROM ducklake_data_file f " +
+                        "  JOIN ducklake_table t ON t.table_id = f.table_id " +
+                        "  WHERE t.table_name = ? AND f.path = ? AND t.end_snapshot IS NULL AND f.end_snapshot IS NULL" +
+                        ")").use { stmt ->
+            stmt.setLong(1, nullCount)
+            stmt.setString(2, tableName)
+            stmt.setString(3, filePath)
+            assertThat(stmt.executeUpdate()).isEqualTo(1)
+        }
+        connection.prepareStatement(
+                "UPDATE ducklake_table_column_stats " +
+                        "SET contains_null = ?, min_value = '0', max_value = '0' " +
+                        "WHERE table_id IN (SELECT table_id FROM ducklake_table WHERE table_name = ? AND end_snapshot IS NULL)")
+                .use { stmt ->
+                    stmt.setBoolean(1, nullCount > 0)
+                    stmt.setString(2, tableName)
+                    stmt.executeUpdate()
+                }
+    }
 }
 
 private fun writeInt32ParquetWithBloomFilter(path: Path, values: IntRange): Path {

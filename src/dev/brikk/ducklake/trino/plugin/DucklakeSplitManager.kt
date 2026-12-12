@@ -20,6 +20,7 @@ import io.airlift.slice.Slices
 import dev.brikk.ducklake.catalog.ColumnRangePredicate
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeColumn
+import dev.brikk.ducklake.catalog.DucklakeColumnStats
 import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
@@ -257,13 +258,23 @@ class DucklakeSplitManager @Inject constructor(
 
         val storedColumns: Map<Long, DucklakeColumn> = catalog.getTableColumns(tableHandle.tableId, tableHandle.snapshotId)
                 .associateBy { it.columnId }
+        val columnStatsById: Map<Long, DucklakeColumnStats> by lazy {
+            catalog.getColumnStats(tableHandle.tableId, tableHandle.snapshotId).associateBy { it.columnId }
+        }
         val beginSnapshotByFileId: Map<Long, Long> = dataFiles.associate { it.dataFileId to it.beginSnapshot }
         val candidateFileIds: MutableSet<Long> = beginSnapshotByFileId.keys.toMutableSet()
         var pruningApplied = false
 
         // Lazy, so each range is rendered just before its catalog query, as the loop reaches it.
         val ranges = candidates.asSequence().mapNotNull { (column, span) ->
-            storedColumns[column.columnId]?.let { stored -> statsRange(column, span, stored)?.let { Triple(column, stored, it) } }
+            storedColumns[column.columnId]?.let { stored ->
+                if (hasContradictoryCatalogStats(stored, columnStatsById[stored.columnId])) {
+                    null
+                }
+                else {
+                    statsRange(column, span, stored)?.let { Triple(column, stored, it) }
+                }
+            }
         }
         for ((column, stored, range) in ranges) {
             val matchingFileIds: Set<Long> = catalog.findDataFileIdsInRange(
@@ -301,6 +312,34 @@ class DucklakeSplitManager @Inject constructor(
             return null
         }
         return domains.mapNotNull { (column, domain) -> spanOf(domain)?.let { column to it } }
+    }
+
+    /**
+     * Suppresses coordinator catalog-stats pruning on a column whose persisted catalog stats
+     * contradict the schema or indicate all-null legacy bounds (for example, legacy imports where
+     * a `NOT NULL` column recorded positive `null_count`, or where `value_count == 0` with
+     * positive `null_count` still carries spurious `[0, 0]` bounds in `ducklake_file_column_stats`;
+     * genuine all-null files have NULL bounds and are not pruned by `findDataFileIdsInRange` anyway).
+     */
+    private fun hasContradictoryCatalogStats(stored: DucklakeColumn, stats: DucklakeColumnStats?): Boolean {
+        if (stats == null) {
+            return false
+        }
+        val nullCount = stats.totalNullCount
+        val valueCount = stats.totalValueCount
+        if (nullCount != null && nullCount < 0L) {
+            return true
+        }
+        if (valueCount != null && valueCount < 0L) {
+            return true
+        }
+        if (!stored.nullsAllowed && (nullCount == null || nullCount > 0L)) {
+            return true
+        }
+        if (valueCount == 0L && (nullCount ?: 0L) > 0L) {
+            return true
+        }
+        return valueCount == 0L && (stats.minValue != null || stats.maxValue != null)
     }
 
     /** The catalog stats range for [span], or null when its bounds cannot be rendered exactly for the stored type. */

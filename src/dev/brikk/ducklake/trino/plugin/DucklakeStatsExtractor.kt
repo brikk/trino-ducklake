@@ -115,10 +115,11 @@ object DucklakeStatsExtractor {
             if (isFloatTrinoType(target.leafType) && valueCount > 0) {
                 recordNanCount(statistics, valueCount)
             }
+            if (valueCount == 0L) {
+                return
+            }
             if (!hasMinMax(columnMeta)) {
-                if (valueCount > 0) {
-                    boundsKnown = false
-                }
+                boundsKnown = false
                 return
             }
             if (hasInexactBounds(statistics)) {

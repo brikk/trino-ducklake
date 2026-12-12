@@ -514,6 +514,9 @@ class DucklakeAddFilesProcedure @Inject constructor(
                 }
                 val columns = rowGroup.columns
                     ?: malformedFooter("Malformed parquet footer in '$filePath': row group $rgIndex is missing columns")
+                if (columns.isEmpty()) {
+                    malformedFooter("Malformed parquet footer in '$filePath': row group $rgIndex has no column chunks")
+                }
                 if (columns.size != descriptors.size) {
                     malformedFooter(
                             "Malformed parquet footer in '$filePath': row group $rgIndex has ${columns.size} " +

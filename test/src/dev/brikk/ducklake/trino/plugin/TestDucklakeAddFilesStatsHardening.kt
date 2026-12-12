@@ -37,8 +37,11 @@ import org.apache.parquet.format.DictionaryPageHeader
 import org.apache.parquet.format.Encoding
 import org.apache.parquet.format.EncryptionWithColumnKey
 import org.apache.parquet.format.EncryptionWithFooterKey
+import org.apache.parquet.format.FileMetaData
 import org.apache.parquet.format.PageHeader
 import org.apache.parquet.format.PageType
+import org.apache.parquet.format.RowGroup
+import org.apache.parquet.format.SchemaElement
 import org.apache.parquet.format.Util
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.parquet.schema.Types
@@ -226,6 +229,39 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
     }
 
     @Test
+    fun rowGroupWithNoColumnChunksIsAtomicallyRejectedWhileZeroRowGroupsRemainValid() {
+        val dir = outputDir("zero_chunk_row_group")
+        val validFile = writeParquet(
+                dir.resolve("valid.parquet"),
+                "SELECT 10::INTEGER AS v UNION ALL SELECT 20::INTEGER")
+        val zeroChunksPositiveRows = writeRootOnlyParquet(dir.resolve("zero_chunks_positive_rows.parquet"), 2L)
+        val zeroChunksZeroRows = writeRootOnlyParquet(dir.resolve("zero_chunks_zero_rows.parquet"), 0L)
+        val zeroRowGroups = writeRootOnlyParquet(dir.resolve("zero_row_groups.parquet"), null)
+
+        val table = "test_schema.add_files_zero_chunk_rg"
+        computeActual("CREATE TABLE $table (v BIGINT)")
+        try {
+            val before = catalogCounts("add_files_zero_chunk_rg")
+            for (badFile in listOf(zeroChunksPositiveRows, zeroChunksZeroRows)) {
+                assertTrinoExceptionThrownBy {
+                    addFiles("add_files_zero_chunk_rg", validFile, badFile, allowMissing = true)
+                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                assertThat(catalogCounts("add_files_zero_chunk_rg")).isEqualTo(before)
+            }
+
+            addFiles("add_files_zero_chunk_rg", zeroRowGroups, validFile, allowMissing = true)
+            val after = catalogCounts("add_files_zero_chunk_rg")
+            assertThat(after.dataFileCount).isEqualTo(before.dataFileCount + 2)
+            assertThat(computeActual("SELECT v FROM $table ORDER BY v").materializedRows.map {
+                it.getField(0) as Long
+            }).containsExactly(10L, 20L)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
     fun invalidChunkOffsetsAndRangesAreAtomicallyRejectedBeforeCommit() {
         val dir = outputDir("invalid_chunk_offsets")
         val validFile = writeParquet(
@@ -380,58 +416,6 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
         finally {
             tryDropTable(table)
         }
-    }
-
-    private fun writeInt32ParquetWithBloomFilter(path: Path, values: IntRange): Path {
-        val absolute = path.toAbsolutePath()
-        val schema = Types.buildMessage()
-                .addField(Types.optional(PrimitiveTypeName.INT32).named("v"))
-                .named("root")
-        val blockBuilder = INTEGER.createBlockBuilder(null, values.count())
-        for (v in values) {
-            INTEGER.writeInt(blockBuilder, v)
-        }
-        val options = ParquetWriterOptions.builder().setBloomFilterColumns(setOf("v")).build()
-        Files.newOutputStream(absolute).use { out ->
-            ParquetWriter(
-                    out,
-                    schema,
-                    mapOf(listOf("v") to INTEGER),
-                    options,
-                    CompressionCodec.UNCOMPRESSED,
-                    "test",
-                    Optional.empty(),
-                    Optional.empty()).use { writer ->
-                writer.write(Page(blockBuilder.build()))
-            }
-        }
-        return absolute
-    }
-
-    private fun writeInt64ParquetWithBloomFilter(path: Path, values: LongRange): Path {
-        val absolute = path.toAbsolutePath()
-        val schema = Types.buildMessage()
-                .addField(Types.optional(PrimitiveTypeName.INT64).named("v"))
-                .named("root")
-        val blockBuilder = BIGINT.createBlockBuilder(null, values.count())
-        for (v in values) {
-            BIGINT.writeLong(blockBuilder, v)
-        }
-        val options = ParquetWriterOptions.builder().setBloomFilterColumns(setOf("v")).build()
-        Files.newOutputStream(absolute).use { out ->
-            ParquetWriter(
-                    out,
-                    schema,
-                    mapOf(listOf("v") to BIGINT),
-                    options,
-                    CompressionCodec.UNCOMPRESSED,
-                    "test",
-                    Optional.empty(),
-                    Optional.empty()).use { writer ->
-                writer.write(Page(blockBuilder.build()))
-            }
-        }
-        return absolute
     }
 
     @Test
@@ -597,13 +581,14 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
         return absolute
     }
 
-    private fun addFiles(tableName: String, vararg paths: Path) {
+    private fun addFiles(tableName: String, vararg paths: Path, allowMissing: Boolean = false) {
         val arrayLiteral = paths.joinToString(", ") { "'${it.toAbsolutePath()}'" }
+        val allowMissingArg = if (allowMissing) ", allow_missing => true" else ""
         computeActual(
                 "CALL ducklake.system.add_files(" +
                         "schema_name => 'test_schema', " +
                         "table_name => '$tableName', " +
-                        "files => ARRAY[$arrayLiteral])")
+                        "files => ARRAY[$arrayLiteral]$allowMissingArg)")
     }
 
     private fun storedStats(tableName: String, columnName: String): Map<String, StoredColumnStats> {
@@ -741,4 +726,76 @@ private fun writeEmptyDictionaryParquet(template: Path, target: Path): Path {
     out.write(magic)
     Files.write(target, out.toByteArray())
     return target
+}
+
+private fun writeRootOnlyParquet(target: Path, rowGroupRows: Long?): Path {
+    val root = SchemaElement("root").setNum_children(0)
+    val rowGroups = if (rowGroupRows != null) {
+        listOf(RowGroup(emptyList(), 0L, rowGroupRows))
+    }
+    else {
+        emptyList()
+    }
+    val metadata = FileMetaData(1, listOf(root), rowGroupRows ?: 0L, rowGroups)
+    val magic = "PAR1".toByteArray(Charsets.US_ASCII)
+    val footerBytes = ByteArrayOutputStream().apply { Util.writeFileMetaData(metadata, this) }.toByteArray()
+    val out = ByteArrayOutputStream()
+    out.write(magic)
+    out.write(footerBytes)
+    out.write(ByteBuffer.allocate(Int.SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN).putInt(footerBytes.size).array())
+    out.write(magic)
+    Files.write(target, out.toByteArray())
+    return target.toAbsolutePath()
+}
+
+private fun writeInt32ParquetWithBloomFilter(path: Path, values: IntRange): Path {
+    val absolute = path.toAbsolutePath()
+    val schema = Types.buildMessage()
+            .addField(Types.optional(PrimitiveTypeName.INT32).named("v"))
+            .named("root")
+    val blockBuilder = INTEGER.createBlockBuilder(null, values.count())
+    for (v in values) {
+        INTEGER.writeInt(blockBuilder, v)
+    }
+    val options = ParquetWriterOptions.builder().setBloomFilterColumns(setOf("v")).build()
+    Files.newOutputStream(absolute).use { out ->
+        ParquetWriter(
+                out,
+                schema,
+                mapOf(listOf("v") to INTEGER),
+                options,
+                CompressionCodec.UNCOMPRESSED,
+                "test",
+                Optional.empty(),
+                Optional.empty()).use { writer ->
+            writer.write(Page(blockBuilder.build()))
+        }
+    }
+    return absolute
+}
+
+private fun writeInt64ParquetWithBloomFilter(path: Path, values: LongRange): Path {
+    val absolute = path.toAbsolutePath()
+    val schema = Types.buildMessage()
+            .addField(Types.optional(PrimitiveTypeName.INT64).named("v"))
+            .named("root")
+    val blockBuilder = BIGINT.createBlockBuilder(null, values.count())
+    for (v in values) {
+        BIGINT.writeLong(blockBuilder, v)
+    }
+    val options = ParquetWriterOptions.builder().setBloomFilterColumns(setOf("v")).build()
+    Files.newOutputStream(absolute).use { out ->
+        ParquetWriter(
+                out,
+                schema,
+                mapOf(listOf("v") to BIGINT),
+                options,
+                CompressionCodec.UNCOMPRESSED,
+                "test",
+                Optional.empty(),
+                Optional.empty()).use { writer ->
+            writer.write(Page(blockBuilder.build()))
+        }
+    }
+    return absolute
 }

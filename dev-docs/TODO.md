@@ -78,8 +78,9 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
   (`DECIMAL(10,2)` unscaled `12345` imported as `DECIMAL(12,4)` gives `1.2345`).
 - [ ] RV-20c: BCE and five-digit-year temporal bounds compare lexically. Add a test; compare
   chronologically.
-- [ ] Q-06: `add_files` decodes INT32/FLOAT bounds at the widened BIGINT/DOUBLE width.
-  Recover bounds from the physical leaf, preserving counts and conservative unknowns.
+- [ ] Q-06 upgrade adoption: connector decoding, footer validation and worker guards
+  landed in 1448b0f. Adopt catalog range-pruning guard 3337069 with the next qualified
+  catalog release to protect legacy persisted contradictory per-file statistics.
 - [ ] RV-21a-c: bucket partitions hash microseconds for every timestamp precision and the
   widened signed value of unsigned types; DuckLake hashes the stored
   representation (`ducklake_murmur3.cpp`). Match per storage type and verify against DuckDB.

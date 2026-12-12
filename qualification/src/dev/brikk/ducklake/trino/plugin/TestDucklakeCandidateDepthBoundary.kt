@@ -176,6 +176,82 @@ class TestDucklakeCandidateDepthBoundary {
         }
     }
 
+    @Test
+    fun legacy10Accepts65NestedListsWithoutCandidateDepthCap() {
+        val root = Files.createTempDirectory("ducklake-legacy10-depth65-")
+        try {
+            val db = root.resolve("metadata.db")
+            val data = Files.createDirectories(root.resolve("data"))
+            DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("INSTALL ducklake; LOAD ducklake")
+                    statement.execute(
+                            "ATTACH 'ducklake:$db' AS lake (DATA_PATH '$data', DUCKLAKE_VERSION '1.0', " +
+                                    "AUTOMATIC_MIGRATION FALSE, METADATA_CATALOG 'meta')")
+                    statement.execute("CREATE TABLE lake.t65 (id BIGINT, xs INTEGER)")
+                    statement.execute("DETACH lake")
+                }
+            }
+            DriverManager.getConnection("jdbc:duckdb:$db").use { connection ->
+                connection.createStatement().use { statement ->
+                    val (tableId, beginSnapshot) = statement.executeQuery(
+                            "SELECT table_id, begin_snapshot FROM ducklake_table " +
+                                    "WHERE table_name = 't65' AND end_snapshot IS NULL").use { rs ->
+                        check(rs.next()) { "Missing table t65" }
+                        rs.getLong(1) to rs.getLong(2)
+                    }
+                    statement.execute("DELETE FROM ducklake_column WHERE table_id = $tableId AND column_name = 'xs'")
+                    val baseColumnId = tableId * 1000L
+                    for (depth in 0..65) {
+                        val columnId = baseColumnId + depth + 1L
+                        val parentSql = if (depth == 0) "NULL" else (columnId - 1L).toString()
+                        val name = if (depth == 0) "xs" else "element"
+                        val type = if (depth == 65) "int32" else "list"
+                        statement.execute(
+                                "INSERT INTO ducklake_column " +
+                                        "(column_id, begin_snapshot, end_snapshot, table_id, column_order, " +
+                                        "column_name, column_type, initial_default, default_value, nulls_allowed, parent_column) " +
+                                        "VALUES ($columnId, $beginSnapshot, NULL, $tableId, ${if (depth == 0) 1 else 0}, " +
+                                        "'$name', '$type', NULL, NULL, TRUE, $parentSql)")
+                    }
+                }
+            }
+
+            val config = DucklakeConfig()
+                    .setCatalogDatabaseUrl("jdbc:duckdb:$db")
+                    .setDataPath(data.toString())
+                    .setMaxCatalogConnections(1)
+            val converter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
+            val session = testingDucklakeSession()
+
+            JdbcDucklakeCatalog(config.toCatalogConfig()).use { jdbc ->
+                val metadata = testingDucklakeMetadata(jdbc, converter)
+                val (tableId, snapshotId) = jdbc.readSession(Supplier {
+                    val snap = jdbc.currentSnapshotId
+                    checkNotNull(jdbc.getTable("main", "t65", snap)).tableId to snap
+                })
+                val handle = DucklakeTableHandle("main", "t65", tableId, snapshotId)
+                val expectedDeepType: Type = (1..65).fold<Int, Type>(INTEGER) { acc, _ -> ArrayType(acc) }
+
+                val tableMeta = metadata.getTableMetadata(session, handle)
+                val byName = tableMeta.columns.associateBy { it.name }
+                assertThat(byName.getValue("id").type).isEqualTo(io.trino.spi.type.BigintType.BIGINT)
+                assertThat(byName.getValue("xs").type).isEqualTo(expectedDeepType)
+
+                val handles = metadata.getColumnHandles(session, handle)
+                assertThat((handles.getValue("id") as DucklakeColumnHandle).columnType)
+                        .isEqualTo(io.trino.spi.type.BigintType.BIGINT)
+                assertThat((handles.getValue("xs") as DucklakeColumnHandle).columnType)
+                        .isEqualTo(expectedDeepType)
+            }
+        }
+        finally {
+            Files.walk(root).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+    }
+
     private fun seedFinal11RenderOverflowTables(db: Path, data: Path) {
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
             connection.createStatement().use { statement ->

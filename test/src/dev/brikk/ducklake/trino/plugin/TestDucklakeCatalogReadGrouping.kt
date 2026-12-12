@@ -424,27 +424,31 @@ class TestDucklakeCatalogReadGrouping {
         assertThatThrownBy { DucklakeTableColumns.resolveTopLevelColumns(cyclic) }
                 .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
                 .hasMessageContaining("cycle")
-
-        val tooDeep = nestedLists(65)
-        assertThatThrownBy { DucklakeTableColumns.resolveTopLevelColumns(tooDeep) }
-                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
-                .hasMessageContaining("depth")
     }
 
     @Test
-    fun resolveTopLevelColumnsAccepts64NestedListsAndRejects65() {
-        val maxDepthTree = nestedLists(64)
-        val resolved = DucklakeTableColumns.resolveTopLevelColumns(maxDepthTree)
+    fun legacyTableColumnsAccepts65NestedListsAlongsideScalarColumn() {
+        val deepTree = listOf(DucklakeColumn(1000L, 1L, null, 1L, 0L, "id", "int64", false, null)) +
+                nestedLists(65)
+        val resolved = DucklakeTableColumns.resolveTopLevelColumns(deepTree)
 
-        assertThat(resolved).hasSize(1)
-        assertThat(resolved.single().columnType)
-                .isEqualTo("${"list<".repeat(64)}int32${">".repeat(64)}")
-        assertThat(typeConverter.toTrinoType(resolved.single().columnType))
-                .isEqualTo(typeConverter.toTrinoType(maxDepthTree.first(), maxDepthTree))
+        assertThat(resolved.map { it.columnName }).containsExactly("id", "xs")
+        assertThat(resolved[1].columnType).isEqualTo("${"list<".repeat(65)}int32${">".repeat(65)}")
 
-        assertThatThrownBy { DucklakeTableColumns.resolveTopLevelColumns(nestedLists(65)) }
-                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
-                .hasMessageContaining("depth")
+        val harness = CountingCatalogHarness(rawColumns = deepTree)
+        val metadata = testingDucklakeMetadata(harness.catalog, typeConverter)
+        val expectedDeepType: Type = (1..65).fold<Int, Type>(INTEGER) { acc, _ -> ArrayType(acc) }
+
+        val tableMeta = metadata.getTableMetadata(session, TABLE_HANDLE)
+        val byName = tableMeta.columns.associateBy { it.name }
+        assertThat(byName.getValue("id").type).isEqualTo(BIGINT)
+        assertThat(byName.getValue("xs").type).isEqualTo(expectedDeepType)
+
+        val handles = metadata.getColumnHandles(session, TABLE_HANDLE)
+        assertThat((handles.getValue("id") as DucklakeColumnHandle).columnType).isEqualTo(BIGINT)
+        assertThat((handles.getValue("xs") as DucklakeColumnHandle).columnType).isEqualTo(expectedDeepType)
+        assertThat(harness.getTableColumnsCalls).isZero()
+        assertThat(harness.readCallsOutsideSession).isEmpty()
     }
 
     private fun nestedLists(nestingLevels: Int): List<DucklakeColumn> =
@@ -455,7 +459,7 @@ class TestDucklakeCatalogReadGrouping {
                         1L,
                         null,
                         1L,
-                        0L,
+                        if (id == 1L) 1L else 0L,
                         if (id == 1L) "xs" else "element",
                         if (isLeaf) "int32" else "list",
                         true,
@@ -594,7 +598,8 @@ class TestDucklakeCatalogReadGrouping {
                     DucklakeDataFile(10L, 1L, 1L, null, 0L, "memory:///main/t/d.parquet", false, "parquet", 42L, 100L, 0L,
                             0L, null, null, null, null, null, null)),
             private val inlinedInfos: List<DucklakeInlinedDataInfo> = emptyList(),
-            private val inlinedChanges: List<DucklakeInlinedChangeRow> = emptyList()) {
+            private val inlinedChanges: List<DucklakeInlinedChangeRow> = emptyList(),
+            private val rawColumns: List<DucklakeColumn> = NESTED_RAW_COLUMNS) {
         private var sessionDepth = 0
         var topLevelReadSessions = 0
             private set
@@ -738,7 +743,7 @@ class TestDucklakeCatalogReadGrouping {
                         planningAllColumnsCalls++
                     }
                     if ((args[0] as Long) == 2L) listOf(DucklakeColumn(100L, 1L, null, 2L, 0L, "k", "int32", true, null))
-                    else NESTED_RAW_COLUMNS
+                    else rawColumns
                 }
                 "getColumnComments" -> {
                     recordRead(method.name)

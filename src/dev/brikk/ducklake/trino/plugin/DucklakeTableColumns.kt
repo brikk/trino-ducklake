@@ -32,7 +32,6 @@ internal data class DucklakeTableColumns(
         val topLevel: List<DucklakeColumn>,
         val all: List<DucklakeColumn>) {
     companion object {
-        private const val MAX_NESTING_DEPTH = 64
         private val COMPOSITE_BASE_TYPES = setOf("list", "map", "struct")
 
         fun load(catalog: DucklakeCatalog, tableId: Long, snapshotId: Long): DucklakeTableColumns =
@@ -56,11 +55,9 @@ internal data class DucklakeTableColumns(
                     }
             val visiting = mutableSetOf<Long>()
 
-            fun resolveType(column: DucklakeColumn, depth: Int): String {
-                if (!visiting.add(column.columnId) || depth > MAX_NESTING_DEPTH) {
-                    corrupt(
-                            "Column hierarchy cycle or excessive nesting depth at column " +
-                                    "${column.columnName} (${column.columnId})")
+            fun resolveType(column: DucklakeColumn): String {
+                if (!visiting.add(column.columnId)) {
+                    corrupt("Column hierarchy cycle at column ${column.columnName} (${column.columnId})")
                 }
                 try {
                     val children = childrenByParent[column.columnId].orEmpty()
@@ -70,11 +67,11 @@ internal data class DucklakeTableColumns(
                             if (children.size != 1) {
                                 corrupt("List column must have exactly one child column: ${column.columnName}")
                             }
-                            "list<${resolveType(children.single(), depth + 1)}>"
+                            "list<${resolveType(children.single())}>"
                         }
                         "struct" -> {
                             val fields = children.joinToString(",") { child ->
-                                "${catalogTypeFieldName(child.columnName)}:${resolveType(child, depth + 1)}"
+                                "${catalogTypeFieldName(child.columnName)}:${resolveType(child)}"
                             }
                             "struct<$fields>"
                         }
@@ -90,7 +87,7 @@ internal data class DucklakeTableColumns(
                             else {
                                 children[0] to children[1]
                             }
-                            "map<${resolveType(keyChild, depth + 1)},${resolveType(valueChild, depth + 1)}>"
+                            "map<${resolveType(keyChild)},${resolveType(valueChild)}>"
                         }
                         else -> {
                             val baseType = normalizedType.substringBefore('<')
@@ -111,7 +108,7 @@ internal data class DucklakeTableColumns(
             return allColumns
                     .filter { it.parentColumn == null }
                     .map { column ->
-                        val resolved = resolveType(column, depth = 0)
+                        val resolved = resolveType(column)
                         if (resolved == column.columnType) column else column.copy(columnType = resolved)
                     }
         }

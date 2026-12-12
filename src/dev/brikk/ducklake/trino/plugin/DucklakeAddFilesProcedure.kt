@@ -227,7 +227,8 @@ class DucklakeAddFilesProcedure @Inject constructor(
             // oversized bounds (>4/8 bytes). Validate fixed-width footer statistics atomically
             // before commit so unreadable/corrupt footers are refused cleanly.
             val thriftMetadata: org.apache.parquet.format.FileMetaData = parquetMetadata.parquetMetadata
-            validateFooterStatistics(thriftMetadata, fileMetadata.schema, filePath)
+            val dataEnd = fileSize - footerSize - POST_SCRIPT_SIZE
+            validateFooterStatistics(thriftMetadata, fileMetadata.schema, dataEnd, filePath)
 
             val stats: List<DucklakeFileColumnStats> = DucklakeStatsExtractor.extractStats(
                     thriftMetadata, result.leafStatsTargets, fileMetadata.schema)
@@ -383,8 +384,9 @@ class DucklakeAddFilesProcedure @Inject constructor(
         private fun aggregateRecordCount(thriftMetadata: org.apache.parquet.format.FileMetaData): Long =
             thriftMetadata.getNum_rows()
 
-        // Post-script size: 4-byte LE FileMetaData length + 4-byte magic. Mirrors Trino's
-        // MetadataReader.POST_SCRIPT_SIZE.
+        // Leading 4-byte "PAR1" magic and trailing 8-byte post-script (4-byte LE FileMetaData length
+        // + 4-byte magic). Mirrors Trino's MetadataReader.MAGIC / POST_SCRIPT_SIZE.
+        private const val MAGIC_SIZE: Long = 4L
         private const val POST_SCRIPT_SIZE: Int = 8
 
         /**
@@ -485,7 +487,12 @@ class DucklakeAddFilesProcedure @Inject constructor(
         private fun validateFooterStatistics(
                 thriftMetadata: org.apache.parquet.format.FileMetaData,
                 parquetSchema: org.apache.parquet.schema.MessageType,
+                dataEnd: Long,
                 filePath: String) {
+            if (dataEnd < MAGIC_SIZE) {
+                malformedFooter(
+                        "Malformed parquet footer in '$filePath': invalid data region end=$dataEnd")
+            }
             if (!thriftMetadata.isSetNum_rows() || thriftMetadata.getNum_rows() < 0) {
                 malformedFooter(
                         "Malformed parquet footer in '$filePath': invalid file num_rows=${thriftMetadata.getNum_rows()}")
@@ -526,6 +533,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     }
                     val meta = chunk.takeIf { it.isSetMeta_data() }?.meta_data
                         ?: malformedFooter("Malformed parquet footer $location: missing column chunk metadata")
+                    validateColumnChunkOffsets(chunk, meta, rowGroup.getNum_rows(), dataEnd, location)
                     validateColumnChunkStats(descriptors[colIndex], meta, location)
                 }
             }
@@ -533,6 +541,136 @@ class DucklakeAddFilesProcedure @Inject constructor(
                 malformedFooter(
                         "Malformed parquet footer in '$filePath': num_rows=${thriftMetadata.getNum_rows()} " +
                                 "does not match row-group sum $rowGroupRowsSum")
+            }
+        }
+
+        private fun validateColumnChunkOffsets(
+                chunk: org.apache.parquet.format.ColumnChunk,
+                meta: org.apache.parquet.format.ColumnMetaData,
+                rowGroupNumRows: Long,
+                dataEnd: Long,
+                location: String) {
+            if (!meta.isSetNum_values() || meta.num_values < 0) {
+                malformedFooter("Malformed parquet footer $location: invalid num_values=${meta.num_values}")
+            }
+            if (!meta.isSetTotal_uncompressed_size() || meta.total_uncompressed_size < 0) {
+                malformedFooter(
+                        "Malformed parquet footer $location: invalid total_uncompressed_size=${meta.total_uncompressed_size}")
+            }
+            if (!meta.isSetTotal_compressed_size() || meta.total_compressed_size < 0) {
+                malformedFooter(
+                        "Malformed parquet footer $location: invalid total_compressed_size=${meta.total_compressed_size}")
+            }
+            val compressedSize = meta.total_compressed_size
+            if (rowGroupNumRows > 0 && compressedSize == 0L) {
+                malformedFooter(
+                        "Malformed parquet footer $location: non-empty row group ($rowGroupNumRows rows) has zero compressed size")
+            }
+            if (!meta.isSetData_page_offset() || meta.data_page_offset < 0) {
+                malformedFooter("Malformed parquet footer $location: invalid data_page_offset=${meta.data_page_offset}")
+            }
+            val dataPageOffset = meta.data_page_offset
+            val dictPageOffset = if (meta.isSetDictionary_page_offset()) meta.dictionary_page_offset else 0L
+            if (dictPageOffset < 0) {
+                malformedFooter("Malformed parquet footer $location: invalid dictionary_page_offset=$dictPageOffset")
+            }
+            val hasChunkBytes = rowGroupNumRows > 0 || compressedSize > 0
+            if (hasChunkBytes && dataPageOffset !in MAGIC_SIZE until dataEnd) {
+                malformedFooter(
+                        "Malformed parquet footer $location: data_page_offset=$dataPageOffset out of range [$MAGIC_SIZE, $dataEnd)")
+            }
+            if (!hasChunkBytes && dataPageOffset > dataEnd) {
+                malformedFooter(
+                        "Malformed parquet footer $location: data_page_offset=$dataPageOffset exceeds data region end=$dataEnd")
+            }
+            if (dictPageOffset > 0 && dictPageOffset !in MAGIC_SIZE until dataEnd) {
+                malformedFooter(
+                        "Malformed parquet footer $location: dictionary_page_offset=$dictPageOffset out of range [$MAGIC_SIZE, $dataEnd)")
+            }
+            val startingPos = if (dictPageOffset > 0 && dictPageOffset < dataPageOffset) dictPageOffset else dataPageOffset
+            val chunkEnd = try {
+                Math.addExact(startingPos, compressedSize)
+            }
+            catch (_: ArithmeticException) {
+                malformedFooter("Malformed parquet footer $location: chunk range overflows Long")
+            }
+            if (chunkEnd > dataEnd) {
+                malformedFooter(
+                        "Malformed parquet footer $location: chunk range [$startingPos, $chunkEnd) exceeds data region end=$dataEnd")
+            }
+            if (hasChunkBytes && dataPageOffset >= chunkEnd) {
+                malformedFooter(
+                        "Malformed parquet footer $location: data_page_offset=$dataPageOffset falls outside chunk range [$startingPos, $chunkEnd)")
+            }
+            validateOptionalChunkRanges(chunk, meta, dataEnd, location)
+        }
+
+        private fun validateOptionalChunkRanges(
+                chunk: org.apache.parquet.format.ColumnChunk,
+                meta: org.apache.parquet.format.ColumnMetaData,
+                dataEnd: Long,
+                location: String) {
+            if (meta.isSetIndex_page_offset()) {
+                val offset = meta.index_page_offset
+                if (offset < 0) {
+                    malformedFooter("Malformed parquet footer $location: invalid index_page_offset=$offset")
+                }
+                if (offset > 0 && offset !in MAGIC_SIZE until dataEnd) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: index_page_offset=$offset out of range [$MAGIC_SIZE, $dataEnd)")
+                }
+            }
+            if (meta.isSetBloom_filter_length() && meta.bloom_filter_length < 0) {
+                malformedFooter(
+                        "Malformed parquet footer $location: invalid bloom_filter_length=${meta.bloom_filter_length}")
+            }
+            if (meta.isSetBloom_filter_offset()) {
+                val offset = meta.bloom_filter_offset
+                if (offset < 0) {
+                    malformedFooter("Malformed parquet footer $location: invalid bloom_filter_offset=$offset")
+                }
+                if (offset > 0) {
+                    val length = if (meta.isSetBloom_filter_length()) meta.bloom_filter_length.toLong() else 0L
+                    validateBoundedRange(offset, length, dataEnd, "bloom_filter", location)
+                }
+            }
+            if (chunk.isSetColumn_index_length() && chunk.column_index_length < 0) {
+                malformedFooter(
+                        "Malformed parquet footer $location: invalid column_index_length=${chunk.column_index_length}")
+            }
+            if (chunk.isSetColumn_index_offset()) {
+                val length = if (chunk.isSetColumn_index_length()) chunk.column_index_length.toLong() else 0L
+                validateBoundedRange(chunk.column_index_offset, length, dataEnd, "column_index", location)
+            }
+            if (chunk.isSetOffset_index_length() && chunk.offset_index_length < 0) {
+                malformedFooter(
+                        "Malformed parquet footer $location: invalid offset_index_length=${chunk.offset_index_length}")
+            }
+            if (chunk.isSetOffset_index_offset()) {
+                val length = if (chunk.isSetOffset_index_length()) chunk.offset_index_length.toLong() else 0L
+                validateBoundedRange(chunk.offset_index_offset, length, dataEnd, "offset_index", location)
+            }
+        }
+
+        private fun validateBoundedRange(
+                offset: Long,
+                length: Long,
+                dataEnd: Long,
+                label: String,
+                location: String) {
+            if (offset < MAGIC_SIZE || offset >= dataEnd) {
+                malformedFooter(
+                        "Malformed parquet footer $location: ${label}_offset=$offset out of range [$MAGIC_SIZE, $dataEnd)")
+            }
+            val rangeEnd = try {
+                Math.addExact(offset, length)
+            }
+            catch (_: ArithmeticException) {
+                malformedFooter("Malformed parquet footer $location: $label range overflows Long")
+            }
+            if (rangeEnd > dataEnd) {
+                malformedFooter(
+                        "Malformed parquet footer $location: $label range [$offset, $rangeEnd) exceeds data region end=$dataEnd")
             }
         }
 

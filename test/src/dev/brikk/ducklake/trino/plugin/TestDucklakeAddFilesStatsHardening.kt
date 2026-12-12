@@ -180,6 +180,54 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
     }
 
     @Test
+    fun invalidChunkOffsetsAndRangesAreAtomicallyRejectedBeforeCommit() {
+        val dir = outputDir("invalid_chunk_offsets")
+        val validFile = writeParquet(
+                dir.resolve("valid_pair.parquet"),
+                "SELECT 1::INTEGER AS a, 100::INTEGER AS b UNION ALL SELECT 2::INTEGER, 200::INTEGER")
+        val fileSize = Files.size(validFile)
+        val pastEof = fileSize + 1024L
+        val cases = listOf<Pair<String, (org.apache.parquet.format.FileMetaData) -> Unit>>(
+                "neg_first_data_offset" to { it.row_groups[0].columns[0].meta_data.setData_page_offset(-1L) },
+                "eof_first_data_offset" to { it.row_groups[0].columns[0].meta_data.setData_page_offset(pastEof) },
+                "footer_first_data_offset" to { it.row_groups[0].columns[0].meta_data.setData_page_offset(fileSize - 8L) },
+                "magic_first_data_offset" to { it.row_groups[0].columns[0].meta_data.setData_page_offset(0L) },
+                "neg_second_data_offset" to { it.row_groups[0].columns[1].meta_data.setData_page_offset(-5L) },
+                "neg_dict_offset" to { it.row_groups[0].columns[0].meta_data.setDictionary_page_offset(-1L) },
+                "eof_dict_offset" to { it.row_groups[0].columns[0].meta_data.setDictionary_page_offset(pastEof) },
+                "neg_compressed_size" to { it.row_groups[0].columns[0].meta_data.setTotal_compressed_size(-1L) },
+                "zero_compressed_size" to { it.row_groups[0].columns[0].meta_data.setTotal_compressed_size(0L) },
+                "overflow_chunk_end" to { it.row_groups[0].columns[0].meta_data.setTotal_compressed_size(pastEof) },
+                "max_long_chunk_end" to { it.row_groups[0].columns[0].meta_data.setTotal_compressed_size(Long.MAX_VALUE) },
+                "neg_bloom_offset" to { it.row_groups[0].columns[0].meta_data.setBloom_filter_offset(-1L) },
+                "eof_bloom_offset" to { it.row_groups[0].columns[0].meta_data.setBloom_filter_offset(pastEof) },
+                "eof_column_index" to {
+                    it.row_groups[0].columns[0].setColumn_index_offset(pastEof)
+                    it.row_groups[0].columns[0].setColumn_index_length(16)
+                },
+                "neg_offset_index" to {
+                    it.row_groups[0].columns[0].setOffset_index_offset(-1L)
+                    it.row_groups[0].columns[0].setOffset_index_length(16)
+                })
+        val badFiles = cases.map { (name, mutate) -> rewriteFooter(validFile, dir.resolve("$name.parquet"), mutate) }
+
+        val table = "test_schema.add_files_chunk_offsets"
+        computeActual("CREATE TABLE $table (a BIGINT, b BIGINT)")
+        try {
+            val before = catalogCounts("add_files_chunk_offsets")
+            for (badFile in badFiles) {
+                assertTrinoExceptionThrownBy {
+                    addFiles("add_files_chunk_offsets", validFile, badFile)
+                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                assertThat(catalogCounts("add_files_chunk_offsets")).isEqualTo(before)
+            }
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
     fun footerNumRowsMismatchWithRowGroupSumIsAtomicallyRejectedBeforeCommit() {
         val dir = outputDir("num_rows_mismatch")
         val validFile = writeParquet(

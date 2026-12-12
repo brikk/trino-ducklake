@@ -52,8 +52,8 @@ internal data class DucklakeTableColumns(
                     }
             val visiting = mutableSetOf<Long>()
 
-            fun resolveType(column: DucklakeColumn): String {
-                if (!visiting.add(column.columnId) || visiting.size > MAX_NESTING_DEPTH) {
+            fun resolveType(column: DucklakeColumn, depth: Int): String {
+                if (!visiting.add(column.columnId) || depth > MAX_NESTING_DEPTH) {
                     corrupt(
                             "Column hierarchy cycle or excessive nesting depth at column " +
                                     "${column.columnName} (${column.columnId})")
@@ -66,11 +66,11 @@ internal data class DucklakeTableColumns(
                             if (children.size != 1) {
                                 corrupt("List column must have exactly one child column: ${column.columnName}")
                             }
-                            "list<${resolveType(children.single())}>"
+                            "list<${resolveType(children.single(), depth + 1)}>"
                         }
                         "struct" -> {
                             val fields = children.joinToString(",") { child ->
-                                "${catalogTypeFieldName(child.columnName)}:${resolveType(child)}"
+                                "${catalogTypeFieldName(child.columnName)}:${resolveType(child, depth + 1)}"
                             }
                             "struct<$fields>"
                         }
@@ -86,7 +86,7 @@ internal data class DucklakeTableColumns(
                             else {
                                 children[0] to children[1]
                             }
-                            "map<${resolveType(keyChild)},${resolveType(valueChild)}>"
+                            "map<${resolveType(keyChild, depth + 1)},${resolveType(valueChild, depth + 1)}>"
                         }
                         else -> {
                             val baseType = normalizedType.substringBefore('<')
@@ -105,7 +105,7 @@ internal data class DucklakeTableColumns(
             return allColumns
                     .filter { it.parentColumn == null }
                     .map { column ->
-                        val resolved = resolveType(column)
+                        val resolved = resolveType(column, depth = 0)
                         if (resolved == column.columnType) column else column.copy(columnType = resolved)
                     }
         }

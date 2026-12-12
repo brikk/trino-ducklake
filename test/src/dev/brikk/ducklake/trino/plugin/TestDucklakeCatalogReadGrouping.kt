@@ -425,13 +425,42 @@ class TestDucklakeCatalogReadGrouping {
                 .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
                 .hasMessageContaining("cycle")
 
-        val tooDeep = (1L..66L).map { id ->
-            DucklakeColumn(id, 1L, null, 1L, 0L, "l$id", if (id == 66L) "int32" else "list", true, if (id == 1L) null else id - 1L)
-        }
+        val tooDeep = nestedLists(65)
         assertThatThrownBy { DucklakeTableColumns.resolveTopLevelColumns(tooDeep) }
                 .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
                 .hasMessageContaining("depth")
     }
+
+    @Test
+    fun resolveTopLevelColumnsAccepts64NestedListsAndRejects65() {
+        val maxDepthTree = nestedLists(64)
+        val resolved = DucklakeTableColumns.resolveTopLevelColumns(maxDepthTree)
+
+        assertThat(resolved).hasSize(1)
+        assertThat(resolved.single().columnType)
+                .isEqualTo("${"list<".repeat(64)}int32${">".repeat(64)}")
+        assertThat(typeConverter.toTrinoType(resolved.single().columnType))
+                .isEqualTo(typeConverter.toTrinoType(maxDepthTree.first(), maxDepthTree))
+
+        assertThatThrownBy { DucklakeTableColumns.resolveTopLevelColumns(nestedLists(65)) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("depth")
+    }
+
+    private fun nestedLists(nestingLevels: Int): List<DucklakeColumn> =
+            (1L..(nestingLevels + 1L)).map { id ->
+                val isLeaf = id == nestingLevels + 1L
+                DucklakeColumn(
+                        id,
+                        1L,
+                        null,
+                        1L,
+                        0L,
+                        if (id == 1L) "xs" else "element",
+                        if (isLeaf) "int32" else "list",
+                        true,
+                        if (id == 1L) null else id - 1L)
+            }
 
     @Test
     fun controlledReadsReceiveSessionQueryIdAcrossGroupedMetadataCalls() {

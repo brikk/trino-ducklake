@@ -145,22 +145,43 @@ internal class TestDucklakeCrossEngineNanStats : AbstractDucklakeCrossEngineTest
 
         val validAllNullStats = DucklakeStatsExtractor.extractStats(
                 validAllNullZeroNan, listOf(LeafStatsTarget(1L, DOUBLE, 0)), optionalDoubleSchema).single()
-        assertThat(validAllNullStats.valueCount).isEqualTo(0L)
-        assertThat(validAllNullStats.nullCount).isEqualTo(1L)
-        assertThat(validAllNullStats.containsNan).isEqualTo(!DucklakeTrinoApi.supportsParquetStatNanCount)
-        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(validAllNullZeroNan, descriptor, 0, DOUBLE))
-                .isEqualTo(DucklakeTrinoApi.supportsParquetStatNanCount)
-
         if (DucklakeTrinoApi.supportsParquetStatNanCount) {
-            val badStats = DucklakeStatsExtractor.extractStats(
-                    contradictory, listOf(LeafStatsTarget(1L, DOUBLE, 0)), optionalDoubleSchema).single()
-            assertThat(badStats.valueCount).isNull()
-            assertThat(badStats.nullCount).isNull()
-            assertThat(badStats.minValue).isNull()
-            assertThat(badStats.maxValue).isNull()
-            assertThat(badStats.containsNan).isTrue()
-            assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(contradictory, descriptor, 0, DOUBLE)).isFalse()
+            assertThat(validAllNullStats.valueCount).isEqualTo(0L)
+            assertThat(validAllNullStats.nullCount).isEqualTo(1L)
+            assertThat(validAllNullStats.containsNan).isFalse()
+            assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(validAllNullZeroNan, descriptor, 0, DOUBLE)).isTrue()
         }
+        else {
+            // Without raw footer bytes on 483 (Parquet 1.17.1), non-empty all-null float chunks cannot be
+            // verified free of contradictory nan_count > 0: mark both counts unknown and contains_nan = true.
+            assertThat(validAllNullStats.valueCount).isNull()
+            assertThat(validAllNullStats.nullCount).isNull()
+            assertThat(validAllNullStats.minValue).isNull()
+            assertThat(validAllNullStats.maxValue).isNull()
+            assertThat(validAllNullStats.containsNan).isTrue()
+            assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(validAllNullZeroNan, descriptor, 0, DOUBLE)).isFalse()
+        }
+
+        val badStats = DucklakeStatsExtractor.extractStats(
+                contradictory,
+                listOf(LeafStatsTarget(1L, DOUBLE, 0)),
+                optionalDoubleSchema,
+                footerNanCounts = listOf(listOf(1L))).single()
+        assertThat(badStats.valueCount).isNull()
+        assertThat(badStats.nullCount).isNull()
+        assertThat(badStats.minValue).isNull()
+        assertThat(badStats.maxValue).isNull()
+        assertThat(badStats.containsNan).isTrue()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(contradictory, descriptor, 0, DOUBLE)).isFalse()
+
+        val decodedAllNullStats = DucklakeStatsExtractor.extractStats(
+                validAllNullZeroNan,
+                listOf(LeafStatsTarget(1L, DOUBLE, 0)),
+                optionalDoubleSchema,
+                footerNanCounts = listOf(listOf(0L))).single()
+        assertThat(decodedAllNullStats.valueCount).isEqualTo(0L)
+        assertThat(decodedAllNullStats.nullCount).isEqualTo(1L)
+        assertThat(decodedAllNullStats.containsNan).isFalse()
     }
 
     @Test
@@ -184,44 +205,40 @@ internal class TestDucklakeCrossEngineNanStats : AbstractDucklakeCrossEngineTest
         computeActual("CREATE TABLE $table (c DOUBLE)")
         computeActual("CREATE TABLE $allNullControlTable (c DOUBLE)")
         try {
-            if (DucklakeTrinoApi.supportsParquetStatNanCount) {
-                val before = queryCatalogCounts(getIsolatedCatalog(), "nan_exceeds_non_null")
-                assertTrinoExceptionThrownBy {
-                    computeActual(
-                            "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
-                                    "table_name => 'nan_exceeds_non_null', " +
-                                    "files => ARRAY['$validNan', '$serializedContradictoryNan'])")
-                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
-                assertThat(queryCatalogCounts(getIsolatedCatalog(), "nan_exceeds_non_null")).isEqualTo(before)
+            // Both Trino 483 (raw footer field-9 decode) and Trino 484 (Parquet 1.18 Statistics.nan_count)
+            // atomically reject the contradictory fixture before commit because DuckDB's Parquet scanner
+            // trusts null_count == num_values in the footer and would silently drop the NaN row.
+            val before = queryCatalogCounts(getIsolatedCatalog(), "nan_exceeds_non_null")
+            assertTrinoExceptionThrownBy {
+                computeActual(
+                        "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                                "table_name => 'nan_exceeds_non_null', " +
+                                "files => ARRAY['$validNan', '$serializedContradictoryNan'])")
+            }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+            assertThat(queryCatalogCounts(getIsolatedCatalog(), "nan_exceeds_non_null")).isEqualTo(before)
 
-                // Register a clean NaN file (null_count = 0, nan_count = 1, no bounds), then rewrite its footer
-                // in place to null_count = 1, nan_count = 1 (identical Thrift compact varint length).
-                val registeredCopy = writeSerializedNullAndNanCountFixture(
-                        validNan, dir.resolve("registered_nan.parquet"), nullCount = 0L, nanCount = 1L)
-                computeActual(
-                        "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
-                                "table_name => 'nan_exceeds_non_null', " +
-                                "files => ARRAY['$registeredCopy'])")
-                val originalSize = Files.size(registeredCopy)
-                writeSerializedNullAndNanCountFixture(
-                        validNan, registeredCopy, nullCount = 1L, nanCount = 1L)
-                assertThat(Files.size(registeredCopy)).isEqualTo(originalSize)
-            }
-            else {
-                // Trino 483 (Parquet format 1.17.1) cannot decode Statistics.nan_count, so add_files imports
-                // the serialized 1.18+ fixture conservatively with contains_nan = true and worker pushdown
-                // suppressed so the actual NaN row is never dropped.
-                computeActual(
-                        "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
-                                "table_name => 'nan_exceeds_non_null', " +
-                                "files => ARRAY['$serializedContradictoryNan'])")
-                assertThat(containsNanPersisted("nan_exceeds_non_null")).isTrue()
-            }
+            // Register a clean NaN file (null_count = 0, nan_count = 1, no bounds), verify both Trino
+            // and DuckDB see the NaN row, then rewrite its footer in place to null_count = 1, nan_count = 1
+            // (identical Thrift compact varint length) and verify Trino worker pushdown suppression.
+            val registeredCopy = writeSerializedNullAndNanCountFixture(
+                    validNan, dir.resolve("registered_nan.parquet"), nullCount = 0L, nanCount = 1L)
+            computeActual(
+                    "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                            "table_name => 'nan_exceeds_non_null', " +
+                            "files => ARRAY['$registeredCopy'])")
+            assertThat(containsNanPersisted("nan_exceeds_non_null")).isTrue()
+            assertThat(duckdbScalarLong("SELECT count(*) FROM ducklake_db.$table WHERE c IS NOT NULL")).isEqualTo(1L)
+            assertThat(duckdbScalarLong("SELECT count(*) FROM ducklake_db.$table WHERE isnan(c)")).isEqualTo(1L)
+
+            val originalSize = Files.size(registeredCopy)
+            writeSerializedNullAndNanCountFixture(
+                    validNan, registeredCopy, nullCount = 1L, nanCount = 1L)
+            assertThat(Files.size(registeredCopy)).isEqualTo(originalSize)
 
             assertThat(scalarLong("SELECT count(*) FROM $table WHERE c IS NOT NULL")).isEqualTo(1L)
             assertThat(scalarLong("SELECT count(*) FROM $table WHERE is_nan(c)")).isEqualTo(1L)
 
-            // Normal all-null DOUBLE control remains correct on both targets.
+            // Normal all-null DOUBLE control remains accepted and accurate in both Trino and DuckDB.
             computeActual(
                     "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
                             "table_name => 'nan_all_null_control', " +
@@ -229,6 +246,9 @@ internal class TestDucklakeCrossEngineNanStats : AbstractDucklakeCrossEngineTest
             assertThat(scalarLong("SELECT count(*) FROM $allNullControlTable WHERE c IS NOT NULL")).isEqualTo(0L)
             assertThat(scalarLong("SELECT count(*) FROM $allNullControlTable WHERE is_nan(c)")).isEqualTo(0L)
             assertThat(scalarLong("SELECT count(*) FROM $allNullControlTable WHERE c IS NULL")).isEqualTo(1L)
+            assertThat(duckdbScalarLong("SELECT count(*) FROM ducklake_db.$allNullControlTable WHERE c IS NOT NULL")).isEqualTo(0L)
+            assertThat(duckdbScalarLong("SELECT count(*) FROM ducklake_db.$allNullControlTable WHERE isnan(c)")).isEqualTo(0L)
+            assertThat(duckdbScalarLong("SELECT count(*) FROM ducklake_db.$allNullControlTable WHERE c IS NULL")).isEqualTo(1L)
         }
         finally {
             tryDropTable(table)
@@ -304,6 +324,16 @@ internal class TestDucklakeCrossEngineNanStats : AbstractDucklakeCrossEngineTest
 
     private fun scalarLong(sql: String): Long =
             computeActual(sql).materializedRows[0].getField(0) as Long
+
+    private fun duckdbScalarLong(sql: String): Long =
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.executeQuery(sql).use { rs ->
+                        check(rs.next()) { "no rows from DuckDB query: $sql" }
+                        rs.getLong(1)
+                    }
+                }
+            }
 
     /** TRUE iff some active data file for `tableName` records `contains_nan = true`. */
     private fun containsNanPersisted(tableName: String): Boolean {

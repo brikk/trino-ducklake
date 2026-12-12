@@ -635,7 +635,7 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
             assertColumnStats(rangeStats.getValue(finiteRangeNoNanCount.toString()), 3L, 0L, null to null, true)
             assertColumnStats(
                     rangeStats.getValue(allNullFloat.toString()),
-                    0L, 2L, null to null, !DucklakeTrinoApi.supportsParquetStatNanCount)
+                    0L, 2L, null to null, false)
 
             val eqStats = storedStats("add_files_finite_eq_nan", "v")
             assertColumnStats(eqStats.getValue(finiteEqWithNan.toString()), 2L, 0L, null to null, true)

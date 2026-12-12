@@ -602,8 +602,13 @@ internal class TestDucklakeStatsExtractor {
         assertThat(stats[2]).isEqualTo(DucklakeFileColumnStats(3L, 36L, 6L, 1L, null, null, null))
         assertThat(stats[3]).isEqualTo(DucklakeFileColumnStats(4L, 38L, 6L, 1L, null, null, true))
         assertThat(stats[4]).isEqualTo(DucklakeFileColumnStats(5L, 40L, 6L, 1L, "-3", "9", null))
-        assertThat(stats[5]).isEqualTo(
-                DucklakeFileColumnStats(6L, 42L, 0L, 7L, null, null, !DucklakeTrinoApi.supportsParquetStatNanCount))
+        val expectedAllNullFloat = if (DucklakeTrinoApi.supportsParquetStatNanCount) {
+            DucklakeFileColumnStats(6L, 42L, 0L, 7L, null, null, false)
+        }
+        else {
+            DucklakeFileColumnStats(6L, 42L, null, null, null, null, true)
+        }
+        assertThat(stats[5]).isEqualTo(expectedAllNullFloat)
 
         // Explicit nan_count = 0 on every non-empty float RG yields containsNan = false;
         // any nan_count > 0 or missing nan_count conservatively yields containsNan = true.

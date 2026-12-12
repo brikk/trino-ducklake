@@ -210,7 +210,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     parquetReaderOptions,
                     memoryContext,
                     fileFormatDataSourceStats)
-            val (parquetMetadata: ParquetMetadata, footerSize: Long) = readFooter(dataSource)
+            val (parquetMetadata: ParquetMetadata, footerSize: Long, footerNanCounts: List<List<Long?>>?) = readFooter(dataSource)
             val fileMetadata: FileMetadata = parquetMetadata.fileMetaData
 
             val mapper = DucklakeAddFilesNameMapper(
@@ -229,10 +229,10 @@ class DucklakeAddFilesProcedure @Inject constructor(
             // before commit so unreadable/corrupt footers are refused cleanly.
             val thriftMetadata: org.apache.parquet.format.FileMetaData = parquetMetadata.parquetMetadata
             val dataEnd = fileSize - footerSize - POST_SCRIPT_SIZE
-            validateFooterStatistics(thriftMetadata, fileMetadata.schema, dataEnd, filePath)
+            validateFooterStatistics(thriftMetadata, fileMetadata.schema, dataEnd, filePath, footerNanCounts)
 
             val stats: List<DucklakeFileColumnStats> = DucklakeStatsExtractor.extractStats(
-                    thriftMetadata, result.leafStatsTargets, fileMetadata.schema)
+                    thriftMetadata, result.leafStatsTargets, fileMetadata.schema, footerNanCounts)
 
             val recordCount = aggregateRecordCount(thriftMetadata)
 
@@ -286,14 +286,21 @@ class DucklakeAddFilesProcedure @Inject constructor(
      * the single-shot prefetch wrapper (which falls through to the delegate if the footer is
      * larger than this read), saving an object-store round trip per file.
      */
+    private data class FooterReadResult(
+            val parquetMetadata: ParquetMetadata,
+            val footerSize: Long,
+            val nanCounts: List<List<Long?>>?)
+
     @Throws(IOException::class)
-    private fun readFooter(dataSource: ParquetDataSource): Pair<ParquetMetadata, Long> {
+    private fun readFooter(dataSource: ParquetDataSource): FooterReadResult {
         val tailReadSize = minOf(dataSource.estimatedSize, parquetReaderOptions.footerReadSize.toBytes())
         var footerSize = 0L
+        var prefetchedTail: io.airlift.slice.Slice? = null
         var footerSource: ParquetDataSource = dataSource
         if (tailReadSize >= POST_SCRIPT_SIZE) {
             val tail: io.airlift.slice.Slice = dataSource.readTail(tailReadSize.toInt())
             footerSize = footerLengthFromPostScript(tail)
+            prefetchedTail = tail
             footerSource = FooterPrefetchingParquetDataSource.wrapWithPrefetchedTail(dataSource, tail)
         }
 
@@ -302,7 +309,30 @@ class DucklakeAddFilesProcedure @Inject constructor(
                 parquetReaderOptions,
                 Optional.empty(),
                 Optional.empty())
-        return parquetMetadata to footerSize
+        val nanCounts = if (!DucklakeTrinoApi.supportsParquetStatNanCount && footerSize > 0) {
+            val footerBytes = extractRawFooterBytes(dataSource, prefetchedTail, footerSize)
+            DucklakeTrinoApi.readFooterNanCounts(footerBytes)
+        }
+        else {
+            null
+        }
+        return FooterReadResult(parquetMetadata, footerSize, nanCounts)
+    }
+
+    @Throws(IOException::class)
+    private fun extractRawFooterBytes(
+            dataSource: ParquetDataSource,
+            prefetchedTail: io.airlift.slice.Slice?,
+            footerSize: Long): ByteArray {
+        val totalTailNeeded = footerSize + POST_SCRIPT_SIZE
+        val tail = if (prefetchedTail != null && prefetchedTail.length().toLong() >= totalTailNeeded) {
+            prefetchedTail
+        }
+        else {
+            dataSource.readTail(Math.toIntExact(totalTailNeeded))
+        }
+        val footerLength = Math.toIntExact(footerSize)
+        return tail.getBytes(tail.length() - POST_SCRIPT_SIZE - footerLength, footerLength)
     }
 
     private fun mapColumns(
@@ -489,7 +519,8 @@ class DucklakeAddFilesProcedure @Inject constructor(
                 thriftMetadata: org.apache.parquet.format.FileMetaData,
                 parquetSchema: org.apache.parquet.schema.MessageType,
                 dataEnd: Long,
-                filePath: String) {
+                filePath: String,
+                footerNanCounts: List<List<Long?>>?) {
             if (dataEnd < MAGIC_SIZE) {
                 malformedFooter(
                         "Malformed parquet footer in '$filePath': invalid data region end=$dataEnd")
@@ -538,7 +569,8 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     val meta = chunk.takeIf { it.isSetMeta_data() }?.meta_data
                         ?: malformedFooter("Malformed parquet footer $location: missing column chunk metadata")
                     validateColumnChunkOffsets(chunk, meta, rowGroup.getNum_rows(), dataEnd, location)
-                    validateColumnChunkStats(descriptors[colIndex], meta, rowGroup.getNum_rows(), location)
+                    val decodedNanCount = footerNanCounts?.getOrNull(rgIndex)?.getOrNull(colIndex)
+                    validateColumnChunkStats(descriptors[colIndex], meta, rowGroup.getNum_rows(), decodedNanCount, location)
                 }
             }
             if (rowGroupRowsSum != thriftMetadata.getNum_rows()) {
@@ -697,6 +729,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
                 descriptor: org.apache.parquet.column.ColumnDescriptor,
                 meta: org.apache.parquet.format.ColumnMetaData,
                 rowGroupNumRows: Long,
+                decodedNanCount: Long?,
                 location: String) {
             val leaf = descriptor.primitiveType
             val actualPath = if (meta.isSetPath_in_schema()) meta.path_in_schema else null
@@ -728,7 +761,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
                         "Malformed parquet statistics $location: required column has non-zero " +
                                 "null_count=${stats.null_count}")
             }
-            val nanCount = DucklakeTrinoApi.parquetStatNanCount(stats)
+            val nanCount = DucklakeTrinoApi.parquetStatNanCount(stats) ?: decodedNanCount
             val maxNanCount = if (stats.isSetNull_count()) meta.num_values - stats.null_count else meta.num_values
             if (nanCount != null && (nanCount < 0 || nanCount > maxNanCount)) {
                 malformedFooter(

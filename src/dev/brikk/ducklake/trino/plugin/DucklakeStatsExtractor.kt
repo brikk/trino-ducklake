@@ -66,18 +66,27 @@ object DucklakeStatsExtractor {
     fun extractStats(
             fileMetaData: FileMetaData,
             leafTargets: List<LeafStatsTarget>,
-            parquetSchema: MessageType? = null): List<DucklakeFileColumnStats> {
+            parquetSchema: MessageType? = null,
+            footerNanCounts: List<List<Long?>>? = null): List<DucklakeFileColumnStats> {
         val physicalLeaves = parquetSchema?.let { primitiveLeaves(it) }.orEmpty()
+        val nanCountsDecoded = DucklakeTrinoApi.supportsParquetStatNanCount || footerNanCounts != null
         return leafTargets.map { target ->
-            val accumulator = StatsAccumulator(target, physicalLeaves.getOrNull(target.parquetColumnIndex))
-            fileMetaData.getRow_groups().orEmpty().forEach(accumulator::add)
+            val accumulator = StatsAccumulator(
+                    target,
+                    physicalLeaves.getOrNull(target.parquetColumnIndex),
+                    nanCountsDecoded)
+            fileMetaData.getRow_groups().orEmpty().forEachIndexed { rgIndex, rowGroup ->
+                val decodedNanCount = footerNanCounts?.getOrNull(rgIndex)?.getOrNull(target.parquetColumnIndex)
+                accumulator.add(rowGroup, decodedNanCount)
+            }
             accumulator.result()
         }
     }
 
     private class StatsAccumulator(
             private val target: LeafStatsTarget,
-            private val physicalLeaf: PrimitiveType?) {
+            private val physicalLeaf: PrimitiveType?,
+            private val nanCountsDecoded: Boolean) {
         private var totalCompressedSize = 0L
         private var totalValueCount = 0L
         private var totalNullCount = 0L
@@ -89,7 +98,7 @@ object DucklakeStatsExtractor {
         private var anyNanSeen = false
         private var nanCountKnown = true
 
-        fun add(rowGroup: org.apache.parquet.format.RowGroup) {
+        fun add(rowGroup: org.apache.parquet.format.RowGroup, decodedNanCount: Long? = null) {
             val columnMeta = rowGroup.columns?.getOrNull(target.parquetColumnIndex)?.meta_data
             if (columnMeta == null) {
                 countsKnown = false
@@ -110,7 +119,7 @@ object DucklakeStatsExtractor {
                 return
             }
             val valueCount = columnMeta.num_values - nullCount
-            val nanCount = DucklakeTrinoApi.parquetStatNanCount(statistics)
+            val nanCount = DucklakeTrinoApi.parquetStatNanCount(statistics) ?: decodedNanCount
             if (nanCount != null && (nanCount < 0 || nanCount > valueCount)) {
                 countsKnown = false
                 boundsKnown = false
@@ -123,10 +132,20 @@ object DucklakeStatsExtractor {
                 nanCountKnown = false
                 return
             }
+            if (!nanCountsDecoded && isAllNullNonEmptyFloatChunk(columnMeta, statistics, target.leafType)) {
+                // Parquet format 1.17.1 (Trino 483) drops Statistics.nan_count on deserialize when
+                // raw footer bytes were not scanned. Leave both counts unknown as well as
+                // contains_nan = true so neither Trino nor DuckDB prunes IS NOT NULL on a
+                // potentially contradictory zero value_count.
+                countsKnown = false
+                boundsKnown = false
+                nanCountKnown = false
+                return
+            }
             totalNullCount += nullCount
             totalValueCount += valueCount
             if (isFloatTrinoType(target.leafType) && valueCount > 0) {
-                recordNanCount(statistics, valueCount)
+                recordNanCount(nanCount, valueCount)
             }
             if (valueCount == 0L) {
                 return
@@ -142,8 +161,7 @@ object DucklakeStatsExtractor {
             mergeBounds(columnMeta, statistics.getMin_value(), statistics.getMax_value())
         }
 
-        private fun recordNanCount(statistics: org.apache.parquet.format.Statistics?, valueCount: Long) {
-            val nanCount = statistics?.let(DucklakeTrinoApi::parquetStatNanCount)
+        private fun recordNanCount(nanCount: Long?, valueCount: Long) {
             if (nanCount == null || nanCount < 0 || nanCount > valueCount) {
                 nanCountKnown = false
                 return
@@ -214,13 +232,7 @@ object DucklakeStatsExtractor {
                 return true
             }
             if (countsKnown && totalValueCount == 0L) {
-                if (totalNullCount == 0L || DucklakeTrinoApi.supportsParquetStatNanCount) {
-                    return false
-                }
-                // Parquet format 1.17.1 (Trino 483) drops Statistics.nan_count on deserialize, so a
-                // non-empty float chunk claiming null_count == num_values cannot be verified free of
-                // a contradictory nan_count > 0; persist conservative contains_nan = true.
-                return true
+                return false
             }
             return !nanCountKnown
         }
@@ -296,15 +308,14 @@ object DucklakeStatsExtractor {
         return statistics.isSetMin || statistics.isSetMax
     }
 
-    private fun isUnverifiableAllNullFloatChunk(
+    private fun isAllNullNonEmptyFloatChunk(
             columnMeta: org.apache.parquet.format.ColumnMetaData,
             statistics: org.apache.parquet.format.Statistics,
-            targetType: Type): Boolean {
-        if (DucklakeTrinoApi.supportsParquetStatNanCount || !isFloatTrinoType(targetType)) {
-            return false
-        }
-        return columnMeta.num_values > 0 && statistics.isSetNull_count && statistics.null_count == columnMeta.num_values
-    }
+            targetType: Type): Boolean =
+        isFloatTrinoType(targetType) &&
+                columnMeta.num_values > 0 &&
+                statistics.isSetNull_count &&
+                statistics.null_count == columnMeta.num_values
 
     private fun hasBloomFilterPhysicalMismatch(leaf: PrimitiveType, targetType: Type): Boolean = when (targetType) {
         is BigintType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT64
@@ -332,7 +343,8 @@ object DucklakeStatsExtractor {
         if (nanCount != null && (nanCount < 0 || nanCount > maxNanCount)) {
             return false
         }
-        if (isUnverifiableAllNullFloatChunk(columnMeta, statistics, targetType)) {
+        if (!DucklakeTrinoApi.supportsParquetStatNanCount &&
+                isAllNullNonEmptyFloatChunk(columnMeta, statistics, targetType)) {
             return false
         }
         if (statistics.isSetNull_count && statistics.null_count == columnMeta.num_values && hasAnyStatBounds(statistics)) {

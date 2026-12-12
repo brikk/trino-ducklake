@@ -76,4 +76,7 @@ internal object DucklakeTrinoApi {
 
     fun parquetStatNanCount(statistics: Statistics): Long? =
         if (statistics.isSetNan_count()) statistics.nan_count else null
+
+    @Suppress("UnusedParameter", "FunctionOnlyReturningConstant") // 483 scans raw footer bytes for field 9.
+    fun readFooterNanCounts(footerBytes: ByteArray): List<List<Long?>>? = null
 }

@@ -153,30 +153,28 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
 
             val statsByPath = storedStats("add_files_float_to_double", "v")
             assertThat(statsByPath).hasSize(8)
-            // Parquet format 1.18+ (Trino 484) exposes Statistics.nan_count, so DuckDB-written
-            // finite files with nan_count = 0 persist contains_nan = false and exact widened bounds.
-            // Parquet format 1.17 (Trino 483) lacks nan_count, so add_files conservatively persists
-            // contains_nan = true (causing ducklake-catalog to store unknown bounds so DuckDB cannot
-            // mis-prune on `<>` / `>`).
-            val nanCountReadable = DucklakeTrinoApi.supportsParquetStatNanCount
+            // Both Trino 484 (Parquet 1.18 Statistics.nan_count) and Trino 483 (raw Thrift field-9
+            // footer scan in add_files) decode DuckDB's nan_count = 0 on finite files, persisting
+            // contains_nan = false and exact widened bounds.
+            val trinoWriterEmitsNanCount = DucklakeTrinoApi.supportsParquetStatNanCount
             assertColumnStats(
                     statsByPath.getValue(negFile.toString()),
                     2L,
                     1L,
-                    if (nanCountReadable) "-3.5" to (-0.1f).toDouble().toString() else null to null,
-                    !nanCountReadable)
+                    "-3.5" to (-0.1f).toDouble().toString(),
+                    false)
             assertColumnStats(
                     statsByPath.getValue(posFile.toString()),
                     2L,
                     0L,
-                    if (nanCountReadable) 0.1f.toDouble().toString() to 1.2f.toDouble().toString() else null to null,
-                    !nanCountReadable)
+                    0.1f.toDouble().toString() to 1.2f.toDouble().toString(),
+                    false)
             assertColumnStats(
                     statsByPath.getValue(infFile.toString()),
                     2L,
                     0L,
-                    if (nanCountReadable) "-Infinity" to "Infinity" else null to null,
-                    !nanCountReadable)
+                    "-Infinity" to "Infinity",
+                    false)
             assertColumnStats(statsByPath.getValue(nanOnlyFile.toString()), 2L, 0L, null to null, true)
             // Parquet chunks containing NaN report nan_count > 0 -> contains_nan = true, unknown bounds, counts preserved.
             assertColumnStats(statsByPath.getValue(finiteAndNanFile.toString()), 2L, 0L, null to null, true)
@@ -184,22 +182,22 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
                     statsByPath.getValue(midFile.toString()),
                     2L,
                     0L,
-                    if (nanCountReadable) "2.5" to "3.5" else null to null,
-                    !nanCountReadable)
+                    "2.5" to "3.5",
+                    false)
             // Trino 484's ParquetWriter (1.18+) writes nan_count = 0 so exact bounds persist with
-            // contains_nan = false; Trino 483 (1.17) lacks nan_count so contains_nan = true.
+            // contains_nan = false; Trino 483's writer (1.17) omits nan_count so contains_nan = true.
             assertColumnStats(
                     statsByPath.getValue(trinoFiniteFile.toString()),
                     2L,
                     0L,
-                    if (nanCountReadable) "2.5" to "3.5" else null to null,
-                    !nanCountReadable)
+                    if (trinoWriterEmitsNanCount) "2.5" to "3.5" else null to null,
+                    !trinoWriterEmitsNanCount)
             assertColumnStats(
                     statsByPath.getValue(controlDoubleFile.toString()),
                     2L,
                     0L,
-                    if (nanCountReadable) "10.25" to "20.5" else null to null,
-                    !nanCountReadable)
+                    "10.25" to "20.5",
+                    false)
 
             // Unfiltered Trino scan reads all 17 rows from the widened Parquet files.
             assertThat(computeScalar("SELECT count(*) FROM $table")).isEqualTo(17L)
@@ -221,13 +219,9 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
                     "add_files_float_to_double", "v", Domain.singleValue(DOUBLE, 0.1f.toDouble()))
             assertThat(atWidenedPosPointOne)
                     .contains(posFile.toString(), infFile.toString(), nanOnlyFile.toString(), finiteAndNanFile.toString())
-            if (nanCountReadable) {
-                assertThat(atWidenedPosPointOne)
-                        .doesNotContain(
-                                negFile.toString(),
-                                midFile.toString(),
-                                trinoFiniteFile.toString(),
-                                controlDoubleFile.toString())
+                    .doesNotContain(negFile.toString(), midFile.toString(), controlDoubleFile.toString())
+            if (trinoWriterEmitsNanCount) {
+                assertThat(atWidenedPosPointOne).doesNotContain(trinoFiniteFile.toString())
             }
 
             val atMostDoublePointOne = splitPaths(
@@ -236,13 +230,9 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
                     Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(DOUBLE, 0.1)), false))
             assertThat(atMostDoublePointOne)
                     .contains(negFile.toString(), infFile.toString(), nanOnlyFile.toString(), finiteAndNanFile.toString())
-            if (nanCountReadable) {
-                assertThat(atMostDoublePointOne)
-                        .doesNotContain(
-                                posFile.toString(),
-                                midFile.toString(),
-                                trinoFiniteFile.toString(),
-                                controlDoubleFile.toString())
+                    .doesNotContain(posFile.toString(), midFile.toString(), controlDoubleFile.toString())
+            if (trinoWriterEmitsNanCount) {
+                assertThat(atMostDoublePointOne).doesNotContain(trinoFiniteFile.toString())
             }
 
             val belowNegPointOne = splitPaths(
@@ -251,13 +241,9 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
                     Domain.create(ValueSet.ofRanges(Range.lessThan(DOUBLE, -0.1)), false))
             assertThat(belowNegPointOne)
                     .contains(negFile.toString(), infFile.toString(), nanOnlyFile.toString(), finiteAndNanFile.toString())
-            if (nanCountReadable) {
-                assertThat(belowNegPointOne)
-                        .doesNotContain(
-                                posFile.toString(),
-                                midFile.toString(),
-                                trinoFiniteFile.toString(),
-                                controlDoubleFile.toString())
+                    .doesNotContain(posFile.toString(), midFile.toString(), controlDoubleFile.toString())
+            if (trinoWriterEmitsNanCount) {
+                assertThat(belowNegPointOne).doesNotContain(trinoFiniteFile.toString())
             }
 
             val belowNegTen = splitPaths(
@@ -266,14 +252,13 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
                     Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(DOUBLE, -10.0)), false))
             assertThat(belowNegTen)
                     .contains(infFile.toString(), nanOnlyFile.toString(), finiteAndNanFile.toString())
-            if (nanCountReadable) {
-                assertThat(belowNegTen)
-                        .doesNotContain(
-                                negFile.toString(),
-                                posFile.toString(),
-                                midFile.toString(),
-                                trinoFiniteFile.toString(),
-                                controlDoubleFile.toString())
+                    .doesNotContain(
+                            negFile.toString(),
+                            posFile.toString(),
+                            midFile.toString(),
+                            controlDoubleFile.toString())
+            if (trinoWriterEmitsNanCount) {
+                assertThat(belowNegTen).doesNotContain(trinoFiniteFile.toString())
             }
 
             val aboveFive = splitPaths(
@@ -286,9 +271,9 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
                             nanOnlyFile.toString(),
                             finiteAndNanFile.toString(),
                             controlDoubleFile.toString())
-            if (nanCountReadable) {
-                assertThat(aboveFive)
-                        .doesNotContain(negFile.toString(), posFile.toString(), midFile.toString(), trinoFiniteFile.toString())
+                    .doesNotContain(negFile.toString(), posFile.toString(), midFile.toString())
+            if (trinoWriterEmitsNanCount) {
+                assertThat(aboveFive).doesNotContain(trinoFiniteFile.toString())
             }
 
             val aboveDoublePointOne = splitPaths(
@@ -304,9 +289,7 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
                             midFile.toString(),
                             trinoFiniteFile.toString(),
                             controlDoubleFile.toString())
-            if (nanCountReadable) {
-                assertThat(aboveDoublePointOne).doesNotContain(negFile.toString())
-            }
+                    .doesNotContain(negFile.toString())
 
             // Cross-engine check: DuckDB SQL predicates over the same catalog stats lose zero rows.
             assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v = CAST(0.1::FLOAT AS DOUBLE)", 1L)
@@ -395,35 +378,32 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
             addFiles("add_files_multi_rg_neg_inf", floatMultiRg, doubleMultiRg, finitePositive)
 
             val statsByPath = storedStats("add_files_multi_rg_neg_inf", "v")
-            val nanCountReadable = DucklakeTrinoApi.supportsParquetStatNanCount
             for (path in listOf(floatMultiRg, doubleMultiRg)) {
                 assertColumnStats(
                         statsByPath.getValue(path.toString()),
                         4096L,
                         0L,
-                        if (nanCountReadable) "-Infinity" to "-0.5" else null to null,
-                        !nanCountReadable)
+                        "-Infinity" to "-0.5",
+                        false)
             }
 
-            // Predicate `v < -10.0` must retain both -Infinity files (and prune finitePositive on 484).
+            // Predicate `v < -10.0` must retain both -Infinity files and prune finitePositive on both targets.
             val belowNegTen = splitPaths(
                     "add_files_multi_rg_neg_inf",
                     "v",
                     Domain.create(ValueSet.ofRanges(Range.lessThan(DOUBLE, -10.0)), false))
-            assertThat(belowNegTen).contains(floatMultiRg.toString(), doubleMultiRg.toString())
-            if (nanCountReadable) {
-                assertThat(belowNegTen).doesNotContain(finitePositive.toString())
-            }
+            assertThat(belowNegTen)
+                    .contains(floatMultiRg.toString(), doubleMultiRg.toString())
+                    .doesNotContain(finitePositive.toString())
 
-            // Predicate `v <= -2.0` must also retain both -Infinity files.
+            // Predicate `v <= -2.0` must also retain both -Infinity files and prune finitePositive.
             val atMostNegTwo = splitPaths(
                     "add_files_multi_rg_neg_inf",
                     "v",
                     Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(DOUBLE, -2.0)), false))
-            assertThat(atMostNegTwo).contains(floatMultiRg.toString(), doubleMultiRg.toString())
-            if (nanCountReadable) {
-                assertThat(atMostNegTwo).doesNotContain(finitePositive.toString())
-            }
+            assertThat(atMostNegTwo)
+                    .contains(floatMultiRg.toString(), doubleMultiRg.toString())
+                    .doesNotContain(finitePositive.toString())
 
             // Filtered Trino SQL and DuckDB queries both retain -Infinity rows without throwing or losing rows.
             assertThat(computeScalar("SELECT count(*) FROM $table WHERE v < -10.0e0")).isEqualTo(2L)

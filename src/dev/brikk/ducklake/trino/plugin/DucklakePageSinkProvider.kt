@@ -72,8 +72,9 @@ class DucklakePageSinkProvider @Inject constructor(
             session: ConnectorSession,
             mergeHandle: ConnectorMergeTableHandle,
             reportMemory: (Long) -> Unit): ConnectorMergeSink {
-        requireWritesAllowed()
+        requireWritesAllowed(session)
         val ducklakeMergeHandle = mergeHandle as DucklakeMergeTableHandle
+        DucklakeSnapshotResolver.requireUnpinnedTableHandle(ducklakeMergeHandle.tableHandle)
 
         val writerOptions = ParquetWriterOptions.builder()
                 .setMaxBlockSize(parquetWriterConfig.rowGroupSize)
@@ -113,7 +114,7 @@ class DucklakePageSinkProvider @Inject constructor(
             handle: DucklakeWritableTableHandle,
             session: ConnectorSession,
             writeRowLineage: Boolean = false): DucklakePageSink {
-        requireWritesAllowed()
+        requireWritesAllowed(session)
         return DucklakePageSink(
                     handle,
                     fileSystemFactory.create(session),
@@ -125,8 +126,9 @@ class DucklakePageSinkProvider @Inject constructor(
                     writeRowLineage)
     }
 
-    private fun requireWritesAllowed() {
+    private fun requireWritesAllowed(session: ConnectorSession) {
         if (config.isEnableFinal11Reads()) throw io.trino.spi.TrinoException(
             io.trino.spi.StandardErrorCode.NOT_SUPPORTED, "Experimental final-1.1 consumer is read-only")
+        DucklakeSnapshotResolver.requireWritable(config, session)
     }
 }

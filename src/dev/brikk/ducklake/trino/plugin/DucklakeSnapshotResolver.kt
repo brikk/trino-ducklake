@@ -56,32 +56,8 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
      * property), or `null` when mutations are allowed. The internal format-1.1 transaction
      * snapshot pin ([pinCurrentSnapshot]) is deliberately distinct and is never reported here.
      */
-    fun activeUserReadPin(session: ConnectorSession): String? {
-        if (catalogDefaultSnapshotId != null) {
-            return "catalog property ducklake.default-snapshot-id=$catalogDefaultSnapshotId is set; " +
-                    "use an unpinned catalog to write"
-        }
-        if (catalogDefaultSnapshotTimestamp != null) {
-            return "catalog property ducklake.default-snapshot-timestamp=$catalogDefaultSnapshotTimestamp is set; " +
-                    "use an unpinned catalog to write"
-        }
-
-        val sessionSnapshotId = DucklakeSessionProperties.getReadSnapshotId(session)
-        val sessionSnapshotTimestamp = DucklakeSessionProperties.getReadSnapshotTimestamp(session)
-        return when {
-            sessionSnapshotId.isPresent && sessionSnapshotTimestamp.isPresent ->
-                "session properties ${DucklakeSessionProperties.READ_SNAPSHOT_ID} and " +
-                        "${DucklakeSessionProperties.READ_SNAPSHOT_TIMESTAMP} are set; reset them to write"
-            sessionSnapshotId.isPresent ->
-                "session property ${DucklakeSessionProperties.READ_SNAPSHOT_ID}=${sessionSnapshotId.asLong} is set; " +
-                        "reset ${DucklakeSessionProperties.READ_SNAPSHOT_ID} to write"
-            sessionSnapshotTimestamp.isPresent ->
-                "session property ${DucklakeSessionProperties.READ_SNAPSHOT_TIMESTAMP}=" +
-                        "${sessionSnapshotTimestamp.get()} is set; " +
-                        "reset ${DucklakeSessionProperties.READ_SNAPSHOT_TIMESTAMP} to write"
-            else -> null
-        }
-    }
+    fun activeUserReadPin(session: ConnectorSession): String? =
+            activeUserReadPin(catalogDefaultSnapshotId, catalogDefaultSnapshotTimestamp, session)
 
     fun isUserReadPinned(session: ConnectorSession): Boolean = activeUserReadPin(session) != null
 
@@ -90,9 +66,7 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
      * refuses connector mutations unconditionally, even when the pin equals the current snapshot.
      */
     fun requireWritable(session: ConnectorSession) {
-        activeUserReadPin(session)?.let { reason ->
-            throw TrinoException(NOT_SUPPORTED, "DuckLake mutations are disabled while read snapshot is pinned ($reason)")
-        }
+        requireWritable(catalogDefaultSnapshotId, catalogDefaultSnapshotTimestamp, session)
     }
 
     fun resolveSnapshotId(session: ConnectorSession): Long {
@@ -160,6 +134,64 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
         }
         catch (e: DucklakeCatalogNotInitializedException) {
             throw TrinoException(GENERIC_USER_ERROR, e.message, e)
+        }
+    }
+
+    companion object {
+        fun activeUserReadPin(
+                catalogDefaultSnapshotId: Long?,
+                catalogDefaultSnapshotTimestamp: Instant?,
+                session: ConnectorSession): String? {
+            if (catalogDefaultSnapshotId != null) {
+                return "catalog property ducklake.default-snapshot-id=$catalogDefaultSnapshotId is set; " +
+                        "use an unpinned catalog to write"
+            }
+            if (catalogDefaultSnapshotTimestamp != null) {
+                return "catalog property ducklake.default-snapshot-timestamp=$catalogDefaultSnapshotTimestamp is set; " +
+                        "use an unpinned catalog to write"
+            }
+
+            val sessionSnapshotId = DucklakeSessionProperties.getReadSnapshotId(session)
+            val sessionSnapshotTimestamp = DucklakeSessionProperties.getReadSnapshotTimestamp(session)
+            return when {
+                sessionSnapshotId.isPresent && sessionSnapshotTimestamp.isPresent ->
+                    "session properties ${DucklakeSessionProperties.READ_SNAPSHOT_ID} and " +
+                            "${DucklakeSessionProperties.READ_SNAPSHOT_TIMESTAMP} are set; reset them to write"
+                sessionSnapshotId.isPresent ->
+                    "session property ${DucklakeSessionProperties.READ_SNAPSHOT_ID}=${sessionSnapshotId.asLong} is set; " +
+                            "reset ${DucklakeSessionProperties.READ_SNAPSHOT_ID} to write"
+                sessionSnapshotTimestamp.isPresent ->
+                    "session property ${DucklakeSessionProperties.READ_SNAPSHOT_TIMESTAMP}=" +
+                            "${sessionSnapshotTimestamp.get()} is set; " +
+                            "reset ${DucklakeSessionProperties.READ_SNAPSHOT_TIMESTAMP} to write"
+                else -> null
+            }
+        }
+
+        fun requireWritable(config: DucklakeConfig, session: ConnectorSession) {
+            val defaultId = config.getDefaultSnapshotId().let { if (it.isPresent) it.asLong else null }
+            val defaultTs = config.getDefaultSnapshotTimestamp().orElse(null)
+            requireWritable(defaultId, defaultTs, session)
+        }
+
+        internal fun requireWritable(
+                catalogDefaultSnapshotId: Long?,
+                catalogDefaultSnapshotTimestamp: Instant?,
+                session: ConnectorSession) {
+            activeUserReadPin(catalogDefaultSnapshotId, catalogDefaultSnapshotTimestamp, session)?.let { reason ->
+                throw TrinoException(
+                        NOT_SUPPORTED,
+                        "DuckLake mutations are disabled while read snapshot is pinned ($reason)")
+            }
+        }
+
+        fun requireUnpinnedTableHandle(handle: DucklakeTableHandle) {
+            if (handle.snapshotPinned) {
+                throw TrinoException(
+                        NOT_SUPPORTED,
+                        "DuckLake mutations are disabled on a snapshot-pinned table handle " +
+                                "(${handle.schemaName}.${handle.tableName}@${handle.snapshotId})")
+            }
         }
     }
 }

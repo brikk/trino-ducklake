@@ -48,6 +48,7 @@ import java.time.ZonedDateTime
 @Execution(ExecutionMode.SAME_THREAD)
 class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
     private lateinit var isolatedConfig: DucklakeConfig
+    private lateinit var baseConnectorProperties: Map<String, String>
     private var catalogPinSnapshotId: Long = -1L
     private lateinit var catalogPinTimestamp: Instant
     private var catalogHeadAfterFixture: Long = -1L
@@ -55,7 +56,7 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
     @Throws(Exception::class)
     override fun createQueryRunner(): QueryRunner {
         isolatedConfig = createIsolatedCatalogConfig("historical-pin-mutations")
-        val baseProperties = DucklakeTestCatalogEnvironment.connectorProperties(isolatedConfig) +
+        baseConnectorProperties = DucklakeTestCatalogEnvironment.connectorProperties(isolatedConfig) +
                 mapOf("fs.hadoop.enabled" to "true")
 
         val defaultSession = testSessionBuilder()
@@ -65,7 +66,7 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
         val runner = DistributedQueryRunner.builder(defaultSession).build()
         try {
             runner.installPlugin(DucklakePlugin())
-            runner.createCatalog(UNPINNED_CATALOG, "ducklake", baseProperties)
+            runner.createCatalog(UNPINNED_CATALOG, "ducklake", baseConnectorProperties)
 
             // Seed dedicated fixtures for control reads, ID-pinned catalog mutations, and
             // timestamp-pinned catalog mutations so no test leaks state into another.
@@ -99,15 +100,11 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
             runner.createCatalog(
                     ID_PINNED_CATALOG,
                     "ducklake",
-                    baseProperties + mapOf("ducklake.default-snapshot-id" to catalogPinSnapshotId.toString()))
+                    baseConnectorProperties + mapOf("ducklake.default-snapshot-id" to catalogPinSnapshotId.toString()))
             runner.createCatalog(
                     TS_PINNED_CATALOG,
                     "ducklake",
-                    baseProperties + mapOf("ducklake.default-snapshot-timestamp" to catalogPinTimestamp.toString()))
-            runner.createCatalog(
-                    CURRENT_ID_PINNED_CATALOG,
-                    "ducklake",
-                    baseProperties + mapOf("ducklake.default-snapshot-id" to catalogHeadAfterFixture.toString()))
+                    baseConnectorProperties + mapOf("ducklake.default-snapshot-timestamp" to catalogPinTimestamp.toString()))
 
             return runner
         }
@@ -351,6 +348,23 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
             val sessionPinnedToCurrentId = sessionPinnedToId(headBefore)
             val sessionPinnedToCurrentTs = sessionPinnedToTimestamp(currentPoint.pinTimestamp)
 
+            // Configure catalog pins AFTER the last fixture mutation so both ID and timestamp
+            // pins genuinely resolve to the current head snapshot when mutations are attempted.
+            queryRunner.createCatalog(
+                    CURRENT_ID_PINNED_CATALOG,
+                    "ducklake",
+                    baseConnectorProperties + mapOf("ducklake.default-snapshot-id" to headBefore.toString()))
+            queryRunner.createCatalog(
+                    CURRENT_TS_PINNED_CATALOG,
+                    "ducklake",
+                    baseConnectorProperties + mapOf("ducklake.default-snapshot-timestamp" to currentPoint.pinTimestamp.toString()))
+
+            // Confirm pins are still equal to the live current snapshot immediately before refusal.
+            assertThat(currentHeadSnapshotId()).isEqualTo(headBefore)
+            assertThat(currentPoint.snapshotId).isEqualTo(headBefore)
+            assertQuery("SELECT id, label FROM $CURRENT_ID_PINNED_CATALOG.$SCHEMA.$table", "VALUES (1, 'initial')")
+            assertQuery("SELECT id, label FROM $CURRENT_TS_PINNED_CATALOG.$SCHEMA.$table", "VALUES (1, 'initial')")
+
             // Pinning to current snapshot ID or timestamp still makes the session read-only.
             assertPinRefused(sessionPinnedToCurrentId, "INSERT INTO $table VALUES (2, 'blocked_id')", READ_SNAPSHOT_ID)
             assertPinRefused(sessionPinnedToCurrentId, "CREATE SCHEMA pin_cur_schema_blocked", READ_SNAPSHOT_ID)
@@ -360,15 +374,20 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
                     READ_SNAPSHOT_ID)
             assertPinRefused(sessionPinnedToCurrentTs, "INSERT INTO $table VALUES (2, 'blocked_ts')", READ_SNAPSHOT_TIMESTAMP)
 
-            // Catalog pinned to the fixture's current snapshot is also read-only.
+            // Catalogs pinned to the exact current snapshot (ID and timestamp) are also read-only.
+            assertThat(currentHeadSnapshotId()).isEqualTo(headBefore)
             assertPinRefused(
                     session,
-                    "INSERT INTO $CURRENT_ID_PINNED_CATALOG.$SCHEMA.$CAT_ID_TABLE VALUES (77, 'blocked_cat_cur', 770)",
+                    "INSERT INTO $CURRENT_ID_PINNED_CATALOG.$SCHEMA.$table VALUES (2, 'blocked_cat_cur_id')",
                     "default-snapshot-id")
+            assertPinRefused(
+                    session,
+                    "INSERT INTO $CURRENT_TS_PINNED_CATALOG.$SCHEMA.$table VALUES (2, 'blocked_cat_cur_ts')",
+                    "default-snapshot-timestamp")
 
             assertThat(currentHeadSnapshotId()).isEqualTo(headBefore)
 
-            // Resetting the session property (unpinned session) restores normal writes.
+            // Resetting the session property (unpinned session) and using the unpinned catalog restores writes.
             computeActual(session, "INSERT INTO $table VALUES (2, 'after_reset')")
             assertQuery("SELECT id, label FROM $table ORDER BY id", "VALUES (1, 'initial'), (2, 'after_reset')")
         }
@@ -754,6 +773,7 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
         private const val ID_PINNED_CATALOG = "ducklake_id_pinned"
         private const val TS_PINNED_CATALOG = "ducklake_ts_pinned"
         private const val CURRENT_ID_PINNED_CATALOG = "ducklake_cur_id_pinned"
+        private const val CURRENT_TS_PINNED_CATALOG = "ducklake_cur_ts_pinned"
         private const val SCHEMA = "test_schema"
         private const val CAT_EMPTY_SCHEMA = "cat_pin_empty_schema"
         private const val CAT_CTRL_TABLE = "cat_pin_ctrl_table"

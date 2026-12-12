@@ -769,12 +769,7 @@ class DucklakeMetadata(
     }
 
     private fun requireUnpinnedTableHandle(handle: DucklakeTableHandle) {
-        if (handle.snapshotPinned) {
-            throw TrinoException(
-                    NOT_SUPPORTED,
-                    "DuckLake mutations are disabled on a snapshot-pinned table handle " +
-                            "(${handle.schemaName}.${handle.tableName}@${handle.snapshotId})")
-        }
+        DucklakeSnapshotResolver.requireUnpinnedTableHandle(handle)
     }
 
     companion object {

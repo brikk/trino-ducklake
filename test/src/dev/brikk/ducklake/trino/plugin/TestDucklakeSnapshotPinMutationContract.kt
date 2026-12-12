@@ -24,11 +24,25 @@ import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.READ_
 import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.READ_SNAPSHOT_TIMESTAMP
 import io.airlift.json.JsonCodec
 import io.airlift.slice.Slices.utf8Slice
+import io.trino.filesystem.TrinoFileSystem
+import io.trino.filesystem.memory.MemoryFileSystem
+import io.trino.spi.security.ConnectorIdentity
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.hive.parquet.ParquetReaderConfig
+import io.trino.plugin.hive.parquet.ParquetWriterConfig
+import io.trino.spi.NodeVersion
+import io.trino.spi.Page
+import io.trino.spi.PageIndexer
+import io.trino.spi.PageIndexerFactory
+import io.trino.spi.PageSorter
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ColumnMetadata
 import io.trino.spi.connector.ColumnPosition
+import io.trino.spi.connector.ConnectorInsertTableHandle
 import io.trino.spi.connector.ConnectorMetadata
+import io.trino.spi.connector.ConnectorOutputTableHandle
+import io.trino.spi.connector.ConnectorPageSinkId
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.connector.ConnectorTableMetadata
 import io.trino.spi.connector.ConnectorTableVersion
@@ -91,7 +105,7 @@ class TestDucklakeSnapshotPinMutationContract {
             "t",
             1L,
             listOf(columnHandle),
-            emptyList(),
+            listOf(DucklakeColumn(1L, 1L, null, 1L, 0L, "id", "int32", true, null)),
             "memory:///table",
             Optional.empty(),
             DucklakeTemporalPartitionEncoding.CALENDAR,
@@ -368,6 +382,120 @@ class TestDucklakeSnapshotPinMutationContract {
         assertThat(invoked.get()).isEqualTo(procedures.size * 2)
     }
 
+    @Test
+    fun pageSinkProviderRefusesPinnedSessionsCatalogsAndMergeTargetsBeforeFileSystemAccess() {
+        val fsCalls = AtomicInteger(0)
+        val failOnFileSystem = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem {
+                fsCalls.incrementAndGet()
+                error("Worker SPI must reject pinned writes before creating a filesystem")
+            }
+        }
+        val tx = DucklakeTransactionHandle()
+        val sinkId = ConnectorPageSinkId { 0L }
+        val outputHandle: ConnectorOutputTableHandle = writableHandle()
+        val insertHandle: ConnectorInsertTableHandle = writableHandle()
+        val unpinnedMerge = mergeHandle(unpinnedHandle)
+        val pinnedMerge = mergeHandle(pinnedHandle)
+
+        val scenarios = listOf(
+                WorkerPinScenario("session-id", DucklakeConfig(),
+                        testingDucklakeSession(mapOf(READ_SNAPSHOT_ID to 5L)), READ_SNAPSHOT_ID),
+                WorkerPinScenario("session-ts", DucklakeConfig(),
+                        testingDucklakeSession(mapOf(READ_SNAPSHOT_TIMESTAMP to snapshotTime.toString())), READ_SNAPSHOT_TIMESTAMP),
+                WorkerPinScenario("catalog-id", DucklakeConfig().setDefaultSnapshotId(5L),
+                        testingDucklakeSession(), "default-snapshot-id"),
+                WorkerPinScenario("catalog-ts", DucklakeConfig().setDefaultSnapshotTimestamp(snapshotTime.toString()),
+                        testingDucklakeSession(), "default-snapshot-timestamp"),
+                WorkerPinScenario("final-1.1", DucklakeConfig().setCatalogFormatVersion("1.1"),
+                        testingDucklakeSession(), "read-only"))
+
+        for (scenario in scenarios) {
+            val provider = newPageSinkProvider(failOnFileSystem, scenario.config)
+            assertWorkerPinRefused("${scenario.label} createPageSink(output)", scenario.expectedToken) {
+                provider.createPageSink(tx, scenario.session, outputHandle, Optional.empty(), sinkId)
+            }
+            assertWorkerPinRefused("${scenario.label} createPageSink(insert)", scenario.expectedToken) {
+                provider.createPageSink(tx, scenario.session, insertHandle, Optional.empty(), sinkId)
+            }
+            assertWorkerPinRefused("${scenario.label} createMergeSink", scenario.expectedToken) {
+                testingCreateMergeSink(provider, tx, scenario.session, unpinnedMerge, sinkId)
+            }
+        }
+
+        // Unpinned session & catalog must still reject a snapshot-pinned merge target handle before FS access.
+        val unpinnedProvider = newPageSinkProvider(failOnFileSystem, DucklakeConfig())
+        assertWorkerPinRefused("pinned merge target handle", "snapshot-pinned table handle") {
+            testingCreateMergeSink(unpinnedProvider, tx, testingDucklakeSession(), pinnedMerge, sinkId)
+        }
+
+        assertThat(fsCalls.get()).isZero()
+    }
+
+    @Test
+    fun pageSinkProviderAllowsUnpinnedOutputInsertAndMergeSinks() {
+        val fsCalls = AtomicInteger(0)
+        val memoryFs = MemoryFileSystem()
+        val countingFsFactory = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem {
+                fsCalls.incrementAndGet()
+                return memoryFs
+            }
+        }
+        val provider = newPageSinkProvider(countingFsFactory, DucklakeConfig())
+        val tx = DucklakeTransactionHandle()
+        val sinkId = ConnectorPageSinkId { 0L }
+        val unpinnedSession = testingDucklakeSession()
+        val outputHandle: ConnectorOutputTableHandle = writableHandle()
+        val insertHandle: ConnectorInsertTableHandle = writableHandle()
+        val merge = mergeHandle(unpinnedHandle)
+
+        val outputSink = provider.createPageSink(tx, unpinnedSession, outputHandle, Optional.empty(), sinkId)
+        outputSink.abort()
+        val insertSink = provider.createPageSink(tx, unpinnedSession, insertHandle, Optional.empty(), sinkId)
+        insertSink.abort()
+        val mergeSink = testingCreateMergeSink(provider, tx, unpinnedSession, merge, sinkId)
+        mergeSink.abort()
+
+        assertThat(fsCalls.get()).isGreaterThanOrEqualTo(3)
+    }
+
+    private fun assertWorkerPinRefused(label: String, expectedToken: String, action: () -> Unit) {
+        assertThatThrownBy(action)
+                .`as`("$label must throw NOT_SUPPORTED")
+                .isInstanceOf(TrinoException::class.java)
+                .satisfies({ error ->
+                    val trinoError = error as TrinoException
+                    assertThat(trinoError.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                    assertThat(trinoError.message).contains(expectedToken)
+                })
+    }
+
+    private fun newPageSinkProvider(
+            fileSystemFactory: DucklakeFileSystemFactory,
+            config: DucklakeConfig): DucklakePageSinkProvider {
+        val indexer = PageIndexerFactory {
+            object : PageIndexer {
+                override fun indexPage(page: Page): IntArray = IntArray(page.positionCount) { it }
+                override fun getMaxIndex(): Int = 1
+            }
+        }
+        val sorter = Proxy.newProxyInstance(PageSorter::class.java.classLoader, arrayOf(PageSorter::class.java)) { _, _, _ ->
+            error("unpartitioned sorter is not used")
+        } as PageSorter
+        return DucklakePageSinkProvider(
+                fileSystemFactory,
+                writeCodec,
+                deleteCodec,
+                ParquetWriterConfig(),
+                ParquetReaderConfig(),
+                FileFormatDataSourceStats(),
+                NodeVersion("test"),
+                indexer,
+                sorter,
+                config)
+    }
+
     private fun newMetadata(catalog: DucklakeCatalog, resolver: DucklakeSnapshotResolver): DucklakeMetadata =
             DucklakeMetadata(
                     catalog,
@@ -409,6 +537,12 @@ class TestDucklakeSnapshotPinMutationContract {
     private data class PinScenario(
             val label: String,
             val resolver: DucklakeSnapshotResolver,
+            val session: ConnectorSession,
+            val expectedToken: String)
+
+    private data class WorkerPinScenario(
+            val label: String,
+            val config: DucklakeConfig,
             val session: ConnectorSession,
             val expectedToken: String)
 

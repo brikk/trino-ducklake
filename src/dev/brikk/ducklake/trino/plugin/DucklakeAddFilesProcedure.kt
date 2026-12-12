@@ -486,8 +486,24 @@ class DucklakeAddFilesProcedure @Inject constructor(
                 thriftMetadata: org.apache.parquet.format.FileMetaData,
                 parquetSchema: org.apache.parquet.schema.MessageType,
                 filePath: String) {
+            if (!thriftMetadata.isSetNum_rows() || thriftMetadata.getNum_rows() < 0) {
+                malformedFooter(
+                        "Malformed parquet footer in '$filePath': invalid file num_rows=${thriftMetadata.getNum_rows()}")
+            }
             val descriptors = parquetSchema.columns
+            var rowGroupRowsSum = 0L
             for ((rgIndex, rowGroup) in thriftMetadata.getRow_groups().orEmpty().withIndex()) {
+                if (!rowGroup.isSetNum_rows() || rowGroup.getNum_rows() < 0) {
+                    malformedFooter(
+                            "Malformed parquet footer in '$filePath': row group $rgIndex has invalid " +
+                                    "num_rows=${rowGroup.getNum_rows()}")
+                }
+                rowGroupRowsSum = try {
+                    Math.addExact(rowGroupRowsSum, rowGroup.getNum_rows())
+                }
+                catch (_: ArithmeticException) {
+                    malformedFooter("Malformed parquet footer in '$filePath': row-group num_rows sum overflows Long")
+                }
                 val columns = rowGroup.columns
                     ?: malformedFooter("Malformed parquet footer in '$filePath': row group $rgIndex is missing columns")
                 if (columns.size != descriptors.size) {
@@ -501,6 +517,11 @@ class DucklakeAddFilesProcedure @Inject constructor(
                         ?: malformedFooter("Malformed parquet footer $location: missing column chunk metadata")
                     validateColumnChunkStats(descriptors[colIndex], meta, location)
                 }
+            }
+            if (rowGroupRowsSum != thriftMetadata.getNum_rows()) {
+                malformedFooter(
+                        "Malformed parquet footer in '$filePath': num_rows=${thriftMetadata.getNum_rows()} " +
+                                "does not match row-group sum $rowGroupRowsSum")
             }
         }
 

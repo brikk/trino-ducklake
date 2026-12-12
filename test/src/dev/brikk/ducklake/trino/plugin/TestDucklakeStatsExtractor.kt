@@ -628,6 +628,39 @@ internal class TestDucklakeStatsExtractor {
         assertThat(nanStats.map { it.containsNan }).containsExactly(expectedZeroNan, true, true)
     }
 
+    @Test
+    fun bloomFilterOnWidenedInt32MarksRowGroupPushdownUnsafe() {
+        val int32Leaf = Types.optional(PrimitiveTypeName.INT32).named("v")
+        val int64Leaf = Types.optional(PrimitiveTypeName.INT64).named("v")
+
+        val int32WithBloom = column(Type.INT32, intBytes(1), intBytes(50), 0L).apply {
+            meta_data.setBloom_filter_offset(128L)
+        }
+        val int32WithBloomNoStats = columnWithoutBounds(Type.INT32, null).apply {
+            meta_data.setBloom_filter_offset(128L)
+        }
+        val int32WithoutBloom = column(Type.INT32, intBytes(1), intBytes(50), 0L)
+        val int64WithBloom = column(Type.INT64, longBytes(1L), longBytes(50L), 0L).apply {
+            meta_data.setBloom_filter_offset(128L)
+        }
+
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, int32WithBloom)), int32Leaf, 0, BIGINT))
+                .isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, int32WithBloomNoStats)), int32Leaf, 0, BIGINT))
+                .isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, int32WithoutBloom)), int32Leaf, 0, BIGINT))
+                .isTrue()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, int32WithBloom)), int32Leaf, 0, INTEGER))
+                .isTrue()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, int64WithBloom)), int64Leaf, 0, BIGINT))
+                .isTrue()
+    }
+
     companion object {
         private val INT_TYPE: Type = Type.INT32
         private val BYTE_ARRAY_TYPE: Type = Type.BYTE_ARRAY

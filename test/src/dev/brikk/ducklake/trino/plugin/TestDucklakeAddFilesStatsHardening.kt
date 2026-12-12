@@ -16,6 +16,9 @@ package dev.brikk.ducklake.trino.plugin
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.trino.filesystem.cache.NoopSplitAffinityProvider
+import io.trino.parquet.writer.ParquetWriter
+import io.trino.parquet.writer.ParquetWriterOptions
+import io.trino.spi.Page
 import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
 import io.trino.spi.connector.Constraint
 import io.trino.spi.connector.DynamicFilterSnapshot
@@ -25,8 +28,12 @@ import io.trino.spi.predicate.TupleDomain
 import io.trino.spi.predicate.ValueSet
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.DoubleType.DOUBLE
+import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import io.trino.testing.connector.TestingConnectorSession.SESSION
+import org.apache.parquet.format.CompressionCodec
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
+import org.apache.parquet.schema.Types
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
@@ -35,6 +42,7 @@ import org.junit.jupiter.api.parallel.ExecutionMode
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
+import java.util.Optional
 
 /**
  * End-to-end hardening regressions for `add_files` Parquet footer statistics:
@@ -133,6 +141,125 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
         finally {
             tryDropTable(table)
         }
+    }
+
+    @Test
+    fun footerNumRowsMismatchWithRowGroupSumIsAtomicallyRejectedBeforeCommit() {
+        val dir = outputDir("num_rows_mismatch")
+        val validFile = writeParquet(
+                dir.resolve("valid_rows.parquet"),
+                "SELECT 10::INTEGER AS v UNION ALL SELECT 20::INTEGER")
+        val inflatedNumRows = rewriteFooter(validFile, dir.resolve("inflated_num_rows.parquet")) { metadata ->
+            metadata.setNum_rows(999L)
+        }
+        val zeroNumRows = rewriteFooter(validFile, dir.resolve("zero_num_rows.parquet")) { metadata ->
+            metadata.setNum_rows(0L)
+        }
+        val negativeNumRows = rewriteFooter(validFile, dir.resolve("negative_num_rows.parquet")) { metadata ->
+            metadata.setNum_rows(-1L)
+        }
+
+        val table = "test_schema.add_files_num_rows_mismatch"
+        computeActual("CREATE TABLE $table (v BIGINT)")
+        try {
+            val before = catalogCounts("add_files_num_rows_mismatch")
+            for (badFile in listOf(inflatedNumRows, zeroNumRows, negativeNumRows)) {
+                assertTrinoExceptionThrownBy {
+                    addFiles("add_files_num_rows_mismatch", validFile, badFile)
+                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                assertThat(catalogCounts("add_files_num_rows_mismatch")).isEqualTo(before)
+            }
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun int32WithBloomFilterIntoBigintDoesNotLoseRowsOnEquality() {
+        val dir = outputDir("int32_bloom_to_bigint")
+        val int32BloomFile = writeInt32ParquetWithBloomFilter(dir.resolve("int32_bloom.parquet"), 1..50)
+        val int64BloomFile = writeInt64ParquetWithBloomFilter(dir.resolve("int64_bloom.parquet"), 1001L..1050L)
+
+        assertThat(readParquetFooter(int32BloomFile).row_groups[0].columns[0].meta_data.isSetBloom_filter_offset())
+                .`as`("int32 fixture must actually carry a Parquet bloom filter")
+                .isTrue()
+        assertThat(readParquetFooter(int64BloomFile).row_groups[0].columns[0].meta_data.isSetBloom_filter_offset())
+                .`as`("int64 control fixture must actually carry a Parquet bloom filter")
+                .isTrue()
+
+        val table = "test_schema.add_files_int32_bloom"
+        computeActual("CREATE TABLE $table (v BIGINT)")
+        try {
+            addFiles("add_files_int32_bloom", int32BloomFile, int64BloomFile)
+
+            val statsByPath = storedStats("add_files_int32_bloom", "v")
+            assertColumnStats(statsByPath.getValue(int32BloomFile.toString()), 50L, 0L, "1" to "50", null)
+            assertColumnStats(statsByPath.getValue(int64BloomFile.toString()), 50L, 0L, "1001" to "1050", null)
+
+            // Equality on BIGINT against a physical INT32 Parquet bloom filter must NOT hash 8-byte
+            // longs into a 4-byte INT32 bloom filter and drop the row group.
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = BIGINT '10'")).isEqualTo(1L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = BIGINT '25'")).isEqualTo(1L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = BIGINT '42'")).isEqualTo(1L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = BIGINT '999'")).isEqualTo(0L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = BIGINT '1025'")).isEqualTo(1L)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    private fun writeInt32ParquetWithBloomFilter(path: Path, values: IntRange): Path {
+        val absolute = path.toAbsolutePath()
+        val schema = Types.buildMessage()
+                .addField(Types.optional(PrimitiveTypeName.INT32).named("v"))
+                .named("root")
+        val blockBuilder = INTEGER.createBlockBuilder(null, values.count())
+        for (v in values) {
+            INTEGER.writeInt(blockBuilder, v)
+        }
+        val options = ParquetWriterOptions.builder().setBloomFilterColumns(setOf("v")).build()
+        Files.newOutputStream(absolute).use { out ->
+            ParquetWriter(
+                    out,
+                    schema,
+                    mapOf(listOf("v") to INTEGER),
+                    options,
+                    CompressionCodec.UNCOMPRESSED,
+                    "test",
+                    Optional.empty(),
+                    Optional.empty()).use { writer ->
+                writer.write(Page(blockBuilder.build()))
+            }
+        }
+        return absolute
+    }
+
+    private fun writeInt64ParquetWithBloomFilter(path: Path, values: LongRange): Path {
+        val absolute = path.toAbsolutePath()
+        val schema = Types.buildMessage()
+                .addField(Types.optional(PrimitiveTypeName.INT64).named("v"))
+                .named("root")
+        val blockBuilder = BIGINT.createBlockBuilder(null, values.count())
+        for (v in values) {
+            BIGINT.writeLong(blockBuilder, v)
+        }
+        val options = ParquetWriterOptions.builder().setBloomFilterColumns(setOf("v")).build()
+        Files.newOutputStream(absolute).use { out ->
+            ParquetWriter(
+                    out,
+                    schema,
+                    mapOf(listOf("v") to BIGINT),
+                    options,
+                    CompressionCodec.UNCOMPRESSED,
+                    "test",
+                    Optional.empty(),
+                    Optional.empty()).use { writer ->
+                writer.write(Page(blockBuilder.build()))
+            }
+        }
+        return absolute
     }
 
     @Test

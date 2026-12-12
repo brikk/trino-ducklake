@@ -211,6 +211,8 @@ object DucklakeStatsExtractor {
      * against the Parquet row-group statistics of [leaf] at [leafIndex]. Returns `false` for:
      *  - unsafe physical-to-target widenings (`FLOAT -> DOUBLE`, where `TupleDomainParquetPredicate`
      *    casts `Float` bounds to `Double`, and unsigned integer leaves under signed domains),
+     *  - physical-width mismatches on chunks carrying a Parquet Bloom filter (e.g. `INT32 -> BIGINT`,
+     *    where `checkInBloomFilter` hashes 8-byte `BIGINT` values against a 4-byte `INT32` filter),
      *  - any row group with missing chunk metadata, invalid `null_count`, explicitly inexact bounds
      *    (`is_*_value_exact = false`), undecodable/`NaN` bounds, or inverted `min > max`.
      *
@@ -228,15 +230,28 @@ object DucklakeStatsExtractor {
         if (isUnsignedIntLeaf(leaf)) {
             return false
         }
+        val bloomWidthMismatch = hasBloomFilterPhysicalMismatch(leaf, targetType)
         val leafType = physicalType(leaf)
         val timeUnit = temporalUnit(leaf, targetType)
         for (rowGroup in fileMetaData.getRow_groups().orEmpty()) {
             val columnMeta = rowGroup.columns?.getOrNull(leafIndex)?.meta_data ?: return false
+            if (bloomWidthMismatch && columnMeta.isSetBloom_filter_offset()) {
+                return false
+            }
             if (!isRowGroupChunkStatsSafe(columnMeta, leafType, timeUnit, targetType)) {
                 return false
             }
         }
         return true
+    }
+
+    private fun hasBloomFilterPhysicalMismatch(leaf: PrimitiveType, targetType: Type): Boolean = when (targetType) {
+        is BigintType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT64
+        is DoubleType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.DOUBLE
+        is TinyintType, is SmallintType, is IntegerType ->
+            leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT32
+        is RealType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.FLOAT
+        else -> false
     }
 
     private fun isRowGroupChunkStatsSafe(

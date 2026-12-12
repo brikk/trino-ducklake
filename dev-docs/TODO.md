@@ -26,9 +26,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Values, history and transactions
 
-- [ ] Q-01 (December review): a session or catalog read pin can bind mutation planning to
-  historical state. Test evolved layouts and replaced names across DML, DDL and views;
-  preserve pinned reads without publishing stale definitions or targeting another object.
 - [ ] [A-01](REVIEW-quality-2026-12-11-astra.md): a view or column comment copies the
   entire definition before the catalog write transaction. Barrier-test concurrent replacement
   without a pin. Preserve unrelated SQL and tags or report a conflict.

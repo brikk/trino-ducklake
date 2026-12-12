@@ -206,6 +206,75 @@ object DucklakeStatsExtractor {
         }
     }
 
+    /**
+     * Whether Trino's `TupleDomainParquetPredicate` can safely evaluate [targetType] predicates
+     * against the Parquet row-group statistics of [leaf] at [leafIndex]. Returns `false` for:
+     *  - unsafe physical-to-target widenings (`FLOAT -> DOUBLE`, where `TupleDomainParquetPredicate`
+     *    casts `Float` bounds to `Double`, and unsigned integer leaves under signed domains),
+     *  - any row group with missing chunk metadata, invalid `null_count`, explicitly inexact bounds
+     *    (`is_*_value_exact = false`), undecodable/`NaN` bounds, or inverted `min > max`.
+     *
+     * Callers omit only that column from the worker Parquet predicate so Trino's residual filter
+     * evaluates the predicate on decoded rows without swallowing I/O or corrupt-page errors.
+     */
+    internal fun hasSafeRowGroupBounds(
+            fileMetaData: FileMetaData,
+            leaf: PrimitiveType,
+            leafIndex: Int,
+            targetType: Type): Boolean {
+        if (targetType is DoubleType && leaf.primitiveTypeName == PrimitiveType.PrimitiveTypeName.FLOAT) {
+            return false
+        }
+        if (isUnsignedIntLeaf(leaf)) {
+            return false
+        }
+        val leafType = physicalType(leaf)
+        val timeUnit = temporalUnit(leaf, targetType)
+        for (rowGroup in fileMetaData.getRow_groups().orEmpty()) {
+            val columnMeta = rowGroup.columns?.getOrNull(leafIndex)?.meta_data ?: return false
+            if (!isRowGroupChunkStatsSafe(columnMeta, leafType, timeUnit, targetType)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun isRowGroupChunkStatsSafe(
+            columnMeta: org.apache.parquet.format.ColumnMetaData,
+            leafType: org.apache.parquet.format.Type?,
+            timeUnit: TimeUnit?,
+            targetType: Type): Boolean {
+        if (!columnMeta.isSetStatistics) {
+            return true
+        }
+        val statistics = columnMeta.statistics
+        if (statistics.isSetNull_count && (statistics.null_count < 0 || statistics.null_count > columnMeta.num_values)) {
+            return false
+        }
+        val chunkType = if (columnMeta.isSetType) columnMeta.getType() else null
+        if (leafType != null && chunkType != null && leafType != chunkType) {
+            return false
+        }
+        val bounds = when {
+            hasMinMax(columnMeta) -> {
+                if (hasInexactBounds(statistics)) {
+                    return false
+                }
+                statistics.getMin_value() to statistics.getMax_value()
+            }
+            statistics.isSetMin && statistics.isSetMax -> statistics.getMin() to statistics.getMax()
+            else -> return true
+        }
+        if (targetType is VarbinaryType) {
+            return java.util.Arrays.compareUnsigned(bounds.first, bounds.second) <= 0
+        }
+        val physicalType = leafType ?: chunkType
+        val groupMin = convertStatValue(bounds.first, targetType, physicalType, timeUnit) ?: return false
+        val groupMax = convertStatValue(bounds.second, targetType, physicalType, timeUnit) ?: return false
+        val order = compareBounds(targetType, groupMin, groupMax)
+        return order != null && order <= 0
+    }
+
     internal fun convertStatValue(value: ByteArray?, type: Type): String? {
         return convertStatValue(value, type, null, null)
     }

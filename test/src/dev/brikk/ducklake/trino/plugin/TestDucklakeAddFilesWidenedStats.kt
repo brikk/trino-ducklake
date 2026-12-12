@@ -204,6 +204,17 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
             // Unfiltered Trino scan reads all 17 rows from the widened Parquet files.
             assertThat(computeScalar("SELECT count(*) FROM $table")).isEqualTo(17L)
 
+            // Filtered Trino SQL queries over the accepted FLOAT -> DOUBLE files must skip unsafe
+            // Float-to-Double worker row-group pushdown and return exact residual-filtered counts.
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = CAST(REAL '0.1' AS DOUBLE)")).isEqualTo(1L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v > 0.1e0 AND NOT is_nan(v)")).isEqualTo(10L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = CAST(REAL '-0.1' AS DOUBLE)")).isEqualTo(1L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v < -0.1e0")).isEqualTo(3L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = -infinity()")).isEqualTo(1L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = infinity()")).isEqualTo(1L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE is_nan(v)")).isEqualTo(3L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = 20.5e0")).isEqualTo(1L)
+
             // Catalog-stats pruning via DucklakeSplitManager (driven directly because Trino's
             // row-group predicate on promoted FLOAT -> DOUBLE is a separate known issue).
             val atWidenedPosPointOne = splitPaths(
@@ -414,7 +425,10 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
                 assertThat(atMostNegTwo).doesNotContain(finitePositive.toString())
             }
 
-            // Cross-engine DuckDB query verifies no rows are lost.
+            // Filtered Trino SQL and DuckDB queries both retain -Infinity rows without throwing or losing rows.
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v < -10.0e0")).isEqualTo(2L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v <= -2.0e0")).isEqualTo(4096L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = -2.0e0")).isEqualTo(4094L)
             assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v < -10.0::DOUBLE", 2L)
             assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v <= -2.0::DOUBLE", 4096L)
         }
@@ -600,24 +614,12 @@ internal data class FooterStatPatch(
         val nanCount: Long? = null,
         val unsetNanCount: Boolean = false)
 
-internal fun rewriteFooterStats(source: Path, destination: Path, patch: FooterStatPatch): Path {
+internal fun rewriteFooter(source: Path, destination: Path, mutate: (FileMetaData) -> Unit): Path {
     val bytes = Files.readAllBytes(source)
     val oldFooterLen = ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
     val oldFooterStart = bytes.size - 8 - oldFooterLen
     val metadata = Util.readFileMetaData(ByteArrayInputStream(bytes, oldFooterStart, oldFooterLen))
-    for (rg in metadata.row_groups) {
-        for (chunk in rg.columns) {
-            val stats = chunk.meta_data.statistics
-            stats.setMin_value(patch.minBytes)
-            stats.setMax_value(patch.maxBytes)
-            patch.minExact?.let { stats.setIs_min_value_exact(it) }
-            patch.maxExact?.let { stats.setIs_max_value_exact(it) }
-            patch.nanCount?.let { ParquetStatNanCountTestSupport.setNanCount(stats, it) }
-            if (patch.unsetNanCount) {
-                ParquetStatNanCountTestSupport.unsetNanCount(stats)
-            }
-        }
-    }
+    mutate(metadata)
     val newFooter = ByteArrayOutputStream()
     Util.writeFileMetaData(metadata, newFooter)
     val footerBytes = newFooter.toByteArray()
@@ -629,6 +631,23 @@ internal fun rewriteFooterStats(source: Path, destination: Path, patch: FooterSt
     Files.write(destination, out.toByteArray())
     return destination.toAbsolutePath()
 }
+
+internal fun rewriteFooterStats(source: Path, destination: Path, patch: FooterStatPatch): Path =
+    rewriteFooter(source, destination) { metadata ->
+        for (rg in metadata.row_groups) {
+            for (chunk in rg.columns) {
+                val stats = chunk.meta_data.statistics
+                stats.setMin_value(patch.minBytes)
+                stats.setMax_value(patch.maxBytes)
+                patch.minExact?.let { stats.setIs_min_value_exact(it) }
+                patch.maxExact?.let { stats.setIs_max_value_exact(it) }
+                patch.nanCount?.let { ParquetStatNanCountTestSupport.setNanCount(stats, it) }
+                if (patch.unsetNanCount) {
+                    ParquetStatNanCountTestSupport.unsetNanCount(stats)
+                }
+            }
+        }
+    }
 
 internal fun intBytes(v: Int): ByteArray =
     ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()

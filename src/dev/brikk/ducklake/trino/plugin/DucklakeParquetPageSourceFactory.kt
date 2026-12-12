@@ -282,7 +282,7 @@ internal class DucklakeParquetPageSourceFactory(
                 splitHasActiveDeletes(split) || columns.any { DucklakeVirtualColumns.positionalColumnKind(it) != null }
         val parquetTupleDomain: TupleDomain<ColumnDescriptor> =
                 if (requiresContiguousPositions) TupleDomain.all()
-                else toParquetTupleDomain(resolvedColumnIO, effectivePredicate)
+                else toParquetTupleDomain(parquetMetadata, resolvedColumnIO, effectivePredicate)
         val parquetPredicate: TupleDomainParquetPredicate = buildPredicate(file.schema, parquetTupleDomain, file.descriptorsByPath, UTC)
         val rowGroups: List<RowGroupInfo> = getFilteredRowGroups(
                 0,
@@ -434,6 +434,7 @@ internal class DucklakeParquetPageSourceFactory(
         }
 
         private fun toParquetTupleDomain(
+                parquetMetadata: ParquetMetadata,
                 resolvedColumnIO: Map<DucklakeColumnHandle, ColumnIO?>,
                 effectivePredicate: TupleDomain<DucklakeColumnHandle>): TupleDomain<ColumnDescriptor>
         {
@@ -445,9 +446,15 @@ internal class DucklakeParquetPageSourceFactory(
             }
             val domains: Map<DucklakeColumnHandle, Domain> = effectivePredicate.domains.orElse(null)
                     ?: return TupleDomain.all()
+            val rawMetadata = parquetMetadata.parquetMetadata
             val predicate: ImmutableMap.Builder<ColumnDescriptor, Domain> = ImmutableMap.builder()
             for ((columnHandle, domain) in domains) {
-                (resolvedColumnIO[columnHandle] as? PrimitiveColumnIO)?.columnDescriptor?.let { predicate.put(it, domain) }
+                val primitiveIO = resolvedColumnIO[columnHandle] as? PrimitiveColumnIO ?: continue
+                val descriptor = primitiveIO.columnDescriptor
+                if (DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                        rawMetadata, descriptor.primitiveType, primitiveIO.id, domain.type)) {
+                    predicate.put(descriptor, domain)
+                }
             }
             val parquetDomains: Map<ColumnDescriptor, Domain> = predicate.buildOrThrow()
             if (parquetDomains.isEmpty()) {

@@ -486,27 +486,35 @@ class DucklakeAddFilesProcedure @Inject constructor(
                 thriftMetadata: org.apache.parquet.format.FileMetaData,
                 parquetSchema: org.apache.parquet.schema.MessageType,
                 filePath: String) {
-            val leaves = DucklakeStatsExtractor.primitiveLeaves(parquetSchema)
+            val descriptors = parquetSchema.columns
             for ((rgIndex, rowGroup) in thriftMetadata.getRow_groups().orEmpty().withIndex()) {
                 val columns = rowGroup.columns
                     ?: malformedFooter("Malformed parquet footer in '$filePath': row group $rgIndex is missing columns")
-                if (columns.size != leaves.size) {
+                if (columns.size != descriptors.size) {
                     malformedFooter(
                             "Malformed parquet footer in '$filePath': row group $rgIndex has ${columns.size} " +
-                                    "columns, expected ${leaves.size}")
+                                    "columns, expected ${descriptors.size}")
                 }
                 for ((colIndex, chunk) in columns.withIndex()) {
-                    val meta = chunk.takeIf { it.isSetMeta_data() }?.meta_data ?: continue
                     val location = "in '$filePath' (row group $rgIndex column $colIndex)"
-                    validateColumnChunkStats(leaves[colIndex], meta, location)
+                    val meta = chunk.takeIf { it.isSetMeta_data() }?.meta_data
+                        ?: malformedFooter("Malformed parquet footer $location: missing column chunk metadata")
+                    validateColumnChunkStats(descriptors[colIndex], meta, location)
                 }
             }
         }
 
         private fun validateColumnChunkStats(
-                leaf: org.apache.parquet.schema.PrimitiveType,
+                descriptor: org.apache.parquet.column.ColumnDescriptor,
                 meta: org.apache.parquet.format.ColumnMetaData,
                 location: String) {
+            val leaf = descriptor.primitiveType
+            val actualPath = if (meta.isSetPath_in_schema()) meta.path_in_schema else null
+            if (!pathsMatch(descriptor.path, actualPath)) {
+                malformedFooter(
+                        "Malformed parquet footer $location: chunk path $actualPath, " +
+                                "expected ${descriptor.path.toList()}")
+            }
             val expectedPhysical = DucklakeStatsExtractor.physicalType(leaf)
             if (meta.isSetType() && expectedPhysical != null && meta.getType() != expectedPhysical) {
                 malformedFooter("Malformed parquet footer $location: chunk type ${meta.getType()}, expected $expectedPhysical")
@@ -539,6 +547,13 @@ class DucklakeAddFilesProcedure @Inject constructor(
             if (stats.isSetMax()) {
                 checkStatWidth(stats.getMax(), "max", expectedWidth, location)
             }
+        }
+
+        private fun pathsMatch(expectedPath: Array<String>, actualPath: List<String>?): Boolean {
+            if (actualPath == null || actualPath.size != expectedPath.size) {
+                return false
+            }
+            return actualPath.indices.all { actualPath[it].equals(expectedPath[it], ignoreCase = true) }
         }
 
         private fun checkStatWidth(bytes: ByteArray?, fieldName: String, expectedWidth: Int, location: String) {

@@ -106,6 +106,36 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
     }
 
     @Test
+    fun missingChunkMetadataAndSwappedPathChunksAreAtomicallyRejectedBeforeCommit() {
+        val dir = outputDir("missing_meta_and_swapped_paths")
+        val validFile = writeParquet(
+                dir.resolve("valid_pair.parquet"),
+                "SELECT 1::INTEGER AS a, 100::INTEGER AS b UNION ALL SELECT 2::INTEGER, 200::INTEGER")
+        val missingMeta = rewriteFooter(validFile, dir.resolve("missing_chunk_meta.parquet")) { metadata ->
+            metadata.row_groups[0].columns[1].unsetMeta_data()
+        }
+        val swappedPaths = rewriteFooter(validFile, dir.resolve("swapped_same_type_paths.parquet")) { metadata ->
+            val cols = metadata.row_groups[0].columns
+            metadata.row_groups[0].setColumns(listOf(cols[1], cols[0]))
+        }
+
+        val table = "test_schema.add_files_chunk_validation"
+        computeActual("CREATE TABLE $table (a BIGINT, b BIGINT)")
+        try {
+            val before = catalogCounts("add_files_chunk_validation")
+            for (badFile in listOf(missingMeta, swappedPaths)) {
+                assertTrinoExceptionThrownBy {
+                    addFiles("add_files_chunk_validation", validFile, badFile)
+                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                assertThat(catalogCounts("add_files_chunk_validation")).isEqualTo(before)
+            }
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
     fun invertedBoundsAndInexactFlagsImportWithUnknownBoundsAndRetainSplits() {
         val dir = outputDir("inverted_and_inexact")
         val baseInt32 = writeParquet(
@@ -139,6 +169,10 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
             assertThat(splitPaths("add_files_inverted_int32", "v", Domain.singleValue(BIGINT, 999L)))
                     .containsExactlyInAnyOrder(intInverted.toString(), intInexactMin.toString())
             assertThat(computeScalar("SELECT count(*) FROM $intTable")).isEqualTo(6L)
+            // Filtered Trino queries must skip invalid/inexact row-group pushdown and return exact rows.
+            assertThat(computeScalar("SELECT count(*) FROM $intTable WHERE v = BIGINT '10'")).isEqualTo(2L)
+            assertThat(computeScalar("SELECT count(*) FROM $intTable WHERE v = BIGINT '20'")).isEqualTo(2L)
+            assertThat(computeScalar("SELECT count(*) FROM $intTable WHERE v = BIGINT '15'")).isEqualTo(0L)
 
             val floatStats = storedStats("add_files_inverted_float", "v")
             for (path in listOf(floatInverted, floatInexactMax)) {
@@ -152,6 +186,9 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
             assertThat(splitPaths("add_files_inverted_float", "v", Domain.singleValue(DOUBLE, -999.0)))
                     .containsExactlyInAnyOrder(floatInverted.toString(), floatInexactMax.toString())
             assertThat(computeScalar("SELECT count(*) FROM $floatTable")).isEqualTo(6L)
+            assertThat(computeScalar("SELECT count(*) FROM $floatTable WHERE v = 1.5e0")).isEqualTo(2L)
+            assertThat(computeScalar("SELECT count(*) FROM $floatTable WHERE v = 2.5e0")).isEqualTo(2L)
+            assertThat(computeScalar("SELECT count(*) FROM $floatTable WHERE v = 9.9e0")).isEqualTo(0L)
         }
         finally {
             tryDropTable(intTable)
@@ -220,6 +257,12 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
                 assertDuckdbCount("SELECT count(*) FROM ducklake_db.$eqTable WHERE isnan(v)", 1L)
                 assertDuckdbCount("SELECT count(*) FROM ducklake_db.$eqTable WHERE v = 2.5::DOUBLE", 1L)
             }
+
+            // Filtered Trino SQL over widened FLOAT -> DOUBLE files with NaN also returns exact rows.
+            assertThat(computeScalar("SELECT count(*) FROM $rangeTable WHERE v <> 2.5e0")).isEqualTo(3L)
+            assertThat(computeScalar("SELECT count(*) FROM $eqTable WHERE v = 2.5e0")).isEqualTo(1L)
+            assertThat(computeScalar("SELECT count(*) FROM $eqTable WHERE v <> 2.5e0")).isEqualTo(1L)
+            assertThat(computeScalar("SELECT count(*) FROM $eqTable WHERE is_nan(v)")).isEqualTo(1L)
 
             // Trino catalog pruning retains both NaN-bearing files for all range predicates.
             assertThat(splitPaths(

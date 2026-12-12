@@ -574,33 +574,48 @@ class DucklakeAddFilesProcedure @Inject constructor(
             if (dictPageOffset < 0) {
                 malformedFooter("Malformed parquet footer $location: invalid dictionary_page_offset=$dictPageOffset")
             }
-            val hasChunkBytes = rowGroupNumRows > 0 || compressedSize > 0
-            if (hasChunkBytes && dataPageOffset !in MAGIC_SIZE until dataEnd) {
-                malformedFooter(
-                        "Malformed parquet footer $location: data_page_offset=$dataPageOffset out of range [$MAGIC_SIZE, $dataEnd)")
-            }
-            if (!hasChunkBytes && dataPageOffset > dataEnd) {
-                malformedFooter(
-                        "Malformed parquet footer $location: data_page_offset=$dataPageOffset exceeds data region end=$dataEnd")
-            }
             if (dictPageOffset > 0 && dictPageOffset !in MAGIC_SIZE until dataEnd) {
                 malformedFooter(
                         "Malformed parquet footer $location: dictionary_page_offset=$dictPageOffset out of range [$MAGIC_SIZE, $dataEnd)")
             }
-            val startingPos = if (dictPageOffset > 0 && dictPageOffset < dataPageOffset) dictPageOffset else dataPageOffset
-            val chunkEnd = try {
-                Math.addExact(startingPos, compressedSize)
+            val isEmptyChunk = rowGroupNumRows == 0L && meta.num_values == 0L
+            if (isEmptyChunk && dataPageOffset == 0L) {
+                // PyArrow writes 0-row / 0-value dictionary-encoded chunks with data_page_offset = 0,
+                // dictionary_page_offset >= 4, and total_compressed_size covering the dictionary page.
+                if (dictPageOffset > 0L) {
+                    validateBoundedRange(dictPageOffset, compressedSize, dataEnd, "dictionary_page", location)
+                }
+                else if (compressedSize > 0L) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: empty chunk has $compressedSize bytes " +
+                                    "with zero data_page_offset and dictionary_page_offset")
+                }
             }
-            catch (_: ArithmeticException) {
-                malformedFooter("Malformed parquet footer $location: chunk range overflows Long")
-            }
-            if (chunkEnd > dataEnd) {
-                malformedFooter(
-                        "Malformed parquet footer $location: chunk range [$startingPos, $chunkEnd) exceeds data region end=$dataEnd")
-            }
-            if (hasChunkBytes && dataPageOffset >= chunkEnd) {
-                malformedFooter(
-                        "Malformed parquet footer $location: data_page_offset=$dataPageOffset falls outside chunk range [$startingPos, $chunkEnd)")
+            else {
+                val hasChunkBytes = !isEmptyChunk || compressedSize > 0L
+                if (hasChunkBytes && dataPageOffset !in MAGIC_SIZE until dataEnd) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: data_page_offset=$dataPageOffset out of range [$MAGIC_SIZE, $dataEnd)")
+                }
+                if (!hasChunkBytes && dataPageOffset > dataEnd) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: data_page_offset=$dataPageOffset exceeds data region end=$dataEnd")
+                }
+                val startingPos = if (dictPageOffset > 0 && dictPageOffset < dataPageOffset) dictPageOffset else dataPageOffset
+                val chunkEnd = try {
+                    Math.addExact(startingPos, compressedSize)
+                }
+                catch (_: ArithmeticException) {
+                    malformedFooter("Malformed parquet footer $location: chunk range overflows Long")
+                }
+                if (chunkEnd > dataEnd) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: chunk range [$startingPos, $chunkEnd) exceeds data region end=$dataEnd")
+                }
+                if (hasChunkBytes && dataPageOffset >= chunkEnd) {
+                    malformedFooter(
+                            "Malformed parquet footer $location: data_page_offset=$dataPageOffset falls outside chunk range [$startingPos, $chunkEnd)")
+                }
             }
             validateOptionalChunkRanges(chunk, meta, dataEnd, location)
         }

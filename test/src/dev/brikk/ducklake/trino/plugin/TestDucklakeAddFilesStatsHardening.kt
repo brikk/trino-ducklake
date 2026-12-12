@@ -33,8 +33,13 @@ import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThro
 import io.trino.testing.connector.TestingConnectorSession.SESSION
 import org.apache.parquet.format.ColumnCryptoMetaData
 import org.apache.parquet.format.CompressionCodec
+import org.apache.parquet.format.DictionaryPageHeader
+import org.apache.parquet.format.Encoding
 import org.apache.parquet.format.EncryptionWithColumnKey
 import org.apache.parquet.format.EncryptionWithFooterKey
+import org.apache.parquet.format.PageHeader
+import org.apache.parquet.format.PageType
+import org.apache.parquet.format.Util
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.parquet.schema.Types
 import org.assertj.core.api.Assertions.assertThat
@@ -42,6 +47,9 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
@@ -221,6 +229,48 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
                 }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
                 assertThat(catalogCounts("add_files_chunk_offsets")).isEqualTo(before)
             }
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun emptyDictionaryEncodedFileImportsAlongsidePopulatedFileAndRejectsInvalidDictRange() {
+        val dir = outputDir("empty_dict_file")
+        val populated = writeParquet(
+                dir.resolve("populated.parquet"),
+                "SELECT 1::INTEGER AS a, 100::INTEGER AS b UNION ALL SELECT 2::INTEGER, 200::INTEGER")
+        val emptyDict = writeEmptyDictionaryParquet(populated, dir.resolve("empty_dict.parquet"))
+        val badDictEnd = rewriteFooter(emptyDict, dir.resolve("empty_dict_overflow.parquet")) { metadata ->
+            metadata.row_groups[0].columns[0].meta_data.setTotal_compressed_size(10_000L)
+        }
+        val badZeroBothOffsets = rewriteFooter(emptyDict, dir.resolve("empty_zero_offsets_nonzero_size.parquet")) { metadata ->
+            metadata.row_groups[0].columns[0].meta_data.setDictionary_page_offset(0L)
+        }
+        val badNonEmptyZeroDataOffset = rewriteFooter(emptyDict, dir.resolve("nonempty_zero_data_offset.parquet")) { metadata ->
+            metadata.setNum_rows(1L)
+            metadata.row_groups[0].setNum_rows(1L)
+            metadata.row_groups[0].columns[0].meta_data.setNum_values(1L)
+        }
+
+        val table = "test_schema.add_files_empty_dict"
+        computeActual("CREATE TABLE $table (a BIGINT, b BIGINT)")
+        try {
+            val before = catalogCounts("add_files_empty_dict")
+            for (badFile in listOf(badDictEnd, badZeroBothOffsets, badNonEmptyZeroDataOffset)) {
+                assertTrinoExceptionThrownBy {
+                    addFiles("add_files_empty_dict", populated, badFile)
+                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                assertThat(catalogCounts("add_files_empty_dict")).isEqualTo(before)
+            }
+
+            addFiles("add_files_empty_dict", emptyDict, populated)
+            val after = catalogCounts("add_files_empty_dict")
+            assertThat(after.dataFileCount).isEqualTo(before.dataFileCount + 2)
+            assertThat(computeActual("SELECT a, b FROM $table ORDER BY a").materializedRows.map {
+                it.getField(0) as Long to it.getField(1) as Long
+            }).containsExactly(1L to 100L, 2L to 200L)
         }
         finally {
             tryDropTable(table)
@@ -616,4 +666,41 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
             }
         }
     }
+}
+
+private fun writeEmptyDictionaryParquet(template: Path, target: Path): Path {
+    val metadata = readParquetFooter(template)
+    val pageBytes = ByteArrayOutputStream().apply {
+        Util.writePageHeader(
+                PageHeader(PageType.DICTIONARY_PAGE, 0, 0)
+                        .setDictionary_page_header(DictionaryPageHeader(0, Encoding.PLAIN)),
+                this)
+    }.toByteArray()
+    val magic = "PAR1".toByteArray(Charsets.US_ASCII)
+    val out = ByteArrayOutputStream()
+    out.write(magic)
+    val rowGroup = metadata.row_groups[0]
+    for (chunk in rowGroup.columns) {
+        val dictOffset = out.size().toLong()
+        out.write(pageBytes)
+        chunk.setFile_offset(0L)
+        chunk.meta_data
+                .setCodec(CompressionCodec.UNCOMPRESSED)
+                .setNum_values(0L)
+                .setData_page_offset(0L)
+                .setDictionary_page_offset(dictOffset)
+                .setTotal_compressed_size(pageBytes.size.toLong())
+                .setTotal_uncompressed_size(pageBytes.size.toLong())
+                .setEncodings(listOf(Encoding.PLAIN, Encoding.RLE, Encoding.RLE_DICTIONARY))
+                .unsetStatistics()
+    }
+    rowGroup.setNum_rows(0L)
+    rowGroup.setTotal_byte_size(pageBytes.size.toLong() * rowGroup.columns.size)
+    metadata.setNum_rows(0L)
+    val footerBytes = ByteArrayOutputStream().apply { Util.writeFileMetaData(metadata, this) }.toByteArray()
+    out.write(footerBytes)
+    out.write(ByteBuffer.allocate(Int.SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN).putInt(footerBytes.size).array())
+    out.write(magic)
+    Files.write(target, out.toByteArray())
+    return target
 }

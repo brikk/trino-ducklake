@@ -116,20 +116,21 @@ class DucklakeAddFilesProcedure @Inject constructor(
         val schemaArg = requireArg(schemaName, "schema_name")
         val tableArg = requireArg(tableName, "table_name")
         val filePaths = extractStringArray(requireFiles(fileList, fileFormat))
-        val snapshotId = catalog.currentSnapshotId
-        val tableId = resolveTable(catalog, schemaArg, tableArg, snapshotId).second.tableId
+        val target = catalog.queryReadSession(session.queryId) {
+            val snapshotId = catalog.currentSnapshotId
+            val tableId = resolveTable(catalog, schemaArg, tableArg, snapshotId).second.tableId
 
-        // getTableColumns returns top-level columns with type strings already resolved
-        // ("struct(j integer, i integer)" rather than the catalog row's literal "struct"),
-        // which the DucklakeTypeConverter expects. getAllColumnsWithParentage is the flat
-        // tree the name mapper needs for descending into children of nested types.
-        val allColumns: List<DucklakeColumn> = catalog.getAllColumnsWithParentage(tableId, snapshotId)
-        val topLevelColumns: List<DucklakeColumn> = catalog.getTableColumns(tableId, snapshotId)
+            // Single column-tree read: topLevel has composite types resolved ("struct<...>") for
+            // callers expecting resolved signatures, while all keeps the unmodified parent/child
+            // tree needed for tree-based type conversion and nested name mapping.
+            val columns = DucklakeTableColumns.load(catalog, tableId, snapshotId)
 
-        val partitionSpecs: List<DucklakePartitionSpec> = catalog.getPartitionSpecs(tableId, snapshotId)
-        val activePartitionSpec: Optional<DucklakePartitionSpec> = activePartitionSpecOf(partitionSpecs)
+            val partitionSpecs: List<DucklakePartitionSpec> = catalog.getPartitionSpecs(tableId, snapshotId)
+            val activePartitionSpec: Optional<DucklakePartitionSpec> = activePartitionSpecOf(partitionSpecs)
 
-        activePartitionSpec.ifPresent { spec -> requireIdentityTransforms(spec, schemaArg, tableArg) }
+            activePartitionSpec.ifPresent { spec -> requireIdentityTransforms(spec, schemaArg, tableArg) }
+            AddFilesTarget(tableId, columns.all, columns.topLevel, activePartitionSpec)
+        }
 
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
 
@@ -149,16 +150,22 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     filePath,
                     schemaArg,
                     tableArg,
-                    allColumns,
-                    topLevelColumns,
-                    activePartitionSpec,
+                    target.allColumns,
+                    target.topLevelColumns,
+                    target.activePartitionSpec,
                     allowMissing,
                     ignoreExtraColumns,
                     hivePartitioning))
         }
 
-        translatingConflicts { catalog.commitAddFiles(tableId, fragments) }
+        translatingConflicts { catalog.commitAddFiles(target.tableId, fragments) }
     }
+
+    private data class AddFilesTarget(
+            val tableId: Long,
+            val allColumns: List<DucklakeColumn>,
+            val topLevelColumns: List<DucklakeColumn>,
+            val activePartitionSpec: Optional<DucklakePartitionSpec>)
 
     /** The non-empty file list, after checking the requested file format is one add_files registers. */
     private fun requireFiles(fileList: List<*>?, fileFormat: String?): List<*> {

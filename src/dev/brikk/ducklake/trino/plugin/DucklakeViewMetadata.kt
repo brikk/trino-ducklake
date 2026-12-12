@@ -33,19 +33,19 @@ internal class DucklakeViewMetadata(
         private val catalog: DucklakeCatalog,
         private val snapshotResolver: DucklakeSnapshotResolver)
 {
-    fun listViews(session: ConnectorSession, schemaName: Optional<String>): List<SchemaTableName>
-    {
+    fun listViews(session: ConnectorSession, schemaName: Optional<String>): List<SchemaTableName> =
+            catalog.queryReadSession(session.queryId) {
         val snapshotId = snapshotResolver.resolveSnapshotId(session)
 
         if (schemaName.isPresent) {
             val schema: DucklakeSchema = catalog.getSchema(schemaName.get(), snapshotId)
-                ?: return emptyList()
-            return catalog.listViews(schema.schemaId, snapshotId)
+                ?: return@queryReadSession emptyList()
+            return@queryReadSession catalog.listViews(schema.schemaId, snapshotId)
                     .filter { view -> isViewAccessible(view) }
                     .map { view -> SchemaTableName(schemaName.get(), view.viewName) }
         }
 
-        return catalog.listSchemas(snapshotId).flatMap { schema ->
+        catalog.listSchemas(snapshotId).flatMap { schema ->
             catalog.listViews(schema.schemaId, snapshotId)
                     .filter { view -> isViewAccessible(view) }
                     .map { view -> SchemaTableName(schema.schemaName, view.viewName) }
@@ -58,12 +58,12 @@ internal class DucklakeViewMetadata(
      * Trino-family view written by another connector in a format we can't read is still
      * droppable / replaceable — the remedies [DucklakeTrinoViewCodec.decode]'s error points at.
      */
-    fun isView(session: ConnectorSession, viewName: SchemaTableName): Boolean
-    {
+    fun isView(session: ConnectorSession, viewName: SchemaTableName): Boolean =
+            catalog.queryReadSession(session.queryId) {
         val snapshotId = snapshotResolver.resolveSnapshotId(session)
         val view: DucklakeView = catalog.getView(viewName.schemaName, viewName.tableName, snapshotId)
-            ?: return false
-        return isViewAccessible(view)
+            ?: return@queryReadSession false
+        isViewAccessible(view)
     }
 
     /**
@@ -71,24 +71,24 @@ internal class DucklakeViewMetadata(
      * INVALID_VIEW with the reason when the view exists but was not written in this
      * connector's format — never returns a guessed or partial definition.
      */
-    fun getView(session: ConnectorSession, viewName: SchemaTableName): Optional<ConnectorViewDefinition>
-    {
+    fun getView(session: ConnectorSession, viewName: SchemaTableName): Optional<ConnectorViewDefinition> =
+            catalog.queryReadSession(session.queryId) {
         val snapshotId = snapshotResolver.resolveSnapshotId(session)
 
         val view: DucklakeView = catalog.getView(viewName.schemaName, viewName.tableName, snapshotId)
-            ?: return Optional.empty()
+            ?: return@queryReadSession Optional.empty()
         if (!isViewAccessible(view)) {
-            return Optional.empty()
+            return@queryReadSession Optional.empty()
         }
 
-        return Optional.of(DucklakeTrinoViewCodec.decode(view, viewName))
+        Optional.of(DucklakeTrinoViewCodec.decode(view, viewName))
     }
 
-    fun getViews(session: ConnectorSession, schemaName: Optional<String>): Map<SchemaTableName, ConnectorViewDefinition>
-    {
+    fun getViews(session: ConnectorSession, schemaName: Optional<String>): Map<SchemaTableName, ConnectorViewDefinition> =
+            catalog.queryReadSession(session.queryId) {
         val snapshotId = snapshotResolver.resolveSnapshotId(session)
         val schemas: List<DucklakeSchema> = if (schemaName.isPresent) {
-            listOf(catalog.getSchema(schemaName.get(), snapshotId) ?: return emptyMap())
+            listOf(catalog.getSchema(schemaName.get(), snapshotId) ?: return@queryReadSession emptyMap())
         }
         else {
             catalog.listSchemas(snapshotId)
@@ -101,7 +101,7 @@ internal class DucklakeViewMetadata(
                 decodeTrinoViewOrSkip(view, name)?.let { def -> views.put(name, def) }
             }
         }
-        return views.buildOrThrow()
+        views.buildOrThrow()
     }
 
     fun createView(viewName: SchemaTableName, definition: ConnectorViewDefinition, replace: Boolean)

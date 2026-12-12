@@ -103,17 +103,20 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
     @Suppress("unused") // invoked via MethodHandle
     fun flushInlinedData(session: ConnectorSession, schemaName: String?, tableName: String?) {
         requireSchemaForTable(schemaName, tableName)
-        val snapshotId = catalog.currentSnapshotId
         val explicitSingle = !schemaName.isNullOrEmpty() && !tableName.isNullOrEmpty()
-        val targets: List<Pair<DucklakeSchema, DucklakeTable>> = when {
-            explicitSingle -> listOf(resolveTable(catalog, schemaName, tableName, snapshotId))
-            !schemaName.isNullOrEmpty() -> {
-                val schema = resolveSchema(catalog, schemaName, snapshotId)
-                catalog.listTables(schema.schemaId, snapshotId).map { schema to it }
+        val (snapshotId, targets) = catalog.queryReadSession(session.queryId) {
+            val resolvedSnapshot = catalog.currentSnapshotId
+            val resolvedTargets: List<Pair<DucklakeSchema, DucklakeTable>> = when {
+                explicitSingle -> listOf(resolveTable(catalog, schemaName, tableName, resolvedSnapshot))
+                !schemaName.isNullOrEmpty() -> {
+                    val schema = resolveSchema(catalog, schemaName, resolvedSnapshot)
+                    catalog.listTables(schema.schemaId, resolvedSnapshot).map { schema to it }
+                }
+                else -> catalog.listSchemas(resolvedSnapshot).flatMap { schema ->
+                    catalog.listTables(schema.schemaId, resolvedSnapshot).map { schema to it }
+                }
             }
-            else -> catalog.listSchemas(snapshotId).flatMap { schema ->
-                catalog.listTables(schema.schemaId, snapshotId).map { schema to it }
-            }
+            resolvedSnapshot to resolvedTargets
         }
 
         var flushed = 0
@@ -126,6 +129,10 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             log.info("flush_inlined_data: flushed %d table(s) with inlined rows", flushed)
         }
     }
+
+    private data class LoadedTableFlush(
+            val versions: List<VersionRows>,
+            val inlinedFileDeletes: List<DucklakeInlinedFileDelete>)
 
     /**
      * Flushes one table's inlined rows to a Parquet file. Returns true if a file was written.
@@ -141,32 +148,35 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             failOnPartitioned: Boolean,
     ): Boolean {
         val tableId = table.tableId
-        val infos = catalog.getInlinedDataInfos(tableId, snapshotId)
-        checkLiveRowBudget(schema, table, infos, snapshotId)
-        val versions = infos.mapNotNull { loadVersionRows(tableId, snapshotId, it) }
-        val inlinedFileDeletes = catalog.getInlinedFileDeletesBetween(tableId, 0L, snapshotId)
-        if (versions.isEmpty() && inlinedFileDeletes.isEmpty()) {
-            return false
-        }
-
-        // Inlined DATA rows carry no partition assignment to write into a hive-style file. File
-        // deletion rows already target partitioned files and can be flushed independently.
-        if (versions.isNotEmpty() && catalog.getPartitionSpecs(tableId, snapshotId).isNotEmpty()) {
-            if (failOnPartitioned) {
-                throw TrinoException(NOT_SUPPORTED,
-                        "flush_inlined_data does not support partitioned tables yet: ${schema.schemaName}.${table.tableName}")
+        val loaded = catalog.queryReadSession(session.queryId) {
+            val infos = catalog.getInlinedDataInfos(tableId, snapshotId)
+            checkLiveRowBudget(schema, table, infos, snapshotId)
+            val versions = infos.mapNotNull { loadVersionRows(tableId, snapshotId, it) }
+            val inlinedFileDeletes = catalog.getInlinedFileDeletesBetween(tableId, 0L, snapshotId)
+            if (versions.isEmpty() && inlinedFileDeletes.isEmpty()) {
+                return@queryReadSession null
             }
-            log.info("flush_inlined_data: skipping partitioned table %s.%s (unsupported)",
-                    schema.schemaName, table.tableName)
-            return false
-        }
+
+            // Inlined DATA rows carry no partition assignment to write into a hive-style file. File
+            // deletion rows already target partitioned files and can be flushed independently.
+            if (versions.isNotEmpty() && catalog.getPartitionSpecs(tableId, snapshotId).isNotEmpty()) {
+                if (failOnPartitioned) {
+                    throw TrinoException(NOT_SUPPORTED,
+                            "flush_inlined_data does not support partitioned tables yet: ${schema.schemaName}.${table.tableName}")
+                }
+                log.info("flush_inlined_data: skipping partitioned table %s.%s (unsupported)",
+                        schema.schemaName, table.tableName)
+                return@queryReadSession null
+            }
+            LoadedTableFlush(versions, inlinedFileDeletes)
+        } ?: return false
 
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
         val tableDataPath: String = pathResolver.resolveTableDataPath(schema, table)
         val deleteWriter = DucklakeFlushDeleteFileWriter(fileSystem, writerOptions, trinoVersion)
-        val files = versions.map { version -> materializeVersion(fileSystem, deleteWriter, tableDataPath, version) }
+        val files = loaded.versions.map { version -> materializeVersion(fileSystem, deleteWriter, tableDataPath, version) }
         val existingFileDeletes = materializeExistingFileDeletes(
-                fileSystem, deleteWriter, tableDataPath, tableId, snapshotId, inlinedFileDeletes)
+                fileSystem, deleteWriter, tableDataPath, tableId, snapshotId, loaded.inlinedFileDeletes)
 
         translatingConflicts { catalog.flushInlinedDataWithSnapshots(tableId, files, existingFileDeletes, snapshotId) }
         return true
@@ -205,9 +215,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         val schemaSnapshot = catalog.resolveSchemaVersionSnapshot(tableId, info.schemaVersion, readSnapshotId)
             ?: throw TrinoException(GENERIC_INTERNAL_ERROR,
                     "Cannot resolve schema version ${info.schemaVersion} for inlined table $tableId")
-        val sourceColumns = catalog.getTableColumns(tableId, schemaSnapshot)
-                .filter { it.parentColumn == null }
-        val allColumns = catalog.getAllColumnsWithParentage(tableId, schemaSnapshot)
+        val (sourceColumns, allColumns) = DucklakeTableColumns.load(catalog, tableId, schemaSnapshot)
         val handles = sourceColumns.map { column ->
             DucklakeColumnHandle(
                     column.columnId,

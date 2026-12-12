@@ -432,8 +432,100 @@ class TestDucklakeCandidateDepthBoundary {
                 val bySchema = metadata.listTableColumns(session, SchemaTablePrefix("main"))
                 assertThat(bySchema.keys).containsExactly(SchemaTableName("main", "mixed"))
 
+                // Raw schema-only prefix `"Ä_schema"` when only `"Ä_schema"` exists must return empty.
+                assertThat(metadata.listTableColumns(session, SchemaTablePrefix("Ä_schema"))).isEmpty()
+
                 val allSchemas = metadata.listTableColumns(session, SchemaTablePrefix())
                 assertThat(allSchemas.keys).containsExactly(SchemaTableName("main", "mixed"))
+            }
+        }
+        finally {
+            Files.walk(root).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+    }
+
+    @Test
+    fun listTableColumnsCandidateHandlesDistinctUnicodeSchemasAndRejectsAsciiDuplicates() {
+        val root = Files.createTempDirectory("ducklake-candidate-unicode-dup-")
+        try {
+            val db = root.resolve("metadata.db")
+            val data = Files.createDirectories(root.resolve("data"))
+            DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("INSTALL ducklake; LOAD ducklake")
+                    statement.execute(
+                            "ATTACH 'ducklake:$db' AS lake (DATA_PATH '$data', DUCKLAKE_VERSION '1.1', " +
+                                    "AUTOMATIC_MIGRATION FALSE, METADATA_CATALOG 'meta')")
+                    statement.execute(
+                            "CREATE SCHEMA lake.\"Ä_schema\"; " +
+                                    "CREATE SCHEMA lake.\"ä_schema\"; " +
+                                    "CREATE TABLE lake.\"Ä_schema\".shared (u INTEGER); " +
+                                    "CREATE TABLE lake.\"Ä_schema\".only_upper (x INTEGER); " +
+                                    "CREATE TABLE lake.\"ä_schema\".shared (l VARCHAR); " +
+                                    "CREATE TABLE lake.\"ä_schema\".only_lower (y INTEGER); " +
+                                    "CREATE TABLE lake.\"Ä\" (u INTEGER); " +
+                                    "CREATE TABLE lake.\"ä\" (l VARCHAR); " +
+                                    "CREATE SCHEMA lake.dup_s; " +
+                                    "CREATE SCHEMA lake.dup_other; " +
+                                    "CREATE TABLE lake.dup_s.t (a INTEGER); " +
+                                    "CREATE TABLE lake.dup_s.other (b INTEGER)")
+                    statement.execute("DETACH lake")
+                }
+            }
+
+            val config = DucklakeConfig()
+                    .setCatalogDatabaseUrl("jdbc:duckdb:$db")
+                    .setDataPath(data.toString())
+                    .setMaxCatalogConnections(1)
+                    .setEnableFinal11Reads(true)
+                    .setReadPageSize(16)
+            val converter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
+            val session = testingDucklakeSession()
+
+            JdbcDucklakeCatalog(config.toCatalogConfig().apply { enableFinal11Reads = true }).use { jdbc ->
+                val paged = PagedDucklakeCatalog(jdbc, config)
+                val metadata = testingDucklakeMetadata(paged, converter)
+
+                // Distinct `"Ä_schema"` and `"ä_schema"`: raw prefix `"Ä_schema"` publishes only `ä_schema.shared`
+                // with `ä_schema`'s column (`l`), never `Ä_schema`'s `u` or `only_upper`.
+                val rawPrefix = metadata.listTableColumns(session, SchemaTablePrefix("Ä_schema"))
+                assertThat(rawPrefix.keys).containsExactly(SchemaTableName("ä_schema", "shared"))
+                assertThat(rawPrefix.getValue(SchemaTableName("ä_schema", "shared")).map { it.name }).containsExactly("l")
+
+                // Distinct `main."Ä"` and `main."ä"`: publishes `main.ä` once with `ä`'s column (`l`).
+                val mainCols = metadata.listTableColumns(session, SchemaTablePrefix("main"))
+                assertThat(mainCols.keys).containsExactly(SchemaTableName("main", "ä"))
+                assertThat(mainCols.getValue(SchemaTableName("main", "ä")).map { it.name }).containsExactly("l")
+            }
+
+            // Inject genuine ASCII-duplicate table names (`t` and `T`) -> candidate listTableColumns rejects.
+            DriverManager.getConnection("jdbc:duckdb:$db").use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("UPDATE ducklake_table SET table_name = 'T' WHERE table_name = 'other'")
+                }
+            }
+            JdbcDucklakeCatalog(config.toCatalogConfig().apply { enableFinal11Reads = true }).use { jdbc ->
+                val paged = PagedDucklakeCatalog(jdbc, config)
+                val metadata = testingDucklakeMetadata(paged, converter)
+                assertThatThrownBy { metadata.listTableColumns(session, SchemaTablePrefix("dup_s")) }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("duplicate table name")
+            }
+
+            // Inject genuine ASCII-duplicate schema names (`dup_s` and `DUP_S`) -> candidate all-schema rejects.
+            DriverManager.getConnection("jdbc:duckdb:$db").use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("UPDATE ducklake_schema SET schema_name = 'DUP_S' WHERE schema_name = 'dup_other'")
+                }
+            }
+            JdbcDucklakeCatalog(config.toCatalogConfig().apply { enableFinal11Reads = true }).use { jdbc ->
+                val paged = PagedDucklakeCatalog(jdbc, config)
+                val metadata = testingDucklakeMetadata(paged, converter)
+                assertThatThrownBy { metadata.listTableColumns(session, SchemaTablePrefix()) }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("duplicate schema name")
             }
         }
         finally {

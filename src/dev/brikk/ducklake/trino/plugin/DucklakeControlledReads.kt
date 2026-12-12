@@ -26,10 +26,15 @@ internal interface DucklakeControlledReads {
     fun inlineRows(tableId: Long, version: Long, snapshot: Long, ids: List<Long>): List<DucklakeInlinedChangeRow>
     fun fileDefault(tableId: Long, columnId: Long, snapshot: Long): Any?
     fun chargePlanningText(text: String)
+    fun refusePlanning(reason: String)
 }
 
 internal fun DucklakeCatalog.chargePlanningText(text: String) {
     if (this is DucklakeControlledReads) chargePlanningText(text)
+}
+
+internal fun DucklakeCatalog.refusePlanning(reason: String) {
+    if (this is DucklakeControlledReads) refusePlanning(reason)
 }
 
 internal fun <T> DucklakeCatalog.queryReadSession(queryId: String?, action: () -> T): T = try {

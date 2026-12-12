@@ -237,6 +237,48 @@ class TestDucklakeCatalogReadGrouping {
         assertThat(bothSchemasColumns.getValue(SchemaTableName("ä_schema", "t2")).map { it.name }).containsExactly("k")
         assertThat(bothSchemasHarness.getTableCalls).isZero()
         assertThat(bothSchemasHarness.getAllColumnsCalls).isEqualTo(1)
+
+        // Schema-only raw prefix `"Ä_schema"` when only `"Ä_schema"` exists -> empty (folded `ä_schema` unreachable).
+        assertThat(upperSchemaOnlyMetadata.listTableColumns(session, SchemaTablePrefix("Ä_schema"))).isEmpty()
+        assertThat(upperSchemaOnlyHarness.getTableCalls).isZero()
+
+        // Schema-only raw prefix `"Ä_schema"` when both distinct `"Ä_schema"` and `"ä_schema"` exist:
+        // publishes only names present in `"Ä_schema"` that resolve in `"ä_schema"`, with `"ä_schema"`'s columns.
+        val upperOnlyTable = DucklakeTable(3L, UUID(0, 24), 1L, null, 10L, "only_upper", "ou/", true)
+        val upperSharedTable = DucklakeTable(1L, UUID(0, 25), 1L, null, 10L, "shared", "su/", true)
+        val lowerSharedTable = DucklakeTable(2L, UUID(0, 26), 1L, null, 20L, "shared", "sl/", true)
+        val lowerOnlyTable = DucklakeTable(4L, UUID(0, 27), 1L, null, 20L, "only_lower", "ol/", true)
+        val distinctSchemasHarness = CountingCatalogHarness(
+                schemas = listOf(upperSchema, lowerSchema),
+                tablesBySchemaId = mapOf(
+                        10L to listOf(upperOnlyTable, upperSharedTable),
+                        20L to listOf(lowerSharedTable, lowerOnlyTable)))
+        val distinctSchemasMetadata = testingDucklakeMetadata(distinctSchemasHarness.catalog, typeConverter)
+        val rawPrefixColumns = distinctSchemasMetadata.listTableColumns(session, SchemaTablePrefix("Ä_schema"))
+        assertThat(rawPrefixColumns.keys).containsExactly(SchemaTableName("ä_schema", "shared"))
+        assertThat(rawPrefixColumns.getValue(SchemaTableName("ä_schema", "shared")).map { it.name }).containsExactly("k")
+        assertThat(distinctSchemasHarness.getTableCalls).isZero()
+        assertThat(distinctSchemasHarness.getAllColumnsCalls).isEqualTo(1)
+
+        // Duplicate ASCII-folded tables and schemas reject ambiguity rather than picking the first row.
+        val dupTablesHarness = CountingCatalogHarness(
+                tables = listOf(
+                        DucklakeTable(1L, UUID(0, 28), 1L, null, 1L, "t", "t/", true),
+                        DucklakeTable(2L, UUID(0, 29), 1L, null, 1L, "T", "T/", true)))
+        val dupTablesMetadata = testingDucklakeMetadata(dupTablesHarness.catalog, typeConverter)
+        assertThatThrownBy { dupTablesMetadata.listTableColumns(session, SchemaTablePrefix("main")) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("duplicate table name")
+
+        val dupSchemasHarness = CountingCatalogHarness(
+                schemas = listOf(
+                        DucklakeSchema(1L, UUID(0, 30), 1L, null, "s", "s/", true),
+                        DucklakeSchema(2L, UUID(0, 31), 1L, null, "S", "S/", true)),
+                tablesBySchemaId = mapOf(1L to emptyList(), 2L to emptyList()))
+        val dupSchemasMetadata = testingDucklakeMetadata(dupSchemasHarness.catalog, typeConverter)
+        assertThatThrownBy { dupSchemasMetadata.listTableColumns(session, SchemaTablePrefix()) }
+                .isInstanceOf(DucklakeCatalogCorruptionException::class.java)
+                .hasMessageContaining("duplicate schema name")
     }
 
     @Test
@@ -585,6 +627,8 @@ class TestDucklakeCatalogReadGrouping {
             override fun chargePlanningText(text: String) {
                 chargedTexts += text
             }
+
+            override fun refusePlanning(reason: String) = Unit
         }
         val metadata = testingDucklakeMetadata(controlledCatalog, typeConverter)
 

@@ -284,6 +284,12 @@ internal class PagedDucklakeCatalog(
         }
     }
 
+    override fun refusePlanning(reason: String) {
+        if (paged()) {
+            refuse(reason)
+        }
+    }
+
     override fun getDeletionsBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeChangeFeedDeletion> =
         if (!paged()) jdbc.getDeletionsBetween(tableId, startSnapshot, endSnapshot)
         else drain<DucklakeDeletionCursor, DucklakeDeletionPageEntry>({ after, limit ->

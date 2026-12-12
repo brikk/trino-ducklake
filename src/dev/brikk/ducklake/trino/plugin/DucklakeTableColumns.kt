@@ -71,38 +71,56 @@ internal data class DucklakeTableColumns(
                 return columns.buildOrThrow()
             }
 
-            for ((schemaName, schema) in resolvedSchemas(catalog, snapshotId, prefix)) {
-                collectSchemaTableColumns(catalog, typeConverter, snapshotId, schemaName, schema, columns)
+            for (entry in resolvedSchemas(catalog, snapshotId, prefix)) {
+                collectSchemaTableColumns(catalog, typeConverter, snapshotId, entry, columns)
             }
             return columns.buildOrThrow()
         }
+
+        private data class SchemaListingTarget(
+                val foldedSchemaName: String,
+                val candidateSchema: DucklakeSchema,
+                val targetSchema: DucklakeSchema)
 
         private fun collectSchemaTableColumns(
                 catalog: DucklakeCatalog,
                 typeConverter: DucklakeTypeConverter,
                 snapshotId: Long,
-                schemaName: String,
-                schema: DucklakeSchema,
+                entry: SchemaListingTarget,
                 columns: ImmutableMap.Builder<SchemaTableName, List<ColumnMetadata>>) {
-            val listedTables = catalog.listTables(schema.schemaId, snapshotId)
-            val tablesByAsciiLower = linkedMapOf<String, DucklakeTable>()
-            for (table in listedTables) {
-                tablesByAsciiLower.putIfAbsent(Ascii.toLowerCase(table.tableName), table)
+            val candidateTables = catalog.listTables(entry.candidateSchema.schemaId, snapshotId)
+            val targetTables = if (entry.targetSchema.schemaId == entry.candidateSchema.schemaId) {
+                candidateTables
             }
+            else {
+                catalog.listTables(entry.targetSchema.schemaId, snapshotId)
+            }
+            val tablesByAsciiLower: Map<String, List<DucklakeTable>> =
+                    targetTables.groupBy { Ascii.toLowerCase(it.tableName) }
             val seenNames = hashSetOf<SchemaTableName>()
-            for (table in listedTables) {
-                val normalizedName = SchemaTableName(schemaName, table.tableName)
+            for (table in candidateTables) {
+                val normalizedName = SchemaTableName(entry.foldedSchemaName, table.tableName)
                 if (!seenNames.add(normalizedName)) {
                     continue
                 }
                 val metadataTable: MetadataTableName? = parseMetadataTableName(normalizedName)
                 if (metadataTable != null) {
-                    if (Ascii.toLowerCase(metadataTable.baseTableName) in tablesByAsciiLower) {
+                    val base = uniqueAsciiMatch(
+                            catalog,
+                            tablesByAsciiLower[Ascii.toLowerCase(metadataTable.baseTableName)],
+                            "table name",
+                            metadataTable.baseTableName)
+                    if (base != null) {
                         columns.put(normalizedName, getMetadataColumns(metadataTable.metadataTableType))
                     }
                 }
                 else {
-                    tablesByAsciiLower[Ascii.toLowerCase(normalizedName.tableName)]?.let { resolvedTable ->
+                    val resolvedTable = uniqueAsciiMatch(
+                            catalog,
+                            tablesByAsciiLower[Ascii.toLowerCase(normalizedName.tableName)],
+                            "table name",
+                            normalizedName.tableName)
+                    if (resolvedTable != null) {
                         columns.put(
                                 normalizedName,
                                 columnMetadata(catalog, typeConverter, resolvedTable.tableId, snapshotId))
@@ -114,30 +132,58 @@ internal data class DucklakeTableColumns(
         private fun resolvedSchemas(
                 catalog: DucklakeCatalog,
                 snapshotId: Long,
-                prefix: SchemaTablePrefix): List<Pair<String, DucklakeSchema>> {
+                prefix: SchemaTablePrefix): List<SchemaListingTarget> {
             if (prefix.schema.isPresent) {
-                val requested = prefix.schema.get()
-                val schema = catalog.getSchema(requested, snapshotId) ?: return emptyList()
-                return listOf(requested to schema)
+                // SchemaTablePrefix preserves raw casing while SchemaTableName folds via Locale.ENGLISH.
+                // Verify the raw prefix schema exists, then resolve the folded schema name that Trino
+                // point lookups will target so unreachable Unicode schemas are never published and
+                // distinct Unicode-case schemas never cross-publish each other's columns.
+                val rawRequested = prefix.schema.get()
+                val rawSchema = catalog.getSchema(rawRequested, snapshotId) ?: return emptyList()
+                val folded = rawRequested.lowercase(Locale.ENGLISH)
+                val targetSchema = if (Ascii.equalsIgnoreCase(rawRequested, folded)) {
+                    rawSchema
+                }
+                else {
+                    catalog.getSchema(folded, snapshotId) ?: return emptyList()
+                }
+                return listOf(SchemaListingTarget(folded, rawSchema, targetSchema))
             }
             val listedSchemas = catalog.listSchemas(snapshotId)
-            val schemasByAsciiLower = linkedMapOf<String, DucklakeSchema>()
-            for (schema in listedSchemas) {
-                schemasByAsciiLower.putIfAbsent(Ascii.toLowerCase(schema.schemaName), schema)
-            }
+            val schemasByAsciiLower: Map<String, List<DucklakeSchema>> =
+                    listedSchemas.groupBy { Ascii.toLowerCase(it.schemaName) }
             val seenFolded = hashSetOf<String>()
-            val resolved = mutableListOf<Pair<String, DucklakeSchema>>()
+            val resolved = mutableListOf<SchemaListingTarget>()
             for (schema in listedSchemas) {
                 // SchemaTableName folds schema names with Locale.ENGLISH; only publish schemas
                 // that remain reachable under DuckLake's ASCII case-insensitive lookup.
                 val folded = schema.schemaName.lowercase(Locale.ENGLISH)
                 if (seenFolded.add(folded)) {
-                    schemasByAsciiLower[Ascii.toLowerCase(folded)]?.let { target ->
-                        resolved += folded to target
+                    uniqueAsciiMatch(
+                            catalog,
+                            schemasByAsciiLower[Ascii.toLowerCase(folded)],
+                            "schema name",
+                            folded)?.let { target ->
+                        resolved += SchemaListingTarget(folded, target, target)
                     }
                 }
             }
             return resolved
+        }
+
+        private fun <T> uniqueAsciiMatch(
+                catalog: DucklakeCatalog,
+                matches: List<T>?,
+                identity: String,
+                name: String): T? {
+            if (matches == null) {
+                return null
+            }
+            if (matches.size > 1) {
+                catalog.refusePlanning("duplicate $identity")
+                corrupt("Ambiguous duplicate $identity: $name")
+            }
+            return matches.singleOrNull()
         }
 
         private fun columnMetadata(

@@ -725,7 +725,7 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
     }
 }
 
-private fun queryStoredStats(
+internal fun queryStoredStats(
         isolated: DucklakeCatalogGenerator.IsolatedCatalog,
         tableName: String,
         columnName: String): Map<String, StoredColumnStats> {
@@ -907,11 +907,19 @@ private fun writeRequiredInt32Parquet(path: Path, values: List<Int>): Path {
     return absolute
 }
 
-internal fun writeRequiredInt64Parquet(path: Path, columnName: String = "v", values: List<Long>): Path {
+internal fun writeInt64Parquet(
+        path: Path,
+        columnName: String = "v",
+        values: List<Long>,
+        required: Boolean = true): Path {
     val absolute = path.toAbsolutePath()
-    val schema = Types.buildMessage()
-            .addField(Types.required(PrimitiveTypeName.INT64).named(columnName))
-            .named("root")
+    val leaf = if (required) {
+        Types.required(PrimitiveTypeName.INT64).named(columnName)
+    }
+    else {
+        Types.optional(PrimitiveTypeName.INT64).named(columnName)
+    }
+    val schema = Types.buildMessage().addField(leaf).named("root")
     val blockBuilder = BIGINT.createBlockBuilder(null, values.size)
     for (v in values) {
         BIGINT.writeLong(blockBuilder, v)
@@ -932,8 +940,11 @@ internal fun writeRequiredInt64Parquet(path: Path, columnName: String = "v", val
     return absolute
 }
 
+internal fun writeRequiredInt64Parquet(path: Path, columnName: String = "v", values: List<Long>): Path =
+    writeInt64Parquet(path, columnName, values, required = true)
+
 internal fun writeRequiredInt64Parquet(path: Path, values: List<Long>): Path =
-    writeRequiredInt64Parquet(path, "v", values)
+    writeInt64Parquet(path, "v", values, required = true)
 
 internal fun corruptLegacyCatalogStats(
         isolated: DucklakeCatalogGenerator.IsolatedCatalog,

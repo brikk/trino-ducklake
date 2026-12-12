@@ -676,12 +676,16 @@ internal class TestDucklakeStatsExtractor {
         assertThat(requiredDescriptor.maxDefinitionLevel).isEqualTo(0)
         assertThat(nestedRequiredInOptionalDescriptor.maxDefinitionLevel).isEqualTo(1)
 
-        val allNullChunk = column(Type.INT32, intBytes(1), intBytes(50), 10L)
+        val allNullWithBounds = column(Type.INT32, intBytes(0), intBytes(0), 10L)
+        val allNullWithoutBounds = columnWithoutBounds(Type.INT32, 10L)
         val oneNullChunk = column(Type.INT32, intBytes(1), intBytes(50), 1L)
         val zeroNullChunk = column(Type.INT32, intBytes(1), intBytes(50), 0L)
 
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
-                fileMetaData(rowGroup(10L, allNullChunk)), requiredDescriptor, 0, BIGINT))
+                fileMetaData(rowGroup(10L, allNullWithoutBounds)), requiredDescriptor, 0, BIGINT))
+                .isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, allNullWithBounds)), requiredDescriptor, 0, BIGINT))
                 .isFalse()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
                 fileMetaData(rowGroup(10L, oneNullChunk)), requiredDescriptor, 0, BIGINT))
@@ -690,7 +694,43 @@ internal class TestDucklakeStatsExtractor {
                 fileMetaData(rowGroup(10L, zeroNullChunk)), requiredDescriptor, 0, BIGINT))
                 .isTrue()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
-                fileMetaData(rowGroup(10L, allNullChunk)), nestedRequiredInOptionalDescriptor, 0, BIGINT))
+                fileMetaData(rowGroup(10L, allNullWithoutBounds)), nestedRequiredInOptionalDescriptor, 0, BIGINT))
+                .isTrue()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, oneNullChunk)), nestedRequiredInOptionalDescriptor, 0, BIGINT))
+                .isTrue()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(
+                fileMetaData(rowGroup(10L, allNullWithBounds)), nestedRequiredInOptionalDescriptor, 0, BIGINT))
+                .isFalse()
+    }
+
+    @Test
+    fun nullableAllNullChunkWithBoundsDiscardsCountsAndBoundsAndMarksPushdownUnsafe() {
+        val optionalSchema = Types.buildMessage()
+                .addField(Types.optional(PrimitiveTypeName.INT64).named("v"))
+                .named("root")
+        val optionalDescriptor = optionalSchema.columns.single()
+
+        val contradictory = column(Type.INT64, longBytes(0L), longBytes(0L), 2L)
+        val contradictoryFile = fileMetaData(rowGroup(2L, contradictory))
+        val extractedBad = DucklakeStatsExtractor.extractStats(
+                contradictoryFile, listOf(LeafStatsTarget(1L, BIGINT, 0)), optionalSchema).single()
+        assertThat(extractedBad.valueCount).isNull()
+        assertThat(extractedBad.nullCount).isNull()
+        assertThat(extractedBad.minValue).isNull()
+        assertThat(extractedBad.maxValue).isNull()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(contradictoryFile, optionalDescriptor, 0, BIGINT))
+                .isFalse()
+
+        val validAllNull = columnWithoutBounds(Type.INT64, 2L)
+        val validAllNullFile = fileMetaData(rowGroup(2L, validAllNull))
+        val extractedValid = DucklakeStatsExtractor.extractStats(
+                validAllNullFile, listOf(LeafStatsTarget(1L, BIGINT, 0)), optionalSchema).single()
+        assertThat(extractedValid.valueCount).isEqualTo(0L)
+        assertThat(extractedValid.nullCount).isEqualTo(2L)
+        assertThat(extractedValid.minValue).isNull()
+        assertThat(extractedValid.maxValue).isNull()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(validAllNullFile, optionalDescriptor, 0, BIGINT))
                 .isTrue()
     }
 

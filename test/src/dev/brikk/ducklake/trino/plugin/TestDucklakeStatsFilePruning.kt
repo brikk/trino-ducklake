@@ -409,6 +409,57 @@ class TestDucklakeStatsFilePruning : AbstractDucklakeCrossEngineTest() {
         }
     }
 
+    @Test
+    fun nullableChunkAllNullWithBoundsDiscardsStatsAndReturnsMatchingRows() {
+        val dir = getIsolatedCatalog().dataDir.parent.resolve("prune_nullable_all_null_bounds")
+        java.nio.file.Files.createDirectories(dir)
+        val validOptional = writeInt64Parquet(
+                dir.resolve("valid_optional_bigint.parquet"), "c", listOf(10L, 20L), required = false)
+        assertThat(readParquetFooter(validOptional).schema[1].repetition_type)
+                .isEqualTo(org.apache.parquet.format.FieldRepetitionType.OPTIONAL)
+        val contradictory = rewriteFooter(
+                validOptional, dir.resolve("optional_two_nulls_zero_bounds.parquet")) { metadata ->
+            val stats = metadata.row_groups[0].columns[0].meta_data.statistics
+            val zeroBytes = java.nio.ByteBuffer.allocate(Long.SIZE_BYTES)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(0L).array()
+            stats.setNull_count(2L)
+            stats.setMin_value(zeroBytes)
+            stats.setMax_value(zeroBytes)
+            if (stats.isSetMin()) stats.setMin(zeroBytes)
+            if (stats.isSetMax()) stats.setMax(zeroBytes)
+        }
+        val otherFile = writeInt64Parquet(
+                dir.resolve("other_optional_bigint.parquet"), "c", listOf(100L, 200L), required = false)
+
+        val table = "test_schema.prune_nullable_all_null_bounds"
+        computeActual("CREATE TABLE $table (c BIGINT)")
+        try {
+            computeActual(
+                    "CALL ducklake.system.add_files(schema_name => 'test_schema', " +
+                            "table_name => 'prune_nullable_all_null_bounds', " +
+                            "files => ARRAY['$contradictory', '$otherFile'])")
+
+            val stats = queryStoredStats(getIsolatedCatalog(), "prune_nullable_all_null_bounds", "c")
+            val storedBad = stats.getValue(contradictory.toString())
+            assertThat(storedBad.valueCount).isNull()
+            assertThat(storedBad.nullCount).isNull()
+            assertThat(storedBad.minValue).isNull()
+            assertThat(storedBad.maxValue).isNull()
+            assertColumnStats(stats.getValue(otherFile.toString()), 2L, 0L, "100" to "200", null)
+
+            assertThat(splitPaths("prune_nullable_all_null_bounds", Domain.singleValue(BIGINT, 10L)))
+                    .containsExactly(contradictory.toString())
+            assertThat(computeActual("SELECT c FROM $table WHERE c = BIGINT '10'").materializedRows.map {
+                it.getField(0) as Long
+            }).containsExactly(10L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE c IS NOT NULL")).isEqualTo(4L)
+            assertThat(computeScalar("SELECT count(*) FROM $table WHERE c >= BIGINT '10'")).isEqualTo(4L)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
     /** Data-file paths the split manager emits for `c` constrained to [domain], as Trino would request them. */
     private fun splitPaths(tableName: String, domain: Domain): List<String> {
         val isolated = getIsolatedCatalog()

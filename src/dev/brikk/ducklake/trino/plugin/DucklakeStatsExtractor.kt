@@ -109,8 +109,14 @@ object DucklakeStatsExtractor {
                 nanCountKnown = false
                 return
             }
-            totalNullCount += nullCount
             val valueCount = columnMeta.num_values - nullCount
+            if (valueCount == 0L && hasAnyStatBounds(statistics)) {
+                countsKnown = false
+                boundsKnown = false
+                nanCountKnown = false
+                return
+            }
+            totalNullCount += nullCount
             totalValueCount += valueCount
             if (isFloatTrinoType(target.leafType) && valueCount > 0) {
                 recordNanCount(statistics, valueCount)
@@ -270,6 +276,13 @@ object DucklakeStatsExtractor {
     private fun hasPositiveNullCount(columnMeta: org.apache.parquet.format.ColumnMetaData): Boolean =
         columnMeta.isSetStatistics && columnMeta.statistics.isSetNull_count && columnMeta.statistics.null_count > 0
 
+    private fun hasAnyStatBounds(statistics: org.apache.parquet.format.Statistics): Boolean {
+        if (statistics.isSetMin_value || statistics.isSetMax_value) {
+            return true
+        }
+        return statistics.isSetMin || statistics.isSetMax
+    }
+
     private fun hasBloomFilterPhysicalMismatch(leaf: PrimitiveType, targetType: Type): Boolean = when (targetType) {
         is BigintType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT64
         is DoubleType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.DOUBLE
@@ -289,6 +302,9 @@ object DucklakeStatsExtractor {
         }
         val statistics = columnMeta.statistics
         if (statistics.isSetNull_count && (statistics.null_count < 0 || statistics.null_count > columnMeta.num_values)) {
+            return false
+        }
+        if (statistics.isSetNull_count && statistics.null_count == columnMeta.num_values && hasAnyStatBounds(statistics)) {
             return false
         }
         val chunkType = if (columnMeta.isSetType) columnMeta.getType() else null

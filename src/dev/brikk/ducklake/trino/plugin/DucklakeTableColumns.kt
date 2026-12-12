@@ -20,6 +20,7 @@ import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeCatalogCorruptionException
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeSchema
+import dev.brikk.ducklake.catalog.DucklakeTable
 import dev.brikk.ducklake.trino.plugin.DucklakeMetadataTables.MetadataTableName
 import dev.brikk.ducklake.trino.plugin.DucklakeMetadataTables.getMetadataColumns
 import dev.brikk.ducklake.trino.plugin.DucklakeMetadataTables.parseMetadataTableName
@@ -70,29 +71,73 @@ internal data class DucklakeTableColumns(
                 return columns.buildOrThrow()
             }
 
-            val schemas: List<DucklakeSchema> = if (prefix.schema.isPresent) {
-                listOfNotNull(catalog.getSchema(prefix.schema.get(), snapshotId))
-            }
-            else {
-                catalog.listSchemas(snapshotId)
-            }
-            for (schema in schemas) {
-                val schemaName = prefix.schema.orElse(schema.schemaName)
-                val listedTables = catalog.listTables(schema.schemaId, snapshotId)
-                val baseTableNames = listedTables.mapTo(hashSetOf()) { Ascii.toLowerCase(it.tableName) }
-                for (table in listedTables) {
-                    val tableName = SchemaTableName(schemaName, table.tableName)
-                    val metadataTable: MetadataTableName? = parseMetadataTableName(tableName)
-                    if (metadataTable != null) {
-                        if (Ascii.toLowerCase(metadataTable.baseTableName) in baseTableNames) {
-                            columns.put(tableName, getMetadataColumns(metadataTable.metadataTableType))
-                        }
-                        continue
-                    }
-                    columns.put(tableName, columnMetadata(catalog, typeConverter, table.tableId, snapshotId))
-                }
+            for ((schemaName, schema) in resolvedSchemas(catalog, snapshotId, prefix)) {
+                collectSchemaTableColumns(catalog, typeConverter, snapshotId, schemaName, schema, columns)
             }
             return columns.buildOrThrow()
+        }
+
+        private fun collectSchemaTableColumns(
+                catalog: DucklakeCatalog,
+                typeConverter: DucklakeTypeConverter,
+                snapshotId: Long,
+                schemaName: String,
+                schema: DucklakeSchema,
+                columns: ImmutableMap.Builder<SchemaTableName, List<ColumnMetadata>>) {
+            val listedTables = catalog.listTables(schema.schemaId, snapshotId)
+            val tablesByAsciiLower = linkedMapOf<String, DucklakeTable>()
+            for (table in listedTables) {
+                tablesByAsciiLower.putIfAbsent(Ascii.toLowerCase(table.tableName), table)
+            }
+            val seenNames = hashSetOf<SchemaTableName>()
+            for (table in listedTables) {
+                val normalizedName = SchemaTableName(schemaName, table.tableName)
+                if (!seenNames.add(normalizedName)) {
+                    continue
+                }
+                val metadataTable: MetadataTableName? = parseMetadataTableName(normalizedName)
+                if (metadataTable != null) {
+                    if (Ascii.toLowerCase(metadataTable.baseTableName) in tablesByAsciiLower) {
+                        columns.put(normalizedName, getMetadataColumns(metadataTable.metadataTableType))
+                    }
+                }
+                else {
+                    tablesByAsciiLower[Ascii.toLowerCase(normalizedName.tableName)]?.let { resolvedTable ->
+                        columns.put(
+                                normalizedName,
+                                columnMetadata(catalog, typeConverter, resolvedTable.tableId, snapshotId))
+                    }
+                }
+            }
+        }
+
+        private fun resolvedSchemas(
+                catalog: DucklakeCatalog,
+                snapshotId: Long,
+                prefix: SchemaTablePrefix): List<Pair<String, DucklakeSchema>> {
+            if (prefix.schema.isPresent) {
+                val requested = prefix.schema.get()
+                val schema = catalog.getSchema(requested, snapshotId) ?: return emptyList()
+                return listOf(requested to schema)
+            }
+            val listedSchemas = catalog.listSchemas(snapshotId)
+            val schemasByAsciiLower = linkedMapOf<String, DucklakeSchema>()
+            for (schema in listedSchemas) {
+                schemasByAsciiLower.putIfAbsent(Ascii.toLowerCase(schema.schemaName), schema)
+            }
+            val seenFolded = hashSetOf<String>()
+            val resolved = mutableListOf<Pair<String, DucklakeSchema>>()
+            for (schema in listedSchemas) {
+                // SchemaTableName folds schema names with Locale.ENGLISH; only publish schemas
+                // that remain reachable under DuckLake's ASCII case-insensitive lookup.
+                val folded = schema.schemaName.lowercase(Locale.ENGLISH)
+                if (seenFolded.add(folded)) {
+                    schemasByAsciiLower[Ascii.toLowerCase(folded)]?.let { target ->
+                        resolved += folded to target
+                    }
+                }
+            }
+            return resolved
         }
 
         private fun columnMetadata(

@@ -182,6 +182,64 @@ class TestDucklakeCatalogReadGrouping {
     }
 
     @Test
+    fun listTableColumnsFiltersUnreachableUnicodeFoldedSchemasAndTablesWithoutPerTableLookups() {
+        val upperUnicodeTable = DucklakeTable(1L, UUID(0, 10), 1L, null, 1L, "Ä", "upper/", true)
+        val lowerUnicodeTable = DucklakeTable(2L, UUID(0, 11), 1L, null, 1L, "ä", "lower/", true)
+        val asciiMixedTable = DucklakeTable(1L, UUID(0, 12), 1L, null, 1L, "MiXeD", "mixed/", true)
+        val longSTable = DucklakeTable(2L, UUID(0, 13), 1L, null, 1L, "ſ", "longs/", true)
+
+        // Schema-prefix: `main."Ä"` folds to `main."ä"` in Trino but DuckLake ASCII lookup finds nothing.
+        val upperOnlyHarness = CountingCatalogHarness(tables = listOf(upperUnicodeTable))
+        val upperOnlyMetadata = testingDucklakeMetadata(upperOnlyHarness.catalog, typeConverter)
+        assertThat(upperOnlyMetadata.listTableColumns(session, SchemaTablePrefix("main"))).isEmpty()
+        assertThat(upperOnlyHarness.getTableCalls).isZero()
+        assertThat(upperOnlyHarness.getAllColumnsCalls).isZero()
+
+        // Schema-prefix: when both `main."Ä"` and `main."ä"` exist, publish `main."ä"` once with `ä`'s columns.
+        val bothTablesHarness = CountingCatalogHarness(tables = listOf(upperUnicodeTable, lowerUnicodeTable))
+        val bothTablesMetadata = testingDucklakeMetadata(bothTablesHarness.catalog, typeConverter)
+        val bothTablesColumns = bothTablesMetadata.listTableColumns(session, SchemaTablePrefix("main"))
+        assertThat(bothTablesColumns.keys).containsExactly(SchemaTableName("main", "ä"))
+        assertThat(bothTablesColumns.getValue(SchemaTableName("main", "ä")).map { it.name }).containsExactly("k")
+        assertThat(bothTablesHarness.getTableCalls).isZero()
+        assertThat(bothTablesHarness.getAllColumnsCalls).isEqualTo(1)
+
+        // ASCII mixed-case and lowercase Unicode (`ſ`) remain reachable and published.
+        val reachableHarness = CountingCatalogHarness(tables = listOf(asciiMixedTable, longSTable))
+        val reachableMetadata = testingDucklakeMetadata(reachableHarness.catalog, typeConverter)
+        val reachableColumns = reachableMetadata.listTableColumns(session, SchemaTablePrefix("main"))
+        assertThat(reachableColumns.keys).containsExactlyInAnyOrder(
+                SchemaTableName("main", "mixed"),
+                SchemaTableName("main", "ſ"))
+        assertThat(reachableHarness.getTableCalls).isZero()
+
+        // All-schema prefix: unreachable `"Ä_schema"` omitted; when `"Ä_schema"` and `"ä_schema"` coexist,
+        // only `"ä_schema"`'s table is published once.
+        val upperSchema = DucklakeSchema(10L, UUID(0, 20), 1L, null, "Ä_schema", "u/", true)
+        val lowerSchema = DucklakeSchema(20L, UUID(0, 21), 1L, null, "ä_schema", "l/", true)
+        val upperSchemaTable = DucklakeTable(1L, UUID(0, 22), 1L, null, 10L, "t", "t/", true)
+        val lowerSchemaTable = DucklakeTable(2L, UUID(0, 23), 1L, null, 20L, "t2", "t2/", true)
+
+        val upperSchemaOnlyHarness = CountingCatalogHarness(
+                schemas = listOf(upperSchema),
+                tablesBySchemaId = mapOf(10L to listOf(upperSchemaTable)))
+        val upperSchemaOnlyMetadata = testingDucklakeMetadata(upperSchemaOnlyHarness.catalog, typeConverter)
+        assertThat(upperSchemaOnlyMetadata.listTableColumns(session, SchemaTablePrefix())).isEmpty()
+        assertThat(upperSchemaOnlyHarness.getTableCalls).isZero()
+        assertThat(upperSchemaOnlyHarness.getAllColumnsCalls).isZero()
+
+        val bothSchemasHarness = CountingCatalogHarness(
+                schemas = listOf(upperSchema, lowerSchema),
+                tablesBySchemaId = mapOf(10L to listOf(upperSchemaTable), 20L to listOf(lowerSchemaTable)))
+        val bothSchemasMetadata = testingDucklakeMetadata(bothSchemasHarness.catalog, typeConverter)
+        val bothSchemasColumns = bothSchemasMetadata.listTableColumns(session, SchemaTablePrefix())
+        assertThat(bothSchemasColumns.keys).containsExactly(SchemaTableName("ä_schema", "t2"))
+        assertThat(bothSchemasColumns.getValue(SchemaTableName("ä_schema", "t2")).map { it.name }).containsExactly("k")
+        assertThat(bothSchemasHarness.getTableCalls).isZero()
+        assertThat(bothSchemasHarness.getAllColumnsCalls).isEqualTo(1)
+    }
+
+    @Test
     fun getTableStatisticsGroupsMetadataAndColumnReadsInOneReadSession() {
         val harness = CountingCatalogHarness()
         val metadata = testingDucklakeMetadata(harness.catalog, typeConverter)
@@ -641,7 +699,9 @@ class TestDucklakeCatalogReadGrouping {
             private val inlinedInfos: List<DucklakeInlinedDataInfo> = emptyList(),
             private val inlinedChanges: List<DucklakeInlinedChangeRow> = emptyList(),
             private val rawColumns: List<DucklakeColumn> = NESTED_RAW_COLUMNS,
-            private val tables: List<DucklakeTable>? = null) {
+            private val tables: List<DucklakeTable>? = null,
+            private val schemas: List<DucklakeSchema>? = null,
+            private val tablesBySchemaId: Map<Long, List<DucklakeTable>>? = null) {
         private var sessionDepth = 0
         var topLevelReadSessions = 0
             private set
@@ -741,15 +801,17 @@ class TestDucklakeCatalogReadGrouping {
                 }
                 "listSchemas" -> {
                     recordRead(method.name)
-                    listOf(schema)
+                    schemas ?: listOf(schema)
                 }
                 "getSchema" -> {
                     recordRead(method.name)
-                    if (args[0] == "main") schema else null
+                    val requested = args[0] as String
+                    (schemas ?: listOf(schema)).firstOrNull { com.google.common.base.Ascii.equalsIgnoreCase(it.schemaName, requested) }
                 }
                 "listTables" -> {
                     recordRead(method.name)
-                    tables ?: listOf(table1, table2)
+                    val schemaId = args[0] as Long
+                    tablesBySchemaId?.get(schemaId) ?: tables ?: listOf(table1, table2)
                 }
                 "getTable" -> {
                     recordRead(method.name)

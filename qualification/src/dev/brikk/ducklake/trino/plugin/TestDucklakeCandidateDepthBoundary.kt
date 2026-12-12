@@ -394,6 +394,55 @@ class TestDucklakeCandidateDepthBoundary {
         }
     }
 
+    @Test
+    fun listTableColumnsUnicodeFoldingMatchesPointLookupsInCandidate() {
+        val root = Files.createTempDirectory("ducklake-candidate-unicode-list-")
+        try {
+            val db = root.resolve("metadata.db")
+            val data = Files.createDirectories(root.resolve("data"))
+            DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("INSTALL ducklake; LOAD ducklake")
+                    statement.execute(
+                            "ATTACH 'ducklake:$db' AS lake (DATA_PATH '$data', DUCKLAKE_VERSION '1.1', " +
+                                    "AUTOMATIC_MIGRATION FALSE, METADATA_CATALOG 'meta')")
+                    statement.execute(
+                            "CREATE TABLE lake.\"Ä\" (u INTEGER); " +
+                                    "CREATE TABLE lake.\"MiXeD\" (m INTEGER); " +
+                                    "CREATE SCHEMA lake.\"Ä_schema\"; " +
+                                    "CREATE TABLE lake.\"Ä_schema\".x (x INTEGER)")
+                    statement.execute("DETACH lake")
+                }
+            }
+
+            val config = DucklakeConfig()
+                    .setCatalogDatabaseUrl("jdbc:duckdb:$db")
+                    .setDataPath(data.toString())
+                    .setMaxCatalogConnections(1)
+                    .setEnableFinal11Reads(true)
+                    .setReadPageSize(16)
+            val converter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
+            val session = testingDucklakeSession()
+
+            JdbcDucklakeCatalog(config.toCatalogConfig().apply { enableFinal11Reads = true }).use { jdbc ->
+                val paged = PagedDucklakeCatalog(jdbc, config)
+                val metadata = testingDucklakeMetadata(paged, converter)
+
+                assertThat(metadata.listTableColumns(session, SchemaTablePrefix("main", "Ä"))).isEmpty()
+                val bySchema = metadata.listTableColumns(session, SchemaTablePrefix("main"))
+                assertThat(bySchema.keys).containsExactly(SchemaTableName("main", "mixed"))
+
+                val allSchemas = metadata.listTableColumns(session, SchemaTablePrefix())
+                assertThat(allSchemas.keys).containsExactly(SchemaTableName("main", "mixed"))
+            }
+        }
+        finally {
+            Files.walk(root).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+    }
+
     private fun seedStoredStructSignatureWithChildren(db: Path, data: Path, version: String) {
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
             connection.createStatement().use { statement ->

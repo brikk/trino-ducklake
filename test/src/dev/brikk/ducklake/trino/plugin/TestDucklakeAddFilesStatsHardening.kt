@@ -71,12 +71,6 @@ import java.util.Optional
 internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineTest() {
     override fun isolatedCatalogName(): String = "add-files-stats-hardening"
 
-    private data class CatalogCounts(
-            val snapshotCount: Long,
-            val dataFileCount: Long,
-            val columnStatsCount: Long,
-            val columnMappingCount: Long)
-
     @Test
     fun malformedFooterStatWidthsAreAtomicallyRejectedBeforeCommit() {
         val dir = outputDir("malformed_footer_widths")
@@ -258,6 +252,66 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
         }
         finally {
             tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun nonRepeatedLeafNumValuesMismatchIsAtomicallyRejectedWhileRepeatedLeafRemainsValid() {
+        val dir = outputDir("non_repeated_num_values")
+        val validFlat = writeParquet(
+                dir.resolve("valid_flat.parquet"),
+                "SELECT 10::INTEGER AS v UNION ALL SELECT 20::INTEGER")
+        val inflatedNumValues = rewriteFooter(validFlat, dir.resolve("inflated_num_values.parquet")) { metadata ->
+            val meta = metadata.row_groups[0].columns[0].meta_data
+            meta.setNum_values(5L)
+            meta.statistics.setNull_count(2L)
+        }
+        val underreportedNumValues = rewriteFooter(validFlat, dir.resolve("underreported_num_values.parquet")) { metadata ->
+            metadata.row_groups[0].columns[0].meta_data.setNum_values(1L)
+        }
+        val validStruct = writeParquet(
+                dir.resolve("valid_struct.parquet"),
+                "SELECT {'x': 10::INTEGER} AS s UNION ALL SELECT {'x': 20::INTEGER}")
+        val badStructLeaf = rewriteFooter(validStruct, dir.resolve("bad_struct_leaf_num_values.parquet")) { metadata ->
+            metadata.row_groups[0].columns[0].meta_data.setNum_values(4L)
+        }
+        val validArray = writeParquet(
+                dir.resolve("valid_array.parquet"),
+                "SELECT [1::INTEGER, 2::INTEGER, 3::INTEGER] AS arr UNION ALL SELECT [4::INTEGER, 5::INTEGER]")
+        val arrayFooter = readParquetFooter(validArray)
+        assertThat(arrayFooter.row_groups[0].num_rows).isEqualTo(2L)
+        assertThat(arrayFooter.row_groups[0].columns[0].meta_data.num_values).isEqualTo(5L)
+
+        val flatTable = "test_schema.add_files_flat_num_values"
+        val structTable = "test_schema.add_files_struct_num_values"
+        val arrayTable = "test_schema.add_files_array_num_values"
+        computeActual("CREATE TABLE $flatTable (v BIGINT)")
+        computeActual("CREATE TABLE $structTable (s ROW(x BIGINT))")
+        computeActual("CREATE TABLE $arrayTable (arr ARRAY(BIGINT))")
+        try {
+            val flatBefore = catalogCounts("add_files_flat_num_values")
+            for (badFile in listOf(inflatedNumValues, underreportedNumValues)) {
+                assertTrinoExceptionThrownBy {
+                    addFiles("add_files_flat_num_values", validFlat, badFile)
+                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                assertThat(catalogCounts("add_files_flat_num_values")).isEqualTo(flatBefore)
+            }
+
+            val structBefore = catalogCounts("add_files_struct_num_values")
+            assertTrinoExceptionThrownBy {
+                addFiles("add_files_struct_num_values", validStruct, badStructLeaf)
+            }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+            assertThat(catalogCounts("add_files_struct_num_values")).isEqualTo(structBefore)
+
+            addFiles("add_files_array_num_values", validArray)
+            assertThat(computeActual("SELECT cardinality(arr) FROM $arrayTable ORDER BY 1").materializedRows.map {
+                it.getField(0) as Long
+            }).containsExactly(2L, 3L)
+        }
+        finally {
+            tryDropTable(flatTable)
+            tryDropTable(structTable)
+            tryDropTable(arrayTable)
         }
     }
 
@@ -591,93 +645,14 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
                         "files => ARRAY[$arrayLiteral]$allowMissingArg)")
     }
 
-    private fun storedStats(tableName: String, columnName: String): Map<String, StoredColumnStats> {
-        val isolated = getIsolatedCatalog()
-        DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { connection ->
-            connection.prepareStatement(
-                    "SELECT f.path, s.column_size_bytes, s.value_count, s.null_count, " +
-                            "s.min_value, s.max_value, s.contains_nan " +
-                            "FROM ducklake_file_column_stats s " +
-                            "JOIN ducklake_data_file f ON f.data_file_id = s.data_file_id " +
-                            "JOIN ducklake_column c ON c.table_id = s.table_id AND c.column_id = s.column_id " +
-                            "JOIN ducklake_table t ON t.table_id = s.table_id " +
-                            "WHERE t.table_name = ? AND c.column_name = ? " +
-                            "AND t.end_snapshot IS NULL AND c.end_snapshot IS NULL AND f.end_snapshot IS NULL")
-                    .use { statement ->
-                        statement.setString(1, tableName)
-                        statement.setString(2, columnName)
-                        statement.executeQuery().use { rs ->
-                            val out = linkedMapOf<String, StoredColumnStats>()
-                            while (rs.next()) {
-                                val path = rs.getString(1)
-                                val size = rs.getLong(2)
-                                val valueCount = rs.getLong(3).takeUnless { rs.wasNull() }
-                                val nullCount = rs.getLong(4).takeUnless { rs.wasNull() }
-                                val minValue = rs.getString(5)
-                                val maxValue = rs.getString(6)
-                                val containsNan = rs.getBoolean(7).takeUnless { rs.wasNull() }
-                                out[path] = StoredColumnStats(
-                                        path, size, valueCount, nullCount, minValue, maxValue, containsNan)
-                            }
-                            return out
-                        }
-                    }
-        }
-    }
+    private fun storedStats(tableName: String, columnName: String): Map<String, StoredColumnStats> =
+        queryStoredStats(getIsolatedCatalog(), tableName, columnName)
 
-    private fun catalogCounts(tableName: String): CatalogCounts {
-        val isolated = getIsolatedCatalog()
-        DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { connection ->
-            fun scalar(sql: String): Long = connection.prepareStatement(sql).use { stmt ->
-                if (sql.contains("?")) {
-                    stmt.setString(1, tableName)
-                }
-                stmt.executeQuery().use { rs ->
-                    check(rs.next())
-                    rs.getLong(1)
-                }
-            }
-            return CatalogCounts(
-                    snapshotCount = scalar("SELECT count(*) FROM ducklake_snapshot"),
-                    dataFileCount = scalar(
-                            "SELECT count(*) FROM ducklake_data_file f " +
-                                    "JOIN ducklake_table t ON t.table_id = f.table_id " +
-                                    "WHERE t.table_name = ? AND t.end_snapshot IS NULL"),
-                    columnStatsCount = scalar(
-                            "SELECT count(*) FROM ducklake_file_column_stats s " +
-                                    "JOIN ducklake_table t ON t.table_id = s.table_id " +
-                                    "WHERE t.table_name = ? AND t.end_snapshot IS NULL"),
-                    columnMappingCount = scalar("SELECT count(*) FROM ducklake_column_mapping"))
-        }
-    }
+    private fun catalogCounts(tableName: String): CatalogCounts =
+        queryCatalogCounts(getIsolatedCatalog(), tableName)
 
-    private fun splitPaths(tableName: String, columnName: String, domain: Domain): List<String> {
-        val isolated = getIsolatedCatalog()
-        val config = DucklakeConfig()
-                .setCatalogDatabaseUrl(isolated.jdbcUrl)
-                .setCatalogDatabaseUser(isolated.user)
-                .setCatalogDatabasePassword(isolated.password)
-                .setDataPath(isolated.dataDir.toAbsolutePath().toString())
-        JdbcDucklakeCatalog(config.toCatalogConfig()).use { catalog: DucklakeCatalog ->
-            val snapshotId = catalog.currentSnapshotId
-            val table = catalog.getTable("test_schema", tableName, snapshotId)!!
-            val column = catalog.getTableColumns(table.tableId, snapshotId).single { it.columnName == columnName }
-            val handle = DucklakeColumnHandle(column.columnId, columnName, domain.type, true)
-            val tableHandle = DucklakeTableHandle(
-                    "test_schema", tableName, table.tableId, snapshotId,
-                    TupleDomain.withColumnDomains(mapOf(handle to domain)), TupleDomain.all())
-            val splitManager = DucklakeSplitManager(
-                    catalog, config, DucklakePathResolver(catalog, config), NoopSplitAffinityProvider())
-            splitManager.getSplits(null, SESSION, tableHandle, mutableSetOf(), Constraint.alwaysTrue()).use { source ->
-                val paths = mutableListOf<String>()
-                while (!source.isFinished) {
-                    source.getNextBatch(1000, DynamicFilterSnapshot.EMPTY).get()
-                            .forEach { paths += (it as DucklakeSplit).dataFilePath }
-                }
-                return paths
-            }
-        }
-    }
+    private fun splitPaths(tableName: String, columnName: String, domain: Domain): List<String> =
+        querySplitPaths(getIsolatedCatalog(), tableName, columnName, domain)
 
     private fun assertDuckdbCount(sql: String, expected: Long) {
         createDuckdbConnection().use { duckdb ->
@@ -687,6 +662,106 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
                     assertThat(rs.getLong(1)).`as`(sql).isEqualTo(expected)
                 }
             }
+        }
+    }
+}
+
+private fun queryStoredStats(
+        isolated: DucklakeCatalogGenerator.IsolatedCatalog,
+        tableName: String,
+        columnName: String): Map<String, StoredColumnStats> {
+    DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { connection ->
+        connection.prepareStatement(
+                "SELECT f.path, s.column_size_bytes, s.value_count, s.null_count, " +
+                        "s.min_value, s.max_value, s.contains_nan " +
+                        "FROM ducklake_file_column_stats s " +
+                        "JOIN ducklake_data_file f ON f.data_file_id = s.data_file_id " +
+                        "JOIN ducklake_column c ON c.table_id = s.table_id AND c.column_id = s.column_id " +
+                        "JOIN ducklake_table t ON t.table_id = s.table_id " +
+                        "WHERE t.table_name = ? AND c.column_name = ? " +
+                        "AND t.end_snapshot IS NULL AND c.end_snapshot IS NULL AND f.end_snapshot IS NULL")
+                .use { statement ->
+                    statement.setString(1, tableName)
+                    statement.setString(2, columnName)
+                    statement.executeQuery().use { rs ->
+                        val out = linkedMapOf<String, StoredColumnStats>()
+                        while (rs.next()) {
+                            val path = rs.getString(1)
+                            val size = rs.getLong(2)
+                            val valueCount = rs.getLong(3).takeUnless { rs.wasNull() }
+                            val nullCount = rs.getLong(4).takeUnless { rs.wasNull() }
+                            val minValue = rs.getString(5)
+                            val maxValue = rs.getString(6)
+                            val containsNan = rs.getBoolean(7).takeUnless { rs.wasNull() }
+                            out[path] = StoredColumnStats(
+                                    path, size, valueCount, nullCount, minValue, maxValue, containsNan)
+                        }
+                        return out
+                    }
+                }
+    }
+}
+
+private data class CatalogCounts(
+        val snapshotCount: Long,
+        val dataFileCount: Long,
+        val columnStatsCount: Long,
+        val columnMappingCount: Long)
+
+private fun queryCatalogCounts(
+        isolated: DucklakeCatalogGenerator.IsolatedCatalog,
+        tableName: String): CatalogCounts {
+    DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { connection ->
+        fun scalar(sql: String): Long = connection.prepareStatement(sql).use { stmt ->
+            if (sql.contains("?")) {
+                stmt.setString(1, tableName)
+            }
+            stmt.executeQuery().use { rs ->
+                check(rs.next())
+                rs.getLong(1)
+            }
+        }
+        return CatalogCounts(
+                snapshotCount = scalar("SELECT count(*) FROM ducklake_snapshot"),
+                dataFileCount = scalar(
+                        "SELECT count(*) FROM ducklake_data_file f " +
+                                "JOIN ducklake_table t ON t.table_id = f.table_id " +
+                                "WHERE t.table_name = ? AND t.end_snapshot IS NULL"),
+                columnStatsCount = scalar(
+                        "SELECT count(*) FROM ducklake_file_column_stats s " +
+                                "JOIN ducklake_table t ON t.table_id = s.table_id " +
+                                "WHERE t.table_name = ? AND t.end_snapshot IS NULL"),
+                columnMappingCount = scalar("SELECT count(*) FROM ducklake_column_mapping"))
+    }
+}
+
+private fun querySplitPaths(
+        isolated: DucklakeCatalogGenerator.IsolatedCatalog,
+        tableName: String,
+        columnName: String,
+        domain: Domain): List<String> {
+    val config = DucklakeConfig()
+            .setCatalogDatabaseUrl(isolated.jdbcUrl)
+            .setCatalogDatabaseUser(isolated.user)
+            .setCatalogDatabasePassword(isolated.password)
+            .setDataPath(isolated.dataDir.toAbsolutePath().toString())
+    JdbcDucklakeCatalog(config.toCatalogConfig()).use { catalog: DucklakeCatalog ->
+        val snapshotId = catalog.currentSnapshotId
+        val table = catalog.getTable("test_schema", tableName, snapshotId)!!
+        val column = catalog.getTableColumns(table.tableId, snapshotId).single { it.columnName == columnName }
+        val handle = DucklakeColumnHandle(column.columnId, columnName, domain.type, true)
+        val tableHandle = DucklakeTableHandle(
+                "test_schema", tableName, table.tableId, snapshotId,
+                TupleDomain.withColumnDomains(mapOf(handle to domain)), TupleDomain.all())
+        val splitManager = DucklakeSplitManager(
+                catalog, config, DucklakePathResolver(catalog, config), NoopSplitAffinityProvider())
+        splitManager.getSplits(null, SESSION, tableHandle, mutableSetOf(), Constraint.alwaysTrue()).use { source ->
+            val paths = mutableListOf<String>()
+            while (!source.isFinished) {
+                source.getNextBatch(1000, DynamicFilterSnapshot.EMPTY).get()
+                        .forEach { paths += (it as DucklakeSplit).dataFilePath }
+            }
+            return paths
         }
     }
 }

@@ -538,7 +538,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     val meta = chunk.takeIf { it.isSetMeta_data() }?.meta_data
                         ?: malformedFooter("Malformed parquet footer $location: missing column chunk metadata")
                     validateColumnChunkOffsets(chunk, meta, rowGroup.getNum_rows(), dataEnd, location)
-                    validateColumnChunkStats(descriptors[colIndex], meta, location)
+                    validateColumnChunkStats(descriptors[colIndex], meta, rowGroup.getNum_rows(), location)
                 }
             }
             if (rowGroupRowsSum != thriftMetadata.getNum_rows()) {
@@ -696,6 +696,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
         private fun validateColumnChunkStats(
                 descriptor: org.apache.parquet.column.ColumnDescriptor,
                 meta: org.apache.parquet.format.ColumnMetaData,
+                rowGroupNumRows: Long,
                 location: String) {
             val leaf = descriptor.primitiveType
             val actualPath = if (meta.isSetPath_in_schema()) meta.path_in_schema else null
@@ -703,6 +704,11 @@ class DucklakeAddFilesProcedure @Inject constructor(
                 malformedFooter(
                         "Malformed parquet footer $location: chunk path $actualPath, " +
                                 "expected ${descriptor.path.toList()}")
+            }
+            if (descriptor.maxRepetitionLevel == 0 && meta.num_values != rowGroupNumRows) {
+                malformedFooter(
+                        "Malformed parquet footer $location: non-repeated column has num_values=${meta.num_values}, " +
+                                "expected row group num_rows=$rowGroupNumRows")
             }
             val expectedPhysical = DucklakeStatsExtractor.physicalType(leaf)
             if (meta.isSetType() && expectedPhysical != null && meta.getType() != expectedPhysical) {

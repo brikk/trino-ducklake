@@ -36,7 +36,7 @@ class TestPublishedReplayConformance {
             connection.createStatement().use { statement ->
                 statement.executeQuery("PRAGMA version").use { rows ->
                     assertThat(rows.next()).isTrue()
-                    assertThat(rows.getString(2)).isEqualTo("d54cbbe3df")
+                    assertThat(rows.getString(2)).isEqualTo("8d78114e90")
                 }
             }
             connection.prepareStatement("SELECT ?::DOUBLE,?::FLOAT,CAST(?::DOUBLE AS VARCHAR),CAST(?::FLOAT AS VARCHAR)").use { query ->

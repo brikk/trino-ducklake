@@ -79,7 +79,7 @@ class TestR07ConsumerTrial {
                     assertThat(profile.unsignedExtensionsAllowed).isNull()
                     assertThat(profile.ducklakeExtensionVersion).isNull()
                 } else {
-                    assertThat(profile.sqlEngineSourceId).isEqualTo("d54cbbe3df")
+                    assertThat(profile.sqlEngineSourceId).isEqualTo("8d78114e90")
                     assertThat(profile.unsignedExtensionsAllowed).isFalse()
                 }
                 if (lane == Lane.JAVA_QUACK) assertThat(profile.jdbcDriverVersion).isEqualTo("0.13.0")
@@ -1067,19 +1067,19 @@ class TestR07ConsumerTrial {
         fun native(sql: String) = DriverManager.getConnection("jdbc:duckdb:").use { c -> c.createStatement().use { s ->
             val jar = Path.of(Class.forName("org.duckdb.DuckDBDriver").protectionDomain.codeSource.location.toURI())
             val hash = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(jar)).joinToString("") { "%02x".format(it) }
-            check(hash == "6cb8b0e0fc51b2e45aead2d2c1e1fd09dd10267db2966e69aaab0de67319f826") {
-                "Expected Maven Central DuckDB JDBC 2.0.0.1, got $jar (SHA-256 $hash)"
+            check(hash == "3f55cea5cac918c8b4f0519be019f2323fffbdc482dfcd5f73f54189ba9ad5ce") {
+                "Expected Maven Central DuckDB JDBC 2.0.1.0, got $jar (SHA-256 $hash)"
             }
             s.execute("INSTALL ducklake; LOAD ducklake")
-            s.executeQuery("PRAGMA version").use { r -> check(r.next()); check(r.getString(2) == "d54cbbe3df") }
+            s.executeQuery("PRAGMA version").use { r -> check(r.next()); check(r.getString(2) == "8d78114e90") }
             s.executeQuery("SELECT extension_version FROM duckdb_extensions() WHERE extension_name='ducklake'").use { r ->
-                check(r.next()); check(r.getString(1) == "417a9117f5")
+                check(r.next()); check(r.getString(1) == "08089b16dc")
             }
             val extension = when (lane) { Lane.POSTGRES -> "postgres"; Lane.MYSQL -> "mysql"; Lane.LOCAL -> null; else -> "quack" }
             if (extension != null) {
                 s.execute("INSTALL $extension; LOAD $extension")
                 val name = if (extension == "quack") "quack" else "${extension}_scanner"
-                val expected = when (extension) { "postgres" -> "c0f5a3c0c4"; "mysql" -> "f7fc0d4271"; else -> "f96420ed46" }
+                val expected = when (extension) { "postgres" -> "8b9d0bbe8d"; "mysql" -> "e04d8eef94"; else -> "3bc63c01f8" }
                 s.executeQuery("SELECT extension_version FROM duckdb_extensions() WHERE extension_name='$name'").use { r ->
                     check(r.next()); check(r.getString(1) == expected)
                 }

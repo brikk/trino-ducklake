@@ -201,7 +201,7 @@ build_fixture "$spi_dir" "$connector_version" "trino-spi-483.jar"
 expect_fail "forbidden trino-spi jar in archive" "$verify_script" "v${connector_version}" "$spi_dir"
 
 test_jar_dir="$tmp_root/with-test-jar"
-build_fixture "$test_jar_dir" "$connector_version" "" "duckdb_jdbc-2.0.0.1.jar"
+build_fixture "$test_jar_dir" "$connector_version" "" "duckdb_jdbc-2.0.1.0.jar"
 expect_fail "forbidden test-only duckdb_jdbc jar in archive" "$verify_script" "v${connector_version}" "$test_jar_dir"
 
 wrong_root_dir="$tmp_root/wrong-root"

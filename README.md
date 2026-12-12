@@ -11,7 +11,7 @@ backend for a Trino cluster or a lake shared with DuckDB.
 | Trino | **483 or 484**, with a separate plugin archive for each version |
 | DuckLake catalog format | **1.0** read/write, subject to the limits below |
 | Catalog library | **0.18.0**; this library version is not the DuckLake format version |
-| DuckDB interoperability | **DuckDB 2.0.0**, JDBC **2.0.0.1**; initialize DuckLake **1.0** explicitly |
+| DuckDB interoperability | **DuckDB 2.0.1**, JDBC **2.0.1.0**; initialize DuckLake **1.0** explicitly |
 | Data and delete files | Parquet data; Parquet positional deletes and Puffin deletion vectors |
 
 Install the archive matching your Trino version **exactly**. Do not mix JARs from
@@ -76,7 +76,7 @@ Development and verification instructions are in [dev-docs](dev-docs/README.md).
 
 The metadata database must already contain a compatible DuckLake schema. Trino
 does **not** initialize or migrate that schema. Use a DuckDB/DuckLake version
-compatible with DuckLake 1.0; the maintained interoperability version is DuckDB 2.0.0.
+compatible with DuckLake 1.0; the maintained interoperability version is DuckDB 2.0.1.
 New DuckDB 2.0 lakes otherwise default to 1.1. Disable automatic migration and select
 1.0 explicitly; do not edit a stored catalog version string.
 The bootstrap DuckDB process also needs its own access and credentials for the data storage.

@@ -111,7 +111,7 @@ class TestPublishedNestedReads {
             connection.createStatement().use { statement ->
                 statement.execute("INSTALL ducklake; LOAD ducklake")
                 statement.executeQuery("PRAGMA version").use { rows ->
-                    check(rows.next() && rows.getString(2) == "d54cbbe3df")
+                    check(rows.next() && rows.getString(2) == "8d78114e90")
                 }
                 if (pg != null) statement.execute("INSTALL postgres; LOAD postgres")
                 val target = pg?.getDuckDbAttachUri() ?: "ducklake:$db"

@@ -94,7 +94,7 @@ tested configuration. Use PostgreSQL when both engines need to share a catalog.
 ### Local DuckDB
 
 Use `jdbc:duckdb:/absolute/path/to/metadata.db`; username/password are not needed.
-Add the compatible `org.duckdb:duckdb_jdbc:2.0.0.1` JAR to the plugin directory:
+Add the compatible `org.duckdb:duckdb_jdbc:2.0.1.0` JAR to the plugin directory:
 it is a test dependency, not bundled with the normal plugin. Initialize the file's
 DuckLake metadata schema before starting Trino.
 

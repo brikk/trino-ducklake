@@ -66,7 +66,7 @@ class TestDucklakeReleasedQuack {
 
     private fun native(server: TestingDucklakeDuckDbQuackCatalogServer, sql: String) {
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
-            assertThat(connection.javaClass.protectionDomain.codeSource.location.path).endsWith("duckdb_jdbc-2.0.0.1.jar")
+            assertThat(connection.javaClass.protectionDomain.codeSource.location.path).endsWith("duckdb_jdbc-2.0.1.0.jar")
             connection.createStatement().use { statement ->
                 statement.execute("INSTALL ducklake; LOAD ducklake; INSTALL quack; LOAD quack")
                 statement.execute("CREATE SECRET (TYPE quack, TOKEN '${server.getToken()}')")

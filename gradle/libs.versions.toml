@@ -2,7 +2,7 @@
 # Match brikk-sql 0.21.0's published Kotlin runtime instead of forcing an older stdlib.
 kotlin = "2.4.10"
 adbc = "0.21.0"
-duckdb = "2.0.0.1"
+duckdb = "2.0.1.0"
 quack-jdbc = "0.13.0"
 arrow = "18.3.0"
 terpal-sql-plugin = "2.3.0-2.0.1.PL"

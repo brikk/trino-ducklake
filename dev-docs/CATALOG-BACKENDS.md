@@ -18,7 +18,7 @@ Normal catalog/replay dependencies are release **0.18.0**. The
 separately selected [experimental planning mode](CATALOG-CANDIDATE.md) uses the same pinned
 artifacts, not a moving API floor.
 Current user configuration is in [REFERENCE.md](../REFERENCE.md#catalog-configuration).
-Normal test drivers are DuckDB JDBC **2.0.0.1** and Java Quack JDBC **0.13.0**.
+Normal test drivers are DuckDB JDBC **2.0.1.0** and Java Quack JDBC **0.13.0**.
 The catalog also qualifies Java Quack JDBC 0.13.0 upstream (Java 17, signed
 DuckDB 2.0 peer); this connector retains its own scoped worker/session checks.
 That driver qualification does not close the remaining deployment/authentication gates.

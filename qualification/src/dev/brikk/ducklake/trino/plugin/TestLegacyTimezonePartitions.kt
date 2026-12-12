@@ -93,9 +93,9 @@ class TestLegacyTimezonePartitions {
         fun native(version: String, sql: String, migrate: Boolean = false) = DriverManager.getConnection("jdbc:duckdb:").use { c ->
             c.createStatement().use { s ->
                 s.execute("INSTALL ducklake; LOAD ducklake")
-                s.executeQuery("PRAGMA version").use { r -> check(r.next()); check(r.getString(2) == "d54cbbe3df") }
+                s.executeQuery("PRAGMA version").use { r -> check(r.next()); check(r.getString(2) == "8d78114e90") }
                 s.executeQuery("SELECT extension_version FROM duckdb_extensions() WHERE extension_name='ducklake'").use { r ->
-                    check(r.next()); check(r.getString(1) == "417a9117f5")
+                    check(r.next()); check(r.getString(1) == "08089b16dc")
                 }
                 s.execute("ATTACH 'ducklake:$db' AS lake(DATA_PATH '$data',DUCKLAKE_VERSION '$version',AUTOMATIC_MIGRATION $migrate,DATA_INLINING_ROW_LIMIT 0)")
                 s.execute(sql)

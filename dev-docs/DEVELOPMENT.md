@@ -57,11 +57,12 @@ cross-engine tests install DuckDB extensions and need network access or an exist
 compatible extension cache. Required fixtures and actual JUnit execution matter:
 inspect XML failures/errors/skips, not just a green command exit.
 
-- The default native JDBC producer is **2.0.0.1**, with PostgreSQL fixtures. Native
+- The default native JDBC producer is **2.0.1.0**, with PostgreSQL fixtures. Native
   setup selects DuckLake **1.0**, with automatic migration disabled. The optional
   direct-Java Quack fixture uses **quack-jdbc 0.13.0**; neither driver is bundled.
-  The corpus is pinned to `417a9117f590e8141742ac0579d02f6a90162e37`, matching
-  signed DuckLake `417a9117f5`. Replay uses `ReplaySetupFormat.DUCKLAKE_1_0` to
+  The corpus is pinned to `1f386d5185002281360be5b51771da273a72f1d5` (upstream
+  DuckLake `v2.0-cyanoptera` DuckDB v2.0.1 alignment), paired with signed DuckLake
+  `08089b16dc`. Replay uses `ReplaySetupFormat.DUCKLAKE_1_0` to
   set the native default; corpus SQL/goldens and explicit format options are unchanged.
   The normal suite selects both mirror and execution format scope 1.0: explicit
   1.1 fixtures halt visibly, retaining prior outcomes and never counting as passed

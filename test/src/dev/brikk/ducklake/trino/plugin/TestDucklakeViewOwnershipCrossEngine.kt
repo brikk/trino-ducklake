@@ -193,7 +193,7 @@ class TestDucklakeViewOwnershipCrossEngine : AbstractDucklakeCrossEngineTest() {
             assertHistoricalViewVisible(pinnedSession, viewName)
 
             assertThatThrownBy { computeActual(pinnedSession, "DROP VIEW $trinoName") }
-                .hasMessageContaining(viewName)
+                .hasMessageContaining("mutations are disabled while read snapshot is pinned")
 
             assertDuckdbViewUnchanged(viewName, seeded, 101L, comment)
         }
@@ -218,7 +218,8 @@ class TestDucklakeViewOwnershipCrossEngine : AbstractDucklakeCrossEngineTest() {
             withMetadata { _, metadata, _ ->
                 assertThat(metadata.isView(pinnedSession, schemaTableName)).isTrue()
                 assertThatThrownBy { metadata.dropView(pinnedSession, schemaTableName) }
-                    .isInstanceOf(ViewNotFoundException::class.java)
+                    .isInstanceOf(TrinoException::class.java)
+                    .hasMessageContaining("mutations are disabled while read snapshot is pinned")
             }
 
             assertDuckdbViewUnchanged(viewName, seeded, 202L, comment)
@@ -245,7 +246,7 @@ class TestDucklakeViewOwnershipCrossEngine : AbstractDucklakeCrossEngineTest() {
             assertThatThrownBy {
                 computeActual(pinnedSession, "ALTER VIEW $trinoName RENAME TO test_schema.$targetName")
             }
-                .hasMessageContaining(viewName)
+                .hasMessageContaining("mutations are disabled while read snapshot is pinned")
 
             assertDuckdbViewUnchanged(viewName, seeded, 301L, comment)
             assertViewAbsentEverywhere(targetName)
@@ -273,7 +274,8 @@ class TestDucklakeViewOwnershipCrossEngine : AbstractDucklakeCrossEngineTest() {
             withMetadata { _, metadata, _ ->
                 assertThat(metadata.isView(pinnedSession, source)).isTrue()
                 assertThatThrownBy { metadata.renameView(pinnedSession, source, target) }
-                    .isInstanceOf(ViewNotFoundException::class.java)
+                    .isInstanceOf(TrinoException::class.java)
+                    .hasMessageContaining("mutations are disabled while read snapshot is pinned")
             }
 
             assertDuckdbViewUnchanged(viewName, seeded, 302L, comment)
@@ -302,11 +304,11 @@ class TestDucklakeViewOwnershipCrossEngine : AbstractDucklakeCrossEngineTest() {
             assertThatThrownBy {
                 computeActual(pinnedSession, "COMMENT ON VIEW $trinoName IS 'hijacked view comment'")
             }
-                .hasMessageContaining(viewName)
+                .hasMessageContaining("mutations are disabled while read snapshot is pinned")
             assertThatThrownBy {
                 computeActual(pinnedSession, "COMMENT ON COLUMN $trinoName.answer IS 'hijacked col comment'")
             }
-                .hasMessageContaining(viewName)
+                .hasMessageContaining("mutations are disabled while read snapshot is pinned")
 
             assertDuckdbViewUnchanged(viewName, seeded, 401L, comment)
         }
@@ -331,7 +333,8 @@ class TestDucklakeViewOwnershipCrossEngine : AbstractDucklakeCrossEngineTest() {
                 assertThatThrownBy {
                     metadata.setViewComment(pinnedSession, schemaTableName, Optional.of("hijacked view comment"))
                 }
-                    .isInstanceOf(ViewNotFoundException::class.java)
+                    .isInstanceOf(TrinoException::class.java)
+                    .hasMessageContaining("mutations are disabled while read snapshot is pinned")
                 assertThatThrownBy {
                     metadata.setViewColumnComment(
                         pinnedSession,
@@ -340,7 +343,8 @@ class TestDucklakeViewOwnershipCrossEngine : AbstractDucklakeCrossEngineTest() {
                         Optional.of("hijacked col comment"),
                     )
                 }
-                    .isInstanceOf(ViewNotFoundException::class.java)
+                    .isInstanceOf(TrinoException::class.java)
+                    .hasMessageContaining("mutations are disabled while read snapshot is pinned")
             }
 
             assertDuckdbViewUnchanged(viewName, seeded, 402L, comment)

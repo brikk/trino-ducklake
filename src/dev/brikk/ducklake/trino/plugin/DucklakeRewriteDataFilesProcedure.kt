@@ -94,12 +94,11 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         private val typeConverter: DucklakeTypeConverter,
         private val pathResolver: DucklakePathResolver,
         private val splitManager: DucklakeSplitManager,
-        pageSourceProviderFactory: DucklakePageSourceProviderFactory,
+        private val pageSourceProviderFactory: DucklakePageSourceProviderFactory,
         nodeVersion: NodeVersion,
 ) : Provider<Procedure> {
     private val trinoVersion: String = nodeVersion.toString()
     private val writerOptions: ParquetWriterOptions = ParquetWriterOptions.builder().build()
-    private val pageSourceProvider: DucklakePageSourceProvider = pageSourceProviderFactory.createPageSourceProvider()
     internal val discoveryCursors = DucklakeRewriteDiscoveryCursors()
 
     override fun get(): Procedure =
@@ -214,11 +213,12 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         }
 
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
+        val pageSourceProvider: DucklakePageSourceProvider = pageSourceProviderFactory.createPageSourceProvider()
         val outputs = mutableListOf<MergedOutput>()
         val sourceIds = mutableSetOf<Long>()
         for ((group, splits) in groups) {
             outputs += GroupWriter(fileSystem, tableDataPath, tableHandle, columnHandles, allCatalogColumns,
-                    columnTypes, reclaimSourcesImmediately, targetSize, group).write(session, splits)
+                    columnTypes, reclaimSourcesImmediately, targetSize, group).write(session, pageSourceProvider, splits)
             sourceIds += splits.mapNotNull { candidatesByPath[it.dataFilePath]?.dataFileId }
         }
 
@@ -882,6 +882,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
     }
 
     private fun pageSource(
+            pageSourceProvider: DucklakePageSourceProvider,
             session: ConnectorSession,
             tableHandle: DucklakeTableHandle,
             split: DucklakeSplit,
@@ -937,14 +938,17 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         private var minBegin = Long.MAX_VALUE
         private var maxBegin = Long.MIN_VALUE
 
-        fun write(session: ConnectorSession, splits: List<DucklakeSplit>): List<MergedOutput> {
+        fun write(
+                session: ConnectorSession,
+                pageSourceProvider: DucklakePageSourceProvider,
+                splits: List<DucklakeSplit>): List<MergedOutput> {
             var success = false
             try {
                 // $row_id prefers a source's embedded lineage over rowIdStart+position, so
                 // recompaction keeps original ids, and is injected before delete filtering.
                 val readColumns = columnHandles + VirtualKind.ROW_SNAPSHOT_ID.columnHandle() + VirtualKind.ROW_ID.columnHandle()
                 for (split in splits) {
-                    DucklakePageSourceDrains.drain(pageSource(session, tableHandle, split, readColumns)) { sourcePage ->
+                    DucklakePageSourceDrains.drain(pageSource(pageSourceProvider, session, tableHandle, split, readColumns)) { sourcePage ->
                         addPage(sourcePage.page, split.beginSnapshot)
                     }
                 }

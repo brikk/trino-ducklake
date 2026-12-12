@@ -382,6 +382,125 @@ class TestDucklakeColumnTreeCache {
     }
 
     @Test
+    fun rejectedMemoryReservationDoesNotPublishEntryOrCorruptBytesAndWaiterReloads() {
+        val leaderEntered = CountDownLatch(1)
+        val releaseLeader = CountDownLatch(1)
+        val callsForKey2 = AtomicInteger(0)
+        val catalog = stubCatalog { tableId, snapshotId ->
+            if (tableId == 2L) {
+                val attempt = callsForKey2.incrementAndGet()
+                if (attempt == 1) {
+                    leaderEntered.countDown()
+                    check(releaseLeader.await(5, TimeUnit.SECONDS)) { "Timed out waiting for release" }
+                }
+            }
+            listOf(column(tableId, snapshotId))
+        }
+        val rejectReservations = AtomicBoolean(false)
+        val observedReservations = CopyOnWriteArrayList<Long>()
+        val cache = DucklakeColumnTreeCache(catalog) { proposedBytes ->
+            observedReservations.add(proposedBytes)
+            if (rejectReservations.get()) {
+                throw IllegalStateException("memory reservation rejected")
+            }
+        }
+
+        // Seed one valid entry so we can detect retainedBytes corruption on rejected inserts.
+        assertThat(cache.get(1L, 10L)).containsExactly(column(1L, 10L))
+        val singleEntryBytes = observedReservations.single()
+
+        rejectReservations.set(true)
+        val waiterThreadRef = AtomicReference<Thread>()
+        val waiterStarted = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val leader = executor.submit<List<DucklakeColumn>> { cache.get(2L, 20L) }
+            assertThat(leaderEntered.await(5, TimeUnit.SECONDS)).isTrue()
+
+            val waiter = executor.submit<List<DucklakeColumn>> {
+                waiterThreadRef.set(Thread.currentThread())
+                waiterStarted.countDown()
+                cache.get(2L, 20L)
+            }
+            assertThat(waiterStarted.await(5, TimeUnit.SECONDS)).isTrue()
+            awaitThreadWaiting(waiterThreadRef.get())
+
+            releaseLeader.countDown()
+            assertThatThrownBy { leader.get(5, TimeUnit.SECONDS) }
+                    .hasCauseInstanceOf(IllegalStateException::class.java)
+                    .hasMessageContaining("memory reservation rejected")
+            // Waiter must not receive an unreserved cached entry; it must reload and hit the same reservation gate.
+            assertThatThrownBy { waiter.get(5, TimeUnit.SECONDS) }
+                    .hasCauseInstanceOf(IllegalStateException::class.java)
+                    .hasMessageContaining("memory reservation rejected")
+            assertThat(callsForKey2.get()).isEqualTo(2)
+
+            // Subsequent lookup once reservation is allowed must reload and propose the exact uncorrupted total.
+            rejectReservations.set(false)
+            assertThat(cache.get(2L, 20L)).containsExactly(column(2L, 20L))
+            assertThat(callsForKey2.get()).isEqualTo(3)
+            assertThat(observedReservations.last()).isEqualTo(2L * singleEntryBytes)
+            assertThat(cache.get(2L, 20L)).containsExactly(column(2L, 20L))
+            assertThat(callsForKey2.get()).isEqualTo(3)
+        }
+        finally {
+            releaseLeader.countDown()
+            executor.shutdownNow()
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue()
+        }
+    }
+
+    @Test
+    fun rejectedMemoryReservationOnOverflowPreservesExistingCacheAndBytesAndReloads() {
+        val calls = AtomicInteger(0)
+        val catalog = stubCatalog { tableId, snapshotId ->
+            calls.incrementAndGet()
+            listOf(column(tableId, snapshotId))
+        }
+        val rejectOverflow = AtomicBoolean(false)
+        val observedReservations = CopyOnWriteArrayList<Long>()
+        val cache = DucklakeColumnTreeCache(catalog) { proposedBytes ->
+            observedReservations.add(proposedBytes)
+            if (rejectOverflow.get()) {
+                throw IllegalStateException("overflow reservation rejected")
+            }
+        }
+
+        cache.get(1L, 0L)
+        val singleEntryBytes = observedReservations.single()
+        for (snapshot in 1L until 2048L) {
+            cache.get(1L, snapshot)
+        }
+        assertThat(calls.get()).isEqualTo(2048)
+        assertThat(observedReservations.last()).isEqualTo(2048L * singleEntryBytes)
+
+        // Reject the 2049th (overflow) reservation: existing entries and retainedBytes must stay intact.
+        rejectOverflow.set(true)
+        assertThatThrownBy { cache.get(1L, 2048L) }
+                .isInstanceOf(IllegalStateException::class.java)
+                .hasMessage("overflow reservation rejected")
+        assertThat(calls.get()).isEqualTo(2049)
+        assertThat(observedReservations.last()).isEqualTo(singleEntryBytes)
+
+        // Existing entries were NOT cleared when the overflow reservation was rejected.
+        cache.get(1L, 0L)
+        cache.get(1L, 2047L)
+        assertThat(calls.get()).isEqualTo(2049)
+
+        // Next lookup for the rejected key reloads and, once allowed, performs the overflow clear cleanly.
+        rejectOverflow.set(false)
+        assertThat(cache.get(1L, 2048L)).containsExactly(column(1L, 2048L))
+        assertThat(calls.get()).isEqualTo(2050)
+        assertThat(observedReservations.last()).isEqualTo(singleEntryBytes)
+
+        cache.get(1L, 2048L)
+        assertThat(calls.get()).isEqualTo(2050)
+        cache.get(1L, 0L)
+        assertThat(calls.get()).isEqualTo(2051)
+        assertThat(observedReservations.last()).isEqualTo(2L * singleEntryBytes)
+    }
+
+    @Test
     fun rewriteDataFilesScopesPageSourceProviderPerInvocationNotConnectorLifetime() {
         val fs = MemoryFileSystem()
         val file1Path = Location.of("memory:///main/t/file1.parquet")

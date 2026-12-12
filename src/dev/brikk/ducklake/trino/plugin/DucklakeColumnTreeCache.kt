@@ -100,15 +100,19 @@ internal class DucklakeColumnTreeCache(
     private fun publish(key: Key, tree: List<DucklakeColumn>): List<DucklakeColumn> =
         synchronized(stateLock) {
             trees[key]?.let { return it }
-            if (trees.size >= MAX_ENTRIES) {
+            val overflow = trees.size >= MAX_ENTRIES
+            // Conservative retained-size reservation: map/key/list/record/boxed fields plus UTF-16
+            // string storage (also covers compact strings). Reserve the proposed total BEFORE
+            // mutating cache entries or retainedBytes so a rejected reservation leaves existing
+            // entries, byte accounting, and subsequent lookups intact.
+            val entryBytes = retainedSizeBytes(tree)
+            val proposedBytes = if (overflow) entryBytes else retainedBytes + entryBytes
+            reportSharedMemory(proposedBytes)
+            if (overflow) {
                 trees.clear()
-                retainedBytes = 0L
             }
             trees[key] = tree
-            // Conservative retained-size reservation: map/key/list/record/boxed fields plus UTF-16
-            // string storage (also covers compact strings). Serialized under stateLock with updates.
-            retainedBytes += retainedSizeBytes(tree)
-            reportSharedMemory(retainedBytes)
+            retainedBytes = proposedBytes
             tree
         }
 

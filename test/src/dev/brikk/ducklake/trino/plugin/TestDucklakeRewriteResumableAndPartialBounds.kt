@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
 import java.nio.file.Path
+import java.sql.DriverManager
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -166,6 +167,57 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
             assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$table WHERE c3 = 6", 300L)
             val expectedTotal = (1..3).sumOf { era -> (1..5).sumOf { part -> (era * 10 + part).toLong() } } + 300L
             assertThat(computeScalar("SELECT sum(v) FROM $table")).isEqualTo(expectedTotal)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun nonContiguousEraKeysWithDistinctPartialMaxCompleteAcrossCutoffWithoutCycling() {
+        val tableName = "non_contiguous_partial_max_eras"
+        val table = "test_schema.$tableName"
+        try {
+            createNonContiguousPartialMaxFixture(tableName)
+            assertFileCount(table, 17)
+
+            withInstrumentedProcedure { harness ->
+                // Coarse group c1 = 1 is ordered [A, B1..B15, A], where A is ByPartitionColumns(c0)
+                // and B1..B15 have distinct ByFileSnapshot(begin_i, partial_max) era keys spanning
+                // the rename c0 -> c1. With max_compacted_files=2 (probe budget 16):
+                // Call 1 probes A + B1..B15 (16 probes, 1 historical query), stops before the
+                // second A, and saves a bounded resume cursor carrying pending unmatched era A.
+                val call1 = harness.invoke(tableName, partial = false, maxCompactedFiles = 2L)
+                assertThat(call1.historicalColumnQueries).isLessThanOrEqualTo(2)
+                assertThat(call1.commits).isZero()
+                assertThat(call1.outputFilesCreated).isZero()
+                assertThat(harness.cursorCount()).isEqualTo(1)
+                assertThat(harness.pendingEraCount(tableName))
+                        .`as`("dead ByFileSnapshot eras B1..B14 dropped; only pending A + B15 carried")
+                        .isBetween(1, 2)
+                assertFileCount(table, 17)
+
+                // Call 2 resumes at the next unprocessed file (the second A), matches it against
+                // the carried pending first A, compacts the pair [A, A], and clears the cursor.
+                val call2 = harness.invoke(tableName, partial = false, maxCompactedFiles = 2L)
+                assertThat(call2.historicalColumnQueries).isLessThanOrEqualTo(1)
+                assertThat(call2.commits).`as`("call 2 must pair carried first A with second A").isEqualTo(1)
+                assertThat(call2.outputFilesCreated).isEqualTo(1)
+                assertThat(harness.cursorCount()).`as`("cursor cleared after completing pass").isZero()
+                assertFileCount(table, 16)
+
+                // Call 3 sees only the 15 remaining distinct B1..B15 singletons (<= 16 probes),
+                // performs 0 commits, leaves 0 cursors, and does not cycle or fail.
+                val call3 = harness.invoke(tableName, partial = false, maxCompactedFiles = 2L)
+                assertThat(call3.commits).isZero()
+                assertThat(call3.outputFilesCreated).isZero()
+                assertThat(harness.cursorCount()).isZero()
+                assertFileCount(table, 16)
+            }
+
+            val expectedSum = 100L + 200L + (1..15).sumOf { it.toLong() }
+            assertThat(computeScalar("SELECT sum(v) FROM $table WHERE c1 = 1")).isEqualTo(expectedSum)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$table WHERE c1 = 1", expectedSum)
         }
         finally {
             tryDropTable(table)
@@ -410,6 +462,59 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
         }
     }
 
+    private fun createNonContiguousPartialMaxFixture(tableName: String) {
+        val table = "test_schema.$tableName"
+        val renameSnapshot: Long
+        createDuckdbConnection().use { connection ->
+            connection.createStatement().use { statement ->
+                // Single coarse group (c = 1) with 17 files ordered [A, B1..B15, A]:
+                // file 1 (v=100) and file 17 (v=200) have partial_max=NULL -> ByPartitionColumns(c0).
+                // files 2..16 (v=1..15) get partial_max=renameSnapshot so their era keys become
+                // distinct ByFileSnapshot(begin_i, renameSnapshot) values between the two A files.
+                statement.execute("CREATE TABLE ducklake_db.$table (c0 INT, v INT)")
+                statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                        "schema => 'test_schema', table_name => '$tableName')")
+                statement.execute("ALTER TABLE ducklake_db.$table SET PARTITIONED BY (c0)")
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (1, 100)")
+                for (i in 1..15) {
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (1, $i)")
+                }
+                statement.execute("INSERT INTO ducklake_db.$table VALUES (1, 200)")
+                statement.execute("ALTER TABLE ducklake_db.$table RENAME COLUMN c0 TO c1")
+                renameSnapshot = currentSnapshotId()
+            }
+        }
+        val isolated = getIsolatedCatalog()
+        DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { conn ->
+            val fileIds = activeFileIdsInOrder(conn, tableName)
+            check(fileIds.size == 17) { "Expected 17 files for $tableName, found ${fileIds.size}" }
+            conn.prepareStatement("UPDATE ducklake_data_file SET partial_max = ? WHERE data_file_id = ?").use { update ->
+                for (middleFileId in fileIds.subList(1, 16)) {
+                    update.setLong(1, renameSnapshot)
+                    update.setLong(2, middleFileId)
+                    update.executeUpdate()
+                }
+            }
+        }
+    }
+
+    private fun activeFileIdsInOrder(conn: java.sql.Connection, tableName: String): List<Long> {
+        val fileIds = mutableListOf<Long>()
+        conn.prepareStatement(
+                "SELECT df.data_file_id FROM ducklake_data_file df " +
+                        "JOIN ducklake_table t ON df.table_id = t.table_id " +
+                        "WHERE t.table_name = ? AND df.end_snapshot IS NULL " +
+                        "ORDER BY df.begin_snapshot, df.path").use { select ->
+            select.setString(1, tableName)
+            select.executeQuery().use { rs ->
+                while (rs.next()) {
+                    fileIds.add(rs.getLong(1))
+                }
+            }
+        }
+        return fileIds
+    }
+
     private fun createProbeExhaustionPartialFixture(tableName: String, unrelatedName: String): Long {
         val table = "test_schema.$tableName"
         var validPairFirstSnapshot = 0L
@@ -574,6 +679,12 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
         }
 
         fun cursorCount(): Int = procedure.discoveryCursors.size()
+
+        fun pendingEraCount(tableName: String): Int {
+            val snap = catalog.currentSnapshotId
+            val tableId = catalog.getTable("test_schema", tableName, snap)?.tableId ?: return 0
+            return procedure.discoveryCursors.get(tableId).cursor?.pendingUnmatchedByEra?.size ?: 0
+        }
 
         fun snapshotStats(): CallStats = CallStats(
                 historicalColumnQueries.get(),

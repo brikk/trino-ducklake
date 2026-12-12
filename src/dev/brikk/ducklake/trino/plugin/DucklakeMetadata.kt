@@ -164,7 +164,8 @@ class DucklakeMetadata(
                 tableName.schemaName,
                 tableName.tableName,
                 table.tableId,
-                snapshotId)
+                snapshotId,
+                snapshotPinned = queryVersion.isPresent || snapshotResolver.isUserReadPinned(session))
     }
 
     override fun getTableMetadata(session: ConnectorSession, tableHandle: ConnectorTableHandle): ConnectorTableMetadata
@@ -332,21 +333,26 @@ class DucklakeMetadata(
     override fun getStatisticsCollectionMetadata(
             session: ConnectorSession,
             tableHandle: ConnectorTableHandle,
-            analyzeProperties: Map<String, Any>): ConnectorAnalyzeMetadata =
-            statistics.getStatisticsCollectionMetadata(tableHandle)
+            analyzeProperties: Map<String, Any>): ConnectorAnalyzeMetadata {
+        requireWritable(session)
+        if (tableHandle is DucklakeTableHandle) {
+            requireUnpinnedTableHandle(tableHandle)
+        }
+        return statistics.getStatisticsCollectionMetadata(tableHandle)
+    }
 
     override fun beginStatisticsCollection(
             session: ConnectorSession,
             tableHandle: ConnectorTableHandle): ConnectorTableHandle =
             // No scan-side preparation needed — the refresh runs entirely against the catalog in
-            // finishStatisticsCollection. Pass the handle straight through.
-            tableHandle
+            // finishStatisticsCollection. Pass the handle straight through after pin enforcement.
+            requireWritableTable(session, tableHandle)
 
     override fun finishStatisticsCollection(
             session: ConnectorSession,
             tableHandle: ConnectorTableHandle,
             computedStatistics: Collection<ComputedStatistics>) =
-            statistics.finishStatisticsCollection(tableHandle)
+            statistics.finishStatisticsCollection(requireWritableTable(session, tableHandle))
 
     /**
      * Map the change-feed table function to a [ChangeFeedTableHandle] *scan*, so the engine's
@@ -422,16 +428,19 @@ class DucklakeMetadata(
 
     override fun createSchema(session: ConnectorSession, schemaName: String, properties: Map<String, Any?>, owner: TrinoPrincipal)
     {
+        requireWritable(session)
         translateCatalogExceptions { catalog.createSchema(schemaName) }
     }
 
     override fun dropSchema(session: ConnectorSession, schemaName: String, cascade: Boolean)
     {
+        requireWritable(session)
         translateCatalogExceptions { catalog.dropSchema(schemaName) }
     }
 
     override fun createTable(session: ConnectorSession, tableMetadata: ConnectorTableMetadata, saveMode: SaveMode)
     {
+        requireWritable(session)
         if (saveMode == SaveMode.REPLACE) {
             throw TrinoException(NOT_SUPPORTED, "This connector does not support replacing tables")
         }
@@ -440,19 +449,19 @@ class DucklakeMetadata(
 
     override fun dropTable(session: ConnectorSession, tableHandle: ConnectorTableHandle)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         translateCatalogExceptions { catalog.dropTable(handle.schemaName, handle.tableName) }
     }
 
     override fun truncateTable(session: ConnectorSession, tableHandle: ConnectorTableHandle)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         translateCatalogExceptions { catalog.truncateTable(handle.schemaName, handle.tableName) }
     }
 
     override fun renameTable(session: ConnectorSession, tableHandle: ConnectorTableHandle, newTableName: SchemaTableName)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         if (!newTableName.schemaName.equals(handle.schemaName, ignoreCase = true)) {
             // Table data paths are schema-relative in DuckLake, so a cross-schema move would
             // leave the table's data files unreachable. Upstream has no cross-schema rename.
@@ -466,18 +475,19 @@ class DucklakeMetadata(
 
     override fun renameSchema(session: ConnectorSession, source: String, target: String)
     {
+        requireWritable(session)
         translateCatalogExceptions { catalog.renameSchema(source, target) }
     }
 
     override fun setTableComment(session: ConnectorSession, tableHandle: ConnectorTableHandle, comment: Optional<String>)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         translateCatalogExceptions { catalog.setTableComment(handle.tableId, comment.orElse(null)) }
     }
 
     override fun setColumnComment(session: ConnectorSession, tableHandle: ConnectorTableHandle, column: ColumnHandle, comment: Optional<String>)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         val columnHandle = column as DucklakeColumnHandle
         if (columnHandle.isVirtual() || columnHandle.isRowIdColumn()) {
             throw TrinoException(NOT_SUPPORTED, "Cannot comment on virtual column: ${columnHandle.columnName}")
@@ -489,21 +499,21 @@ class DucklakeMetadata(
 
     override fun addColumn(session: ConnectorSession, tableHandle: ConnectorTableHandle, column: ColumnMetadata, position: ColumnPosition)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         val columnSpec: TableColumnSpec = writes.toColumnSpec(column.name, column.type, column.isNullable)
         translateCatalogExceptions { catalog.addColumn(handle.tableId, columnSpec) }
     }
 
     override fun dropColumn(session: ConnectorSession, tableHandle: ConnectorTableHandle, column: ColumnHandle)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         val ducklakeColumn = column as DucklakeColumnHandle
         translateCatalogExceptions { catalog.dropColumn(handle.tableId, ducklakeColumn.columnId) }
     }
 
     override fun renameColumn(session: ConnectorSession, tableHandle: ConnectorTableHandle, source: ColumnHandle, target: String)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         val ducklakeColumn = source as DucklakeColumnHandle
         translateCatalogExceptions { catalog.renameColumn(handle.tableId, ducklakeColumn.columnId, target) }
     }
@@ -511,7 +521,7 @@ class DucklakeMetadata(
     // Widening preserves reads of existing physical files; narrowing would corrupt existing rows.
     override fun setColumnType(session: ConnectorSession, tableHandle: ConnectorTableHandle, column: ColumnHandle, type: Type)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         val ducklakeColumn = column as DucklakeColumnHandle
         val sourceType: Type = ducklakeColumn.columnType
         if (sourceType == type) {
@@ -531,7 +541,7 @@ class DucklakeMetadata(
 
     override fun setFieldType(session: ConnectorSession, tableHandle: ConnectorTableHandle, fieldPath: List<String>, type: Type)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         val sourceType: Type = resolveFieldTrinoType(handle.tableId, handle.snapshotId, fieldPath)
         if (sourceType == type) {
             return
@@ -565,7 +575,7 @@ class DucklakeMetadata(
             type: Type,
             ignoreExisting: Boolean)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         val fieldSpec: TableColumnSpec = writes.toColumnSpec(fieldName, type, true)
         translateCatalogExceptions { catalog.addField(handle.tableId, parentPath, fieldSpec, ignoreExisting) }
     }
@@ -576,7 +586,7 @@ class DucklakeMetadata(
             column: ColumnHandle,
             fieldPath: List<String>)
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
         val ducklakeColumn = column as DucklakeColumnHandle
         val fullPath: List<String> = listOf(ducklakeColumn.columnName) + fieldPath
         translateCatalogExceptions { catalog.dropField(handle.tableId, fullPath) }
@@ -588,7 +598,7 @@ class DucklakeMetadata(
             columns: List<ColumnHandle>,
             retryMode: RetryMode): ConnectorInsertTableHandle
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
 
         rejectVirtualColumnWrites(columns)
 
@@ -602,6 +612,7 @@ class DucklakeMetadata(
             fragments: Collection<Slice>,
             computedStatistics: Collection<ComputedStatistics>): Optional<ConnectorOutputMetadata>
     {
+        requireWritable(session)
         writes.finishInsert(insertHandle as DucklakeWritableTableHandle, fragments)
         return Optional.empty()
     }
@@ -616,6 +627,7 @@ class DucklakeMetadata(
             retryMode: RetryMode,
             replace: Boolean): ConnectorOutputTableHandle
     {
+        requireWritable(session)
         if (replace) {
             throw TrinoException(NOT_SUPPORTED, "This connector does not support replacing tables")
         }
@@ -628,6 +640,7 @@ class DucklakeMetadata(
             fragments: Collection<Slice>,
             computedStatistics: Collection<ComputedStatistics>): Optional<ConnectorOutputMetadata>
     {
+        requireWritable(session)
         writes.finishCreateTable(tableHandle as DucklakeWritableTableHandle, fragments)
         return Optional.empty()
     }
@@ -649,11 +662,15 @@ class DucklakeMetadata(
         }
     }
 
-    override fun getRowChangeParadigm(session: ConnectorSession, tableHandle: ConnectorTableHandle): RowChangeParadigm =
-            RowChangeParadigm.DELETE_ROW_AND_INSERT_ROW
+    override fun getRowChangeParadigm(session: ConnectorSession, tableHandle: ConnectorTableHandle): RowChangeParadigm {
+        requireWritableTable(session, tableHandle)
+        return RowChangeParadigm.DELETE_ROW_AND_INSERT_ROW
+    }
 
-    override fun getMergeRowIdColumnHandle(session: ConnectorSession, tableHandle: ConnectorTableHandle): ColumnHandle =
-            DucklakeColumnHandle.rowIdColumnHandle()
+    override fun getMergeRowIdColumnHandle(session: ConnectorSession, tableHandle: ConnectorTableHandle): ColumnHandle {
+        requireWritableTable(session, tableHandle)
+        return DucklakeColumnHandle.rowIdColumnHandle()
+    }
 
     /**
      * Route every source data file's row changes to one writer. Without this, Trino distributes
@@ -663,7 +680,7 @@ class DucklakeMetadata(
     override fun getUpdateLayout(
             session: ConnectorSession,
             tableHandle: ConnectorTableHandle): Optional<ConnectorPartitioningHandle> {
-        val table = tableHandle as DucklakeTableHandle
+        val table = requireWritableTable(session, tableHandle)
         val ranges = catalog.getDataFiles(table.tableId, table.snapshotId)
                 .associateBy { it.dataFileId } // catalog join can repeat a file for legacy duplicate deletes
                 .values
@@ -683,7 +700,7 @@ class DucklakeMetadata(
             updateCaseColumns: Map<Int, Collection<ColumnHandle>>,
             retryMode: RetryMode): ConnectorMergeTableHandle
     {
-        val handle = tableHandle as DucklakeTableHandle
+        val handle = requireWritableTable(session, tableHandle)
 
         updateCaseColumns.values.forEach { rejectVirtualColumnWrites(it) }
 
@@ -691,9 +708,13 @@ class DucklakeMetadata(
     }
 
     override fun finishDucklakeMerge(
+            session: ConnectorSession,
             mergeTableHandle: ConnectorMergeTableHandle,
-            fragments: Collection<Slice>) =
-            writes.finishMerge(mergeTableHandle as DucklakeMergeTableHandle, fragments)
+            fragments: Collection<Slice>) {
+        val handle = mergeTableHandle as DucklakeMergeTableHandle
+        requireWritableTable(session, handle.tableHandle)
+        writes.finishMerge(handle, fragments)
+    }
 
     override fun listViews(session: ConnectorSession, schemaName: Optional<String>): List<SchemaTableName> =
             views.listViews(session, schemaName)
@@ -711,19 +732,45 @@ class DucklakeMetadata(
             viewName: SchemaTableName,
             definition: ConnectorViewDefinition,
             viewProperties: Map<String, Any?>,
-            replace: Boolean) =
-            views.createView(viewName, definition, replace)
+            replace: Boolean) {
+        requireWritable(session)
+        views.createView(viewName, definition, replace)
+    }
 
-    override fun renameView(session: ConnectorSession, source: SchemaTableName, target: SchemaTableName) =
-            views.renameView(session, source, target)
+    override fun renameView(session: ConnectorSession, source: SchemaTableName, target: SchemaTableName) {
+        requireWritable(session)
+        views.renameView(session, source, target)
+    }
 
-    override fun setViewComment(session: ConnectorSession, viewName: SchemaTableName, comment: Optional<String>) =
-            views.setViewComment(session, viewName, comment)
+    override fun setViewComment(session: ConnectorSession, viewName: SchemaTableName, comment: Optional<String>) {
+        requireWritable(session)
+        views.setViewComment(session, viewName, comment)
+    }
 
-    override fun setViewColumnComment(session: ConnectorSession, viewName: SchemaTableName, columnName: String, comment: Optional<String>) =
-            views.setViewColumnComment(session, viewName, columnName, comment)
+    override fun setViewColumnComment(session: ConnectorSession, viewName: SchemaTableName, columnName: String, comment: Optional<String>) {
+        requireWritable(session)
+        views.setViewColumnComment(session, viewName, columnName, comment)
+    }
 
-    override fun dropView(session: ConnectorSession, viewName: SchemaTableName) = views.dropView(session, viewName)
+    override fun dropView(session: ConnectorSession, viewName: SchemaTableName) {
+        requireWritable(session)
+        views.dropView(session, viewName)
+    }
+
+    private fun requireWritable(session: ConnectorSession) {
+        snapshotResolver.requireWritable(session)
+    }
+
+    private fun requireWritableTable(session: ConnectorSession, tableHandle: ConnectorTableHandle): DucklakeTableHandle {
+        snapshotResolver.requireWritable(session)
+        val handle = tableHandle as DucklakeTableHandle
+        requireUnpinnedTableHandle(handle)
+        return handle
+    }
+
+    private fun requireUnpinnedTableHandle(handle: DucklakeTableHandle) {
+        DucklakeSnapshotResolver.requireUnpinnedTableHandle(handle)
+    }
 
     companion object {
         private val EXPOSED_VIRTUAL_COLUMNS: List<VirtualKind> = VirtualKind.values().toList()

@@ -19,6 +19,7 @@ import dev.brikk.ducklake.catalog.DucklakeSnapshot
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.READ_SNAPSHOT_ID
 import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.READ_SNAPSHOT_TIMESTAMP
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ConnectorSession
 import io.trino.testing.TestingConnectorSession
@@ -141,6 +142,56 @@ class TestDucklakeSnapshotResolver {
         assertThatThrownBy { resolver.resolveSnapshotIdAtOrBefore(Instant.EPOCH) }
                 .isInstanceOf(TrinoException::class.java)
                 .hasMessageContaining("No DuckLake snapshot exists at or before timestamp")
+    }
+
+    @Test
+    fun testRequireWritableRefusesSessionAndCatalogPinsEvenWhenEqualToCurrent() {
+        val currentSnapshotId = catalog!!.currentSnapshotId
+        val currentSnapshotTime: Instant = catalog!!.getSnapshot(currentSnapshotId)!!.snapshotTime
+        val unpinnedSession = createSession(ImmutableMap.of())
+        val unpinnedResolver = DucklakeSnapshotResolver(catalog!!, null, null)
+
+        assertThat(unpinnedResolver.isUserReadPinned(unpinnedSession)).isFalse()
+        unpinnedResolver.requireWritable(unpinnedSession)
+
+        // Internal format-1.1 per-transaction snapshot pin is distinct from a user read pin.
+        val internal11Resolver = DucklakeSnapshotResolver(catalog!!, null, null, pinCurrentSnapshot = true)
+        assertThat(internal11Resolver.isUserReadPinned(unpinnedSession)).isFalse()
+        internal11Resolver.requireWritable(unpinnedSession)
+
+        val sessionIdPin = createSession(ImmutableMap.of(READ_SNAPSHOT_ID, currentSnapshotId))
+        assertThat(unpinnedResolver.isUserReadPinned(sessionIdPin)).isTrue()
+        assertThat(internal11Resolver.isUserReadPinned(sessionIdPin)).isTrue()
+        assertRefusedWithNotSupported({ unpinnedResolver.requireWritable(sessionIdPin) }, READ_SNAPSHOT_ID, "reset")
+
+        val sessionTsPin = createSession(ImmutableMap.of(READ_SNAPSHOT_TIMESTAMP, currentSnapshotTime.toString()))
+        assertThat(unpinnedResolver.isUserReadPinned(sessionTsPin)).isTrue()
+        assertRefusedWithNotSupported({ unpinnedResolver.requireWritable(sessionTsPin) }, READ_SNAPSHOT_TIMESTAMP, "reset")
+
+        val bothSessionPins = createSession(ImmutableMap.of(
+                READ_SNAPSHOT_ID, currentSnapshotId,
+                READ_SNAPSHOT_TIMESTAMP, currentSnapshotTime.toString()))
+        assertRefusedWithNotSupported({ unpinnedResolver.requireWritable(bothSessionPins) }, READ_SNAPSHOT_ID, READ_SNAPSHOT_TIMESTAMP)
+
+        val catalogIdResolver = DucklakeSnapshotResolver(catalog!!, currentSnapshotId, null)
+        assertThat(catalogIdResolver.isUserReadPinned(unpinnedSession)).isTrue()
+        assertRefusedWithNotSupported({ catalogIdResolver.requireWritable(unpinnedSession) }, "default-snapshot-id", "unpinned catalog")
+
+        val catalogTsResolver = DucklakeSnapshotResolver(catalog!!, null, currentSnapshotTime)
+        assertThat(catalogTsResolver.isUserReadPinned(unpinnedSession)).isTrue()
+        assertRefusedWithNotSupported({ catalogTsResolver.requireWritable(unpinnedSession) }, "default-snapshot-timestamp", "unpinned catalog")
+    }
+
+    private fun assertRefusedWithNotSupported(action: () -> Unit, vararg expectedSubstrings: String) {
+        assertThatThrownBy(action)
+                .isInstanceOf(TrinoException::class.java)
+                .satisfies({ error ->
+                    val trinoError = error as TrinoException
+                    assertThat(trinoError.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                    for (substring in expectedSubstrings) {
+                        assertThat(trinoError.message).contains(substring)
+                    }
+                })
     }
 
     private fun createSession(propertyValues: Map<String, Any>): ConnectorSession {

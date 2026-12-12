@@ -34,12 +34,15 @@ import java.util.Optional
 
 /** Compile-time adapters: no reflection, relaxed SPI checks, or cross-version jar mixing. */
 abstract class DucklakeMetadataSpi : ConnectorMetadata {
-    protected abstract fun finishDucklakeMerge(mergeTableHandle: ConnectorMergeTableHandle, fragments: Collection<Slice>)
+    protected abstract fun finishDucklakeMerge(
+        session: ConnectorSession,
+        mergeTableHandle: ConnectorMergeTableHandle,
+        fragments: Collection<Slice>)
 
     override fun finishMerge(session: ConnectorSession, mergeTableHandle: ConnectorMergeTableHandle,
         sourceTableHandles: List<ConnectorTableHandle>, fragments: Collection<Slice>,
         computedStatistics: Collection<ComputedStatistics>): Optional<ConnectorOutputMetadata> {
-        finishDucklakeMerge(mergeTableHandle, fragments)
+        finishDucklakeMerge(session, mergeTableHandle, fragments)
         return Optional.empty()
     }
 }

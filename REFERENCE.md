@@ -32,7 +32,11 @@ Set these in `etc/catalog/<catalog>.properties` on the Trino nodes.
 | `ducklake.temporal-partition-encoding-read-leniency` | `true` | Deprecated legacy-encoding read compatibility |
 
 Set at most one catalog-level snapshot pin. Resolution precedence is query clause,
-then session pin, then catalog pin, then the current snapshot. Do not change temporal
+then session pin, then catalog pin, then the current snapshot. A session or catalog
+pin makes that session or catalog read-only: DML, DDL, ANALYZE and maintenance
+procedures are rejected even when the pin names the current snapshot. Reset the
+session pin or use an unpinned catalog to write. Explicit time travel on a read
+source remains valid for an unpinned write target. Do not change temporal
 encoding settings as a substitute for verifying the stored partition representation.
 
 For the normal 1.0 release, set `ducklake.catalog.format-version=1.0` explicitly or

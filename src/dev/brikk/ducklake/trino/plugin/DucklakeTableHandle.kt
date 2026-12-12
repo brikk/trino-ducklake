@@ -37,11 +37,13 @@ data class DucklakeTableHandle @JsonCreator constructor(
         @get:JvmName("unenforcedPredicate")
         @param:JsonProperty("unenforcedPredicate") val unenforcedPredicate: TupleDomain<DucklakeColumnHandle>,
         @get:JvmName("enforcedPredicate")
-        @param:JsonProperty("enforcedPredicate") val enforcedPredicate: TupleDomain<DucklakeColumnHandle>)
+        @param:JsonProperty("enforcedPredicate") val enforcedPredicate: TupleDomain<DucklakeColumnHandle>,
+        @get:JvmName("snapshotPinned")
+        @param:JsonProperty("snapshotPinned") val snapshotPinned: Boolean = false)
         : ConnectorTableHandle
 {
-    constructor(schemaName: String, tableName: String, tableId: Long, snapshotId: Long)
-            : this(schemaName, tableName, tableId, snapshotId, TupleDomain.all(), TupleDomain.all())
+    constructor(schemaName: String, tableName: String, tableId: Long, snapshotId: Long, snapshotPinned: Boolean = false)
+            : this(schemaName, tableName, tableId, snapshotId, TupleDomain.all(), TupleDomain.all(), snapshotPinned)
 
     fun getSchemaTableName(): SchemaTableName {
         return SchemaTableName(schemaName, tableName)

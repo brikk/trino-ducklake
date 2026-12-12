@@ -226,7 +226,7 @@ class TestDucklakeMergeFailures {
             DucklakePathResolver(catalog, DucklakeConfig()), DucklakeTemporalPartitionEncoding.CALENDAR)
 
         fun finishMerge(fragments: Collection<Slice>) {
-            metadata.finishMerge(SESSION, handle, emptyList(), fragments, emptyList())
+            metadata.finishMerge(testingDucklakeSession(), handle, emptyList(), fragments, emptyList())
         }
 
         fun pageSink(abort: () -> Unit = {}, finish: () -> CompletableFuture<Collection<Slice>>): ConnectorPageSink =

@@ -186,7 +186,9 @@ SELECT * FROM ducklake.analytics.orders;
 RESET SESSION ducklake.read_snapshot_timestamp;
 ```
 
-`read_snapshot_id` and `read_snapshot_timestamp` are mutually exclusive.
+`read_snapshot_id` and `read_snapshot_timestamp` are mutually exclusive. While
+either a session or catalog pin is active, mutations and maintenance procedures
+are rejected; reset the session pin or use an unpinned catalog to write.
 
 Catalog-level pinning is also available in `ducklake.properties`:
 

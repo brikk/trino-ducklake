@@ -92,13 +92,9 @@ internal class DucklakeFilterPushdown(private val catalog: DucklakeCatalog)
             return Optional.empty()
         }
 
-        val newHandle = DucklakeTableHandle(
-                table.schemaName,
-                table.tableName,
-                table.tableId,
-                table.snapshotId,
-                combinedUnenforced,
-                combinedEnforced)
+        val newHandle = table.copy(
+                unenforcedPredicate = combinedUnenforced,
+                enforcedPredicate = combinedEnforced)
 
         val remainingFilter: TupleDomain<ColumnHandle> = newUnenforced.transformKeys(ColumnHandle::class.java::cast)
 

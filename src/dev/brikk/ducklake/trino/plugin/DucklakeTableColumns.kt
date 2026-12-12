@@ -13,9 +13,19 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import com.google.common.base.Ascii
+import com.google.common.collect.ImmutableList.toImmutableList
+import com.google.common.collect.ImmutableMap
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeCatalogCorruptionException
 import dev.brikk.ducklake.catalog.DucklakeColumn
+import dev.brikk.ducklake.catalog.DucklakeSchema
+import dev.brikk.ducklake.trino.plugin.DucklakeMetadataTables.MetadataTableName
+import dev.brikk.ducklake.trino.plugin.DucklakeMetadataTables.getMetadataColumns
+import dev.brikk.ducklake.trino.plugin.DucklakeMetadataTables.parseMetadataTableName
+import io.trino.spi.connector.ColumnMetadata
+import io.trino.spi.connector.SchemaTableName
+import io.trino.spi.connector.SchemaTablePrefix
 import java.util.Locale
 
 /**
@@ -36,6 +46,71 @@ internal data class DucklakeTableColumns(
 
         fun load(catalog: DucklakeCatalog, tableId: Long, snapshotId: Long): DucklakeTableColumns =
                 fromAllColumns(catalog.getAllColumnsWithParentage(tableId, snapshotId), catalog::chargePlanningText)
+
+        fun listTableColumns(
+                catalog: DucklakeCatalog,
+                typeConverter: DucklakeTypeConverter,
+                snapshotId: Long,
+                prefix: SchemaTablePrefix): Map<SchemaTableName, List<ColumnMetadata>> {
+            val columns: ImmutableMap.Builder<SchemaTableName, List<ColumnMetadata>> = ImmutableMap.builder()
+            if (prefix.table.isPresent) {
+                val tableName = prefix.toSchemaTableName()
+                val metadataTable: MetadataTableName? = parseMetadataTableName(tableName)
+                if (metadataTable != null) {
+                    val baseTable = SchemaTableName(tableName.schemaName, metadataTable.baseTableName)
+                    if (catalog.getTable(baseTable.schemaName, baseTable.tableName, snapshotId) != null) {
+                        columns.put(tableName, getMetadataColumns(metadataTable.metadataTableType))
+                    }
+                }
+                else {
+                    catalog.getTable(tableName.schemaName, tableName.tableName, snapshotId)?.let { table ->
+                        columns.put(tableName, columnMetadata(catalog, typeConverter, table.tableId, snapshotId))
+                    }
+                }
+                return columns.buildOrThrow()
+            }
+
+            val schemas: List<DucklakeSchema> = if (prefix.schema.isPresent) {
+                listOfNotNull(catalog.getSchema(prefix.schema.get(), snapshotId))
+            }
+            else {
+                catalog.listSchemas(snapshotId)
+            }
+            for (schema in schemas) {
+                val schemaName = prefix.schema.orElse(schema.schemaName)
+                val listedTables = catalog.listTables(schema.schemaId, snapshotId)
+                val baseTableNames = listedTables.mapTo(hashSetOf()) { Ascii.toLowerCase(it.tableName) }
+                for (table in listedTables) {
+                    val tableName = SchemaTableName(schemaName, table.tableName)
+                    val metadataTable: MetadataTableName? = parseMetadataTableName(tableName)
+                    if (metadataTable != null) {
+                        if (Ascii.toLowerCase(metadataTable.baseTableName) in baseTableNames) {
+                            columns.put(tableName, getMetadataColumns(metadataTable.metadataTableType))
+                        }
+                        continue
+                    }
+                    columns.put(tableName, columnMetadata(catalog, typeConverter, table.tableId, snapshotId))
+                }
+            }
+            return columns.buildOrThrow()
+        }
+
+        private fun columnMetadata(
+                catalog: DucklakeCatalog,
+                typeConverter: DucklakeTypeConverter,
+                tableId: Long,
+                snapshotId: Long): List<ColumnMetadata> {
+            val (tableColumns, allColumns) = load(catalog, tableId, snapshotId)
+            return tableColumns.stream()
+                    .map { column ->
+                        ColumnMetadata.builder()
+                                .setName(column.columnName)
+                                .setType(typeConverter.toTrinoType(column, allColumns))
+                                .setNullable(column.nullsAllowed)
+                                .build()
+                    }
+                    .collect(toImmutableList())
+        }
 
         fun fromAllColumns(
                 allColumns: List<DucklakeColumn>,

@@ -16,7 +16,6 @@ package dev.brikk.ducklake.trino.plugin
 import io.airlift.json.JsonCodec
 import io.airlift.slice.Slice
 import com.google.common.collect.ImmutableList
-import com.google.common.collect.ImmutableList.toImmutableList
 import com.google.common.collect.ImmutableMap
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeColumn
@@ -393,56 +392,11 @@ class DucklakeMetadata(
 
     override fun listTableColumns(
             session: ConnectorSession,
-            prefix: SchemaTablePrefix): Map<SchemaTableName, List<ColumnMetadata>>
-    = catalog.queryReadSession(session.queryId) {
-        val snapshotId = snapshotResolver.resolveSnapshotId(session)
-        val columns: ImmutableMap.Builder<SchemaTableName, List<ColumnMetadata>> = ImmutableMap.builder()
-
-        if (prefix.table.isPresent) {
-            val tableName = prefix.toSchemaTableName()
-            val metadataTable: MetadataTableName? = parseMetadataTableName(tableName)
-            if (metadataTable != null) {
-                val baseTable = SchemaTableName(tableName.schemaName, metadataTable.baseTableName)
-                if (catalog.getTable(baseTable.schemaName, baseTable.tableName, snapshotId) != null) {
-                    columns.put(tableName, getMetadataColumns(metadataTable.metadataTableType))
-                }
+            prefix: SchemaTablePrefix): Map<SchemaTableName, List<ColumnMetadata>> =
+            catalog.queryReadSession(session.queryId) {
+                val snapshotId = snapshotResolver.resolveSnapshotId(session)
+                DucklakeTableColumns.listTableColumns(catalog, typeConverter, snapshotId, prefix)
             }
-            else {
-                catalog.getTable(tableName.schemaName, tableName.tableName, snapshotId)?.let { table ->
-                    columns.put(tableName, tableColumnMetadata(table.tableId, snapshotId))
-                }
-            }
-            return@queryReadSession columns.buildOrThrow()
-        }
-
-        val schemas: List<DucklakeSchema> = if (prefix.schema.isPresent) {
-            listOfNotNull(catalog.getSchema(prefix.schema.get(), snapshotId))
-        }
-        else {
-            catalog.listSchemas(snapshotId)
-        }
-        for (schema in schemas) {
-            val schemaName = prefix.schema.orElse(schema.schemaName)
-            for (table in catalog.listTables(schema.schemaId, snapshotId)) {
-                columns.put(SchemaTableName(schemaName, table.tableName), tableColumnMetadata(table.tableId, snapshotId))
-            }
-        }
-
-        columns.buildOrThrow()
-    }
-
-    private fun tableColumnMetadata(tableId: Long, snapshotId: Long): List<ColumnMetadata> {
-        val (tableColumns, allColumns) = DucklakeTableColumns.load(catalog, tableId, snapshotId)
-        return tableColumns.stream()
-                .map { column ->
-                    ColumnMetadata.builder()
-                            .setName(column.columnName)
-                            .setType(typeConverter.toTrinoType(column, allColumns))
-                            .setNullable(column.nullsAllowed)
-                            .build()
-                }
-                .collect(toImmutableList())
-    }
 
     override fun createSchema(session: ConnectorSession, schemaName: String, properties: Map<String, Any?>, owner: TrinoPrincipal)
     {

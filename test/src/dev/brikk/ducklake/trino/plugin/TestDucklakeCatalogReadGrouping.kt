@@ -150,6 +150,38 @@ class TestDucklakeCatalogReadGrouping {
     }
 
     @Test
+    fun listTableColumnsPreservesMetadataSuffixResolutionWithoutPerTableLookups() {
+        val baseTable = DucklakeTable(1L, UUID(0, 2), 1L, null, 1L, "t", "t/", true)
+        val suffixedPhysical = DucklakeTable(3L, UUID(0, 5), 1L, null, 1L, "t\$files", "t_files/", true)
+
+        // Case 1: physical `t` and physical `t$files` coexist -> `t$files` reports metadata `$files` columns.
+        val coexistHarness = CountingCatalogHarness(tables = listOf(baseTable, suffixedPhysical))
+        val coexistMetadata = testingDucklakeMetadata(coexistHarness.catalog, typeConverter)
+        val coexistColumns = coexistMetadata.listTableColumns(session, SchemaTablePrefix("main"))
+
+        assertThat(coexistHarness.getTableCalls).isZero()
+        assertThat(coexistHarness.getAllColumnsCalls).isEqualTo(1)
+        assertThat(coexistHarness.topLevelReadSessions).isEqualTo(1)
+        assertThat(coexistHarness.readCallsOutsideSession).isEmpty()
+        assertThat(coexistColumns.keys).containsExactlyInAnyOrder(
+                SchemaTableName("main", "t"),
+                SchemaTableName("main", "t\$files"))
+        assertThat(coexistColumns.getValue(SchemaTableName("main", "t\$files")))
+                .isEqualTo(DucklakeMetadataTables.getMetadataColumns(DucklakeMetadataTableType.FILES))
+
+        // Case 2: physical `t$files` exists while base `t` is absent -> unqueryable name is omitted.
+        val absentBaseHarness = CountingCatalogHarness(tables = listOf(suffixedPhysical))
+        val absentBaseMetadata = testingDucklakeMetadata(absentBaseHarness.catalog, typeConverter)
+        val absentBaseColumns = absentBaseMetadata.listTableColumns(session, SchemaTablePrefix("main"))
+
+        assertThat(absentBaseHarness.getTableCalls).isZero()
+        assertThat(absentBaseHarness.getAllColumnsCalls).isZero()
+        assertThat(absentBaseHarness.topLevelReadSessions).isEqualTo(1)
+        assertThat(absentBaseHarness.readCallsOutsideSession).isEmpty()
+        assertThat(absentBaseColumns).isEmpty()
+    }
+
+    @Test
     fun getTableStatisticsGroupsMetadataAndColumnReadsInOneReadSession() {
         val harness = CountingCatalogHarness()
         val metadata = testingDucklakeMetadata(harness.catalog, typeConverter)
@@ -608,7 +640,8 @@ class TestDucklakeCatalogReadGrouping {
                             0L, null, null, null, null, null, null)),
             private val inlinedInfos: List<DucklakeInlinedDataInfo> = emptyList(),
             private val inlinedChanges: List<DucklakeInlinedChangeRow> = emptyList(),
-            private val rawColumns: List<DucklakeColumn> = NESTED_RAW_COLUMNS) {
+            private val rawColumns: List<DucklakeColumn> = NESTED_RAW_COLUMNS,
+            private val tables: List<DucklakeTable>? = null) {
         private var sessionDepth = 0
         var topLevelReadSessions = 0
             private set
@@ -716,7 +749,7 @@ class TestDucklakeCatalogReadGrouping {
                 }
                 "listTables" -> {
                     recordRead(method.name)
-                    listOf(table1, table2)
+                    tables ?: listOf(table1, table2)
                 }
                 "getTable" -> {
                     recordRead(method.name)

@@ -183,8 +183,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] RV-X05: the temporal matcher drops sub-microsecond detail of a p9 exclusive bound
   (`DucklakeTemporalPartitionMatcher.extractEpochMicros`). Add the helper test before enforcing
   p9 predicates.
-- [ ] RV-X06: `ChangeFeedPageSource` treats a null page as end of input and does not forward
-  `isBlocked`. Test a delegate that yields null and then data.
 - [ ] RV-X07: `retryMode` and `pageSinkId` are ignored. Run task-retry fault injection, or
   refuse retry modes other than `NO_RETRIES`.
 - [ ] RV-X08: `rewrite_data_files` and `flush_inlined_data` materialize on the coordinator.

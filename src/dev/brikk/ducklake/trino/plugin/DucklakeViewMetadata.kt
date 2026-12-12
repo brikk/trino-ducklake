@@ -106,10 +106,26 @@ internal class DucklakeViewMetadata(
 
     fun createView(viewName: SchemaTableName, definition: ConnectorViewDefinition, replace: Boolean)
     {
-        // An existing view is replaced in one catalog snapshot, so readers never see it missing
-        // and a failed replace leaves the old definition. A concurrent DROP between this check
-        // and the replace fails the statement rather than silently creating the view.
-        if (replace && catalog.getView(viewName.schemaName, viewName.tableName, catalog.currentSnapshotId) != null) {
+        // An existing Trino-family view is replaced in one catalog snapshot, so readers never see
+        // it missing and a failed replace leaves the old definition. A hidden non-Trino view
+        // (e.g. dialect = 'duckdb') is owned by another engine and must not be overwritten; atomic
+        // ownership enforcement across concurrent writers requires catalog-side CAS (separate work).
+        // A concurrent DROP between this check and the replace fails the statement rather than
+        // silently creating the view.
+        val existing = if (replace) {
+            catalog.getView(viewName.schemaName, viewName.tableName, catalog.currentSnapshotId)
+        }
+        else {
+            null
+        }
+        if (existing != null) {
+            if (!isViewAccessible(existing)) {
+                throw TrinoException(
+                    ALREADY_EXISTS,
+                    "View $viewName already exists with non-Trino dialect '${existing.dialect}' " +
+                        "and cannot be replaced from Trino",
+                )
+            }
             replaceTrinoView(viewName, definition)
             return
         }
@@ -218,8 +234,12 @@ internal class DucklakeViewMetadata(
     fun dropView(session: ConnectorSession, viewName: SchemaTableName)
     {
         val snapshotId = snapshotResolver.resolveSnapshotId(session)
-        catalog.getView(viewName.schemaName, viewName.tableName, snapshotId)
-            ?: throw ViewNotFoundException(viewName)
+        // Guard the direct connector drop path against hidden non-Trino views; atomic
+        // ownership enforcement across concurrent writers requires catalog-side CAS.
+        val view: DucklakeView? = catalog.getView(viewName.schemaName, viewName.tableName, snapshotId)
+        if (view == null || !isViewAccessible(view)) {
+            throw ViewNotFoundException(viewName)
+        }
 
         translateCatalogExceptions { catalog.dropView(viewName.schemaName, viewName.tableName) }
     }

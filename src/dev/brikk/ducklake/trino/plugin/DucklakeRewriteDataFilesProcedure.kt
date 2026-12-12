@@ -946,7 +946,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             private val targetSize: Long,
             private val group: PartitionGroup) {
         private val outputs = mutableListOf<MergedOutput>()
-        private var writer: ParquetFileWriter? = null
+        private var activeWriter: ActiveWriter? = null
         private var minBegin = Long.MAX_VALUE
         private var maxBegin = Long.MIN_VALUE
 
@@ -964,7 +964,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                         addPage(sourcePage.page, split.beginSnapshot)
                     }
                 }
-                if (writer != null) {
+                if (activeWriter != null) {
                     finishCurrent()
                 }
                 success = true
@@ -973,10 +973,13 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 // On failure abort the open file; finished files in `outputs` were never committed,
                 // so they simply become orphans reclaimable by remove_orphan_files.
                 if (!success) {
-                    writer?.let { active ->
-                        runCatching { active.abort() }.onFailure { failure ->
-                            log.warn(failure, "Failed to abort rewrite_data_files Parquet writer")
-                        }
+                    activeWriter?.let { active ->
+                        abortUnfinishedParquetOutput(
+                                active.parquetWriter,
+                                active.outputStream,
+                                fileSystem,
+                                active.location,
+                                log)
                     }
                 }
             }
@@ -993,9 +996,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             if (partial && (0 until page.positionCount).any { BIGINT.getLong(snapshots, it) != sourceBegin })
                 throw TrinoException(NOT_SUPPORTED,
                         "Cannot backdate a source file whose row origin snapshots differ from its visibility begin")
-            if (writer == null) {
-                openNew()
-            }
+            val current = activeWriter ?: openNew()
             // Incoming/output order: data…, native row snapshot, logical rowid.
             val rowIdBlock = page.getBlock(page.channelCount - 1)
             val dataBlocks = Array(page.channelCount - 2) { page.getBlock(it) }
@@ -1004,13 +1005,13 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 minBegin = minOf(minBegin, sourceBegin)
                 maxBegin = maxOf(maxBegin, sourceBegin)
             }
-            writer!!.write(outPage.appendColumn(rowIdBlock))
-            if (writer!!.getApproximateWrittenBytes() >= targetSize) {
+            current.fileWriter.write(outPage.appendColumn(rowIdBlock))
+            if (current.fileWriter.getApproximateWrittenBytes() >= targetSize) {
                 finishCurrent()
             }
         }
 
-        private fun openNew() {
+        private fun openNew(): ActiveWriter {
             val names = columnHandles.map { it.columnName } +
                     listOf(DucklakeDeleteFileReader.INTERNAL_SNAPSHOT_ID_COLUMN) +
                     listOf(DucklakePageSink.LINEAGE_COLUMN_NAME)
@@ -1025,34 +1026,43 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             val location = Location.of(tableDataPath).appendPath(fileName)
             var outputStream: java.io.OutputStream? = null
             var parquetWriter: ParquetWriter? = null
-            var opened: ParquetFileWriter? = null
+            var opened: ActiveWriter? = null
             try {
                 val stream = fileSystem.newOutputFile(location).create()
                 outputStream = stream
                 val rawWriter = parquetWriterFactory(stream, messageType, writeSchema.primitiveTypes)
                 parquetWriter = rawWriter
-                opened = ParquetFileWriter(rawWriter, stream, fileSystem, location, fileName,
+                val fileWriter = ParquetFileWriter(rawWriter, stream, fileSystem, location, fileName,
                         group.outputPartitionValues, group.outputPartitionId, columnHandles, allCatalogColumns, messageType)
+                opened = ActiveWriter(fileWriter, rawWriter, stream, location)
             }
             finally {
                 if (opened == null) {
                     abortUnfinishedParquetOutput(parquetWriter, outputStream, fileSystem, location, log)
                 }
             }
-            writer = opened
+            activeWriter = opened
             minBegin = Long.MAX_VALUE
             maxBegin = Long.MIN_VALUE
+            return opened
         }
 
         private fun finishCurrent() {
-            val fragment = writer!!.finishAndBuildFragment()
+            val active = activeWriter ?: return
+            val fragment = active.fileWriter.finishAndBuildFragment()
             // begin/partial_max are only meaningful for partial files; for a 0-row file the bounds
             // stay at their sentinels but the caller drops empty fragments before committing.
             outputs.add(MergedOutput(fragment, if (minBegin == Long.MAX_VALUE) 0L else minBegin,
                     if (maxBegin == Long.MIN_VALUE) 0L else maxBegin))
-            writer = null
+            activeWriter = null
         }
     }
+
+    private class ActiveWriter(
+            val fileWriter: ParquetFileWriter,
+            val parquetWriter: ParquetWriter,
+            val outputStream: java.io.OutputStream,
+            val location: Location)
 
     private fun parseDataSize(value: String?, argName: String, default: String): Long {
         val raw = if (value.isNullOrBlank()) default else value

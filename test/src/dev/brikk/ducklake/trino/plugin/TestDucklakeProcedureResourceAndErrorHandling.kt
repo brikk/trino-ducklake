@@ -219,6 +219,49 @@ class TestDucklakeProcedureResourceAndErrorHandling {
     }
 
     @Test
+    fun rewriteDataFilesActiveAbortDeletesOutputEvenWhenOutputCloseThrowsUnchecked() {
+        val fs = FailureTrackingFileSystem()
+        val file1 = "memory:///warehouse/main/t/part-1.parquet"
+        val file2 = "memory:///warehouse/main/t/part-2.parquet"
+        val size1 = writeSingleColumnParquet(fs, file1, "id", 1L)
+        val size2 = writeSingleColumnParquet(fs, file2, "id", 2L)
+        fs.openedOutputs.clear()
+        fs.closedOutputs.clear()
+        fs.deleted.clear()
+
+        val originalFailure = TrinoException(GENERIC_INTERNAL_ERROR, "second split read failed")
+        val catalog = rewriteCatalog(
+                listOf(
+                        dataFile(101L, "part-1.parquet", size1, 0L),
+                        dataFile(102L, "part-2.parquet", size2, 1L)))
+        val config = DucklakeConfig().setDataPath("memory:///warehouse")
+        val fsFactory = fixedFsFactory(fs)
+        val typeConverter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
+        val pathResolver = DucklakePathResolver(catalog, config)
+        val splitManager = DucklakeSplitManager(catalog, config, pathResolver, NoopSplitAffinityProvider())
+        val pageSourceProviderFactory = DucklakePageSourceProviderFactory(
+                fsFactory, FileFormatDataSourceStats(), ParquetReaderConfig(), catalog, config, typeConverter)
+        val procedure = DucklakeRewriteDataFilesProcedure(
+                catalog, fsFactory, typeConverter, pathResolver, splitManager, pageSourceProviderFactory, NodeVersion.UNKNOWN)
+        val defaultFactory = procedure.parquetWriterFactory
+        procedure.parquetWriterFactory = { outputStream, messageType, primitiveTypes ->
+            defaultFactory(outputStream, messageType, primitiveTypes).also {
+                // Trigger failure on the next split read after the active writer has opened and written.
+                fs.readFailure = originalFailure
+                fs.outputCloseFailure = IllegalStateException("unchecked output close failure")
+            }
+        }
+
+        assertThatThrownBy {
+            procedure.rewriteDataFiles(SESSION, "main", "t", "100MB", "512MB", false, 0L)
+        }.isSameAs(originalFailure)
+        assertThat(fs.openedOutputs).hasSize(1)
+        assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
+        assertThat(fs.deleted).containsAll(fs.openedOutputs)
+        assertThat(fs.newInputFile(fs.openedOutputs.single()).exists()).isFalse()
+    }
+
+    @Test
     fun procedureSupportTranslatesAllDucklakeExceptions() {
         val sqlCause = SQLException("catalog failed", "08006")
         val cases = listOf(

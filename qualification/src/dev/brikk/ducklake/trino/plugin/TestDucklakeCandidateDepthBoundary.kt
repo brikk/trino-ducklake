@@ -15,6 +15,8 @@ package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.SchemaTableName
+import io.trino.spi.connector.SchemaTablePrefix
 import io.trino.spi.type.ArrayType
 import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.spi.type.Type
@@ -325,6 +327,64 @@ class TestDucklakeCandidateDepthBoundary {
                 val handles = metadata.getColumnHandles(session, DucklakeTableHandle("main", "t_bad", tableId, snapshotId))
                 val sType = (handles.getValue("s") as DucklakeColumnHandle).columnType
                 assertThat(sType.displayName).isEqualTo("row(\"actual\" varchar)")
+            }
+        }
+        finally {
+            Files.walk(root).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+    }
+
+    @Test
+    fun listTableColumnsReusesListedTablesFor127TablesWithinCandidateBudget() {
+        val root = Files.createTempDirectory("ducklake-candidate-127-tables-")
+        try {
+            val db = root.resolve("metadata.db")
+            val data = Files.createDirectories(root.resolve("data"))
+            val tableCount = 127
+            DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("INSTALL ducklake; LOAD ducklake")
+                    statement.execute(
+                            "ATTACH 'ducklake:$db' AS lake (DATA_PATH '$data', DUCKLAKE_VERSION '1.1', " +
+                                    "AUTOMATIC_MIGRATION FALSE, METADATA_CATALOG 'meta')")
+                    val ddl = (0 until tableCount).joinToString("; ") { i ->
+                        "CREATE TABLE lake.t%03d (i INTEGER)".format(i)
+                    }
+                    statement.execute(ddl)
+                    statement.execute("DETACH lake")
+                }
+            }
+
+            val config = DucklakeConfig()
+                    .setCatalogDatabaseUrl("jdbc:duckdb:$db")
+                    .setDataPath(data.toString())
+                    .setMaxCatalogConnections(1)
+                    .setEnableFinal11Reads(true)
+                    .setReadPageSize(64)
+            val converter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
+            val session = testingDucklakeSession()
+
+            JdbcDucklakeCatalog(config.toCatalogConfig().apply { enableFinal11Reads = true }).use { jdbc ->
+                val paged = PagedDucklakeCatalog(jdbc, config)
+                val metadata = testingDucklakeMetadata(paged, converter)
+
+                val bySchema = metadata.listTableColumns(session, SchemaTablePrefix("main"))
+                assertThat(bySchema).hasSize(tableCount)
+                assertThat(bySchema.getValue(SchemaTableName("main", "t000")).single().type).isEqualTo(INTEGER)
+                assertThat(bySchema.getValue(SchemaTableName("main", "t126")).single().type).isEqualTo(INTEGER)
+
+                val allSchemas = metadata.listTableColumns(session, SchemaTablePrefix())
+                assertThat(allSchemas).hasSize(tableCount)
+
+                val point = metadata.listTableColumns(session, SchemaTablePrefix("main", "t042"))
+                assertThat(point.keys).containsExactly(SchemaTableName("main", "t042"))
+                assertThat(point.getValue(SchemaTableName("main", "t042")).single().type).isEqualTo(INTEGER)
+
+                val metaTable = metadata.listTableColumns(session, SchemaTablePrefix("main", "t042\$snapshots"))
+                assertThat(metaTable.keys).containsExactly(SchemaTableName("main", "t042\$snapshots"))
+                assertThat(metaTable.getValue(SchemaTableName("main", "t042\$snapshots"))).isNotEmpty()
             }
         }
         finally {

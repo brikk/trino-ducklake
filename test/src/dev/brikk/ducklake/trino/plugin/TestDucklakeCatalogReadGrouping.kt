@@ -130,6 +130,7 @@ class TestDucklakeCatalogReadGrouping {
         val listed = metadata.listTableColumns(session, SchemaTablePrefix("main"))
 
         assertThat(harness.getTableColumnsCalls).isZero()
+        assertThat(harness.getTableCalls).isZero()
         assertThat(harness.getAllColumnsCalls).isEqualTo(2)
         assertThat(harness.topLevelReadSessions).isEqualTo(1)
         assertThat(harness.readCallsOutsideSession).isEmpty()
@@ -138,6 +139,14 @@ class TestDucklakeCatalogReadGrouping {
         assertThat(tColumns.getValue("s").type).isEqualTo(expectedStructType())
         assertThat(tColumns.getValue("items").type).isEqualTo(expectedItemsType())
         assertThat(tColumns.getValue("buckets").type).isEqualTo(expectedBucketsType())
+
+        harness.resetCounts()
+        val single = metadata.listTableColumns(session, SchemaTablePrefix("main", "t"))
+        assertThat(single.keys).containsExactly(SchemaTableName("main", "t"))
+        assertThat(harness.getTableCalls).isEqualTo(1)
+        assertThat(harness.getAllColumnsCalls).isEqualTo(1)
+        assertThat(harness.topLevelReadSessions).isEqualTo(1)
+        assertThat(harness.readCallsOutsideSession).isEmpty()
     }
 
     @Test
@@ -605,6 +614,8 @@ class TestDucklakeCatalogReadGrouping {
             private set
         var getTableColumnsCalls = 0
             private set
+        var getTableCalls = 0
+            private set
         var getAllColumnsCalls = 0
             private set
         var planningAllColumnsCalls = 0
@@ -637,6 +648,7 @@ class TestDucklakeCatalogReadGrouping {
         fun resetCounts() {
             topLevelReadSessions = 0
             getTableColumnsCalls = 0
+            getTableCalls = 0
             getAllColumnsCalls = 0
             planningAllColumnsCalls = 0
             sawFileIo = false
@@ -708,6 +720,7 @@ class TestDucklakeCatalogReadGrouping {
                 }
                 "getTable" -> {
                     recordRead(method.name)
+                    getTableCalls++
                     when (args[1]) {
                         "t" -> table1
                         "t2" -> table2

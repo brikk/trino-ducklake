@@ -511,8 +511,14 @@ class DucklakeAddFilesProcedure @Inject constructor(
                             "Malformed parquet footer in '$filePath': row group $rgIndex has ${columns.size} " +
                                     "columns, expected ${descriptors.size}")
                 }
+                val rowGroupFilePath = columns.firstOrNull()?.getFile_path()
                 for ((colIndex, chunk) in columns.withIndex()) {
                     val location = "in '$filePath' (row group $rgIndex column $colIndex)"
+                    if (chunk.getFile_path() != rowGroupFilePath) {
+                        malformedFooter(
+                                "Malformed parquet footer $location: all column chunks of the same row group " +
+                                        "must be in the same file (expected $rowGroupFilePath, got ${chunk.getFile_path()})")
+                    }
                     val meta = chunk.takeIf { it.isSetMeta_data() }?.meta_data
                         ?: malformedFooter("Malformed parquet footer $location: missing column chunk metadata")
                     validateColumnChunkStats(descriptors[colIndex], meta, location)

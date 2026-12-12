@@ -126,12 +126,21 @@ internal class TestDucklakeAddFilesStatsHardening : AbstractDucklakeCrossEngineT
             val cols = metadata.row_groups[0].columns
             metadata.row_groups[0].setColumns(listOf(cols[1], cols[0]))
         }
+        val mixedNullAndExternalFilePath = rewriteFooter(
+                validFile, dir.resolve("mixed_null_and_external_file_path.parquet")) { metadata ->
+            metadata.row_groups[0].columns[1].setFile_path("other.parquet")
+        }
+        val mixedDistinctFilePaths = rewriteFooter(
+                validFile, dir.resolve("mixed_distinct_file_paths.parquet")) { metadata ->
+            metadata.row_groups[0].columns[0].setFile_path("a.parquet")
+            metadata.row_groups[0].columns[1].setFile_path("b.parquet")
+        }
 
         val table = "test_schema.add_files_chunk_validation"
         computeActual("CREATE TABLE $table (a BIGINT, b BIGINT)")
         try {
             val before = catalogCounts("add_files_chunk_validation")
-            for (badFile in listOf(missingMeta, swappedPaths)) {
+            for (badFile in listOf(missingMeta, swappedPaths, mixedNullAndExternalFilePath, mixedDistinctFilePaths)) {
                 assertTrinoExceptionThrownBy {
                     addFiles("add_files_chunk_validation", validFile, badFile)
                 }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)

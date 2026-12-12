@@ -66,10 +66,25 @@ internal class RewriteProcedureHarness(
 
     fun cursorCount(): Int = procedure.discoveryCursors.size()
 
+    fun hasCursor(tableName: String): Boolean {
+        val snap = catalog.currentSnapshotId
+        val tableId = catalog.getTable("test_schema", tableName, snap)?.tableId ?: return false
+        return procedure.discoveryCursors.peek(tableId) != null
+    }
+
+    fun fillCacheWithUnrelatedCursors(startTableId: Long = 100_000L, count: Int = DucklakeRewriteDiscoveryCursors.MAX_CURSOR_ENTRIES) {
+        for (i in 0 until count) {
+            val id = startTableId + i
+            procedure.discoveryCursors.updateAfterCompaction(
+                    id,
+                    DucklakeRewriteDiscoveryCursors.DiscoveryCursor(1L, mapOf(0 to "$i"), i.toLong(), "unrelated-$i"))
+        }
+    }
+
     fun pendingEraCount(tableName: String): Int {
         val snap = catalog.currentSnapshotId
         val tableId = catalog.getTable("test_schema", tableName, snap)?.tableId ?: return 0
-        return procedure.discoveryCursors.get(tableId).cursor?.pendingUnmatchedByEra?.size ?: 0
+        return procedure.discoveryCursors.peek(tableId)?.pendingUnmatchedByEra?.size ?: 0
     }
 
     fun snapshotStats(): RewriteCallStats = RewriteCallStats(

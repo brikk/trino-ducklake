@@ -93,20 +93,20 @@ class TestDucklakeRewriteResumableAndPartialBounds : AbstractDucklakeCrossEngine
             // Verify coordinator-local cursor cache is strictly bounded and concurrent-safe.
             val cache = DucklakeRewriteDiscoveryCursors(maxEntries = 16)
             for (tableId in 1L..50L) {
-                val snap = cache.get(tableId)
+                val snap = cache.beginScan(tableId)
                 cache.advanceIfUnchanged(
                         tableId, snap, DucklakeRewriteDiscoveryCursors.DiscoveryCursor(1L, mapOf(0 to "10"), tableId, "f$tableId"))
             }
             assertThat(cache.size()).`as`("LRU cursor cache bounded at maxEntries").isEqualTo(16)
-            assertThat(cache.get(1L).cursor).isNull()
-            assertThat(cache.get(50L).cursor).isNotNull()
-            val staleSnapshot = cache.get(50L)
+            assertThat(cache.peek(1L)).isNull()
+            assertThat(cache.peek(50L)).isNotNull()
+            val staleSnapshot = cache.beginScan(50L)
             cache.updateAfterCompaction(50L, null)
-            assertThat(cache.get(50L).cursor).isNull()
-            // Stale concurrent call observing pre-compaction epoch cannot restore evicted cursor.
+            assertThat(cache.peek(50L)).isNull()
+            // Stale concurrent call observing pre-compaction version cannot restore evicted cursor.
             cache.advanceIfUnchanged(
                     50L, staleSnapshot, DucklakeRewriteDiscoveryCursors.DiscoveryCursor(1L, mapOf(0 to "10"), 99L, "stale"))
-            assertThat(cache.get(50L).cursor).isNull()
+            assertThat(cache.peek(50L)).isNull()
         }
         finally {
             tryDropTable(table)

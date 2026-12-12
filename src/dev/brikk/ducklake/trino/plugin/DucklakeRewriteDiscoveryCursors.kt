@@ -17,45 +17,51 @@ package dev.brikk.ducklake.trino.plugin
  * Bounded, thread-safe coordinator-local LRU cache of untrusted-era discovery resume cursors,
  * keyed by `tableId`. Caps resident entries at [maxEntries] so repeated bounded
  * `rewrite_data_files` calls resume past previously scanned singleton-era prefixes without
- * accumulating unbounded coordinator state, while per-table monotonic versions plus an LRU
- * eviction epoch ensure unrelated table activity never discards another table's cursor updates
- * while stale concurrent calls still cannot overwrite same-table compactions or evicted tombstones.
+ * accumulating unbounded coordinator state. Each scanning table acquires a versioned LRU entry via
+ * [beginScan] so unrelated table updates or LRU evictions of other tables never discard its cursor
+ * update, while same-table compactions or LRU eviction of the target table's own entry still
+ * invalidate stale concurrent calls.
  */
 internal class DucklakeRewriteDiscoveryCursors(
         private val maxEntries: Int = MAX_CURSOR_ENTRIES) {
     private val lock = Any()
     private var nextVersion: Long = 1L
-    private var evictionEpoch: Long = 0L
     private val entries = object : LinkedHashMap<Long, TableState>(maxEntries, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, TableState>): Boolean {
-            if (size > maxEntries) {
-                evictionEpoch++
-                return true
-            }
-            return false
-        }
-    }
-
-    fun get(tableId: Long): CursorSnapshot = synchronized(lock) {
-        val state = entries[tableId]
-        CursorSnapshot(state?.cursor, state?.version ?: NO_ENTRY_VERSION, evictionEpoch)
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, TableState>): Boolean =
+            size > maxEntries
     }
 
     /**
-     * Advances [tableId]'s cursor to [next] only if no concurrent call on [tableId] modified or
-     * cleared its cursor (and no LRU eviction invalidated an absent observation) since [snapshot].
-     * Unrelated table updates and no-ops do not interfere with [tableId].
+     * Begins an untrusted-era discovery scan for [tableId], ensuring it holds a versioned entry
+     * in the bounded LRU map so only concurrent modification or eviction of [tableId] itself can
+     * invalidate the returned [CursorSnapshot].
+     */
+    fun beginScan(tableId: Long): CursorSnapshot = synchronized(lock) {
+        val existing = entries[tableId]
+        if (existing != null) {
+            CursorSnapshot(existing.cursor, existing.version)
+        }
+        else {
+            val version = nextVersion++
+            entries[tableId] = TableState(cursor = null, version = version)
+            CursorSnapshot(cursor = null, version = version)
+        }
+    }
+
+    /** Read-only lookup of [tableId]'s current resume cursor without allocating an LRU entry. */
+    fun peek(tableId: Long): DiscoveryCursor? = synchronized(lock) {
+        entries[tableId]?.cursor
+    }
+
+    /**
+     * Advances [tableId]'s cursor to [next] only if [tableId]'s own versioned entry is still
+     * resident and unchanged since [snapshot]. Unrelated table updates, compactions, and LRU
+     * evictions of other tables do not affect [tableId].
      */
     fun advanceIfUnchanged(tableId: Long, snapshot: CursorSnapshot, next: DiscoveryCursor?) {
         synchronized(lock) {
-            val current = entries[tableId]
-            val unchanged = if (current != null) {
-                current.version == snapshot.version
-            }
-            else {
-                snapshot.version == NO_ENTRY_VERSION && evictionEpoch == snapshot.evictionEpoch
-            }
-            if (!unchanged || (next == null && current?.cursor == null)) {
+            val current = entries[tableId] ?: return
+            if (current.version != snapshot.version || (next == null && current.cursor == null)) {
                 return
             }
             entries[tableId] = TableState(next, nextVersion++)
@@ -63,12 +69,16 @@ internal class DucklakeRewriteDiscoveryCursors(
     }
 
     /**
-     * Updates [tableId]'s cursor after a committed compaction. When [next] is null, stores a
-     * bounded tombstone version so stale concurrent scans of [tableId] cannot restore an old
-     * cursor even if they observed [tableId] before the compaction.
+     * Updates [tableId]'s cursor after a committed compaction. When [next] is null and [tableId]
+     * has a resident entry (such as an in-flight scan or prior cursor), advances its version with
+     * a null tombstone so stale concurrent calls cannot restore an old cursor; when [next] is null
+     * and [tableId] has no entry, avoids unnecessary LRU churn.
      */
     fun updateAfterCompaction(tableId: Long, next: DiscoveryCursor?) {
         synchronized(lock) {
+            if (next == null && !entries.containsKey(tableId)) {
+                return
+            }
             entries[tableId] = TableState(next, nextVersion++)
         }
     }
@@ -93,10 +103,9 @@ internal class DucklakeRewriteDiscoveryCursors(
             val resumeAfterPath: String,
             val pendingUnmatchedByEra: Map<SourceEraKey, PendingEra> = emptyMap())
 
-    data class CursorSnapshot(val cursor: DiscoveryCursor?, val version: Long, val evictionEpoch: Long)
+    data class CursorSnapshot(val cursor: DiscoveryCursor?, val version: Long)
 
     companion object {
-        private const val NO_ENTRY_VERSION: Long = 0L
         const val MAX_CURSOR_ENTRIES: Int = 128
         const val MIN_PENDING_ERAS_PER_CURSOR: Int = 64
         const val MAX_PENDING_ERAS_PER_CURSOR: Int = 1024

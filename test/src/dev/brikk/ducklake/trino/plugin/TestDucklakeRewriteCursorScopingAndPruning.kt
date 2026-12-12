@@ -43,51 +43,60 @@ class TestDucklakeRewriteCursorScopingAndPruning : AbstractDucklakeCrossEngineTe
         val stale = DucklakeRewriteDiscoveryCursors.DiscoveryCursor(1L, mapOf(0 to "1"), 99L, "stale")
 
         // Absent table 1 must still accept its cursor after unrelated table 2/3 activity.
-        val snap1Absent = cache.get(1L)
-        val snap2 = cache.get(2L)
+        val snap1Absent = cache.beginScan(1L)
+        val snap2 = cache.beginScan(2L)
         cache.advanceIfUnchanged(2L, snap2, cursor2)
         cache.updateAfterCompaction(2L, null)
-        val snap3Noop = cache.get(3L)
+        val snap3Noop = cache.beginScan(3L)
         cache.advanceIfUnchanged(3L, snap3Noop, null)
         cache.advanceIfUnchanged(1L, snap1Absent, cursor1A)
-        assertThat(cache.get(1L).cursor)
+        assertThat(cache.peek(1L))
                 .`as`("unrelated table updates/no-ops must not discard absent table 1 cursor")
                 .isEqualTo(cursor1A)
 
         // Present table 1 must still advance after unrelated table 2 activity.
-        val snap1Present = cache.get(1L)
-        val snap2Again = cache.get(2L)
+        val snap1Present = cache.beginScan(1L)
+        val snap2Again = cache.beginScan(2L)
         cache.advanceIfUnchanged(2L, snap2Again, cursor2)
         cache.updateAfterCompaction(2L, null)
         cache.advanceIfUnchanged(1L, snap1Present, cursor1B)
-        assertThat(cache.get(1L).cursor)
+        assertThat(cache.peek(1L))
                 .`as`("unrelated table activity must not discard present table 1 cursor update")
                 .isEqualTo(cursor1B)
 
         // Same-table compaction clears cursor and blocks stale concurrent writer even after LRU eviction.
-        val snap1BeforeCompact = cache.get(1L)
+        val snap1BeforeCompact = cache.beginScan(1L)
         cache.updateAfterCompaction(1L, null)
-        assertThat(cache.get(1L).cursor).isNull()
+        assertThat(cache.peek(1L)).isNull()
         for (otherTable in 10L..15L) {
-            val s = cache.get(otherTable)
+            val s = cache.beginScan(otherTable)
             cache.advanceIfUnchanged(otherTable, s, cursor2)
         }
         cache.advanceIfUnchanged(1L, snap1BeforeCompact, stale)
-        assertThat(cache.get(1L).cursor)
+        assertThat(cache.peek(1L))
                 .`as`("stale pre-compaction snapshot must be rejected even after LRU eviction")
                 .isNull()
 
         // Absent snapshot before same-table compaction + LRU tombstone eviction must also be rejected.
-        val snap20Absent = cache.get(20L)
+        val snap20Absent = cache.beginScan(20L)
         cache.updateAfterCompaction(20L, null)
         for (otherTable in 30L..35L) {
-            val s = cache.get(otherTable)
+            val s = cache.beginScan(otherTable)
             cache.advanceIfUnchanged(otherTable, s, cursor2)
         }
         cache.advanceIfUnchanged(20L, snap20Absent, stale)
-        assertThat(cache.get(20L).cursor)
+        assertThat(cache.peek(20L))
                 .`as`("absent snapshot invalidated by compaction + tombstone eviction must be rejected")
                 .isNull()
+
+        // Full cache: uncached table 40 acquires a versioned entry at scan start; unrelated table
+        // evictions of *other* entries must not discard table 40's first cursor update.
+        val snap40FullCache = cache.beginScan(40L)
+        cache.updateAfterCompaction(50L, cursor2)
+        cache.advanceIfUnchanged(40L, snap40FullCache, cursor1A)
+        assertThat(cache.peek(40L))
+                .`as`("unrelated eviction on full cache must not discard uncached table 40 first cursor")
+                .isEqualTo(cursor1A)
 
         // Part B: End-to-end procedure verification — concurrent unrelated table compaction & no-op
         // during table A's first bounded scan must not stall table A's resume cursor.
@@ -122,6 +131,57 @@ class TestDucklakeRewriteCursorScopingAndPruning : AbstractDucklakeCrossEngineTe
                 assertThat(call2.commits).`as`("table A call 2 must resume and compact pair").isEqualTo(1)
                 assertThat(call2.outputFilesCreated).isEqualTo(1)
                 assertThat(harness.cursorCount()).isZero()
+                assertFileCount(tableA, 16)
+            }
+            assertThat(computeScalar("SELECT sum(v) FROM $tableA WHERE c3 = 6")).isEqualTo(300L)
+            assertDuckdbScalar("SELECT sum(v) FROM ducklake_db.$tableA WHERE c3 = 6", 300L)
+        }
+        finally {
+            tryDropTable(tableA)
+            tryDropTable(tableB)
+        }
+    }
+
+    @Test
+    fun fullCacheUnrelatedCompactionsDoNotStallUncachedTargetFromReachingPair() {
+        val tableAName = "full_cache_target_table_a"
+        val tableA = "test_schema.$tableAName"
+        val tableBName = "full_cache_unrelated_table_b"
+        val tableB = "test_schema.$tableBName"
+        try {
+            createScopedCursorFixtures(tableAName, tableBName)
+            assertFileCount(tableA, 17)
+            assertFileCount(tableB, 2)
+
+            val isolated = getIsolatedCatalog()
+            RewriteProcedureTestSupport.withInstrumentedProcedure(
+                    isolated.jdbcUrl, isolated.user, isolated.password,
+                    isolated.dataDir.toAbsolutePath().toString(),
+                    onFirstHistoricalQuery = { harness ->
+                        // Cache is already at MAX_CURSOR_ENTRIES (128). Compaction on unrelated
+                        // table B (plus another unrelated cursor update) forces LRU evictions of
+                        // other tables while uncached table A is mid-scan.
+                        harness.invokeUnrelated(tableBName, partial = false, maxCompactedFiles = 0L)
+                        harness.fillCacheWithUnrelatedCursors(startTableId = 200_000L, count = 2)
+                    }) { harness ->
+                harness.fillCacheWithUnrelatedCursors()
+                assertThat(harness.cursorCount()).isEqualTo(DucklakeRewriteDiscoveryCursors.MAX_CURSOR_ENTRIES)
+                assertThat(harness.hasCursor(tableAName)).isFalse()
+
+                val call1 = harness.invoke(tableAName, partial = false, maxCompactedFiles = 2L)
+                assertThat(call1.commits).`as`("unrelated table B compacted mid-scan; table A did not").isEqualTo(1)
+                assertThat(harness.hasCursor(tableAName))
+                        .`as`("uncached table A must persist its first cursor despite full-cache unrelated evictions")
+                        .isTrue()
+                assertThat(harness.cursorCount()).isLessThanOrEqualTo(DucklakeRewriteDiscoveryCursors.MAX_CURSOR_ENTRIES)
+                assertFileCount(tableA, 17)
+                assertFileCount(tableB, 1)
+
+                val call2 = harness.invoke(tableAName, partial = false, maxCompactedFiles = 2L)
+                assertThat(call2.historicalColumnQueries).isLessThanOrEqualTo(1)
+                assertThat(call2.commits).`as`("call 2 must resume table A and compact group 6 pair").isEqualTo(1)
+                assertThat(call2.outputFilesCreated).isEqualTo(1)
+                assertThat(harness.hasCursor(tableAName)).isFalse()
                 assertFileCount(tableA, 16)
             }
             assertThat(computeScalar("SELECT sum(v) FROM $tableA WHERE c3 = 6")).isEqualTo(300L)

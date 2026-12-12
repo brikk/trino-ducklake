@@ -194,7 +194,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 maxCompactedFiles)
         val groups: Map<PartitionGroup, List<DucklakeSplit>> = selection.groups
         if (groups.isEmpty()) {
-            discoveryCursors.advanceIfUnchanged(tableId, selection.cursorSnapshot, selection.nextCursor)
+            selection.cursorSnapshot?.let { discoveryCursors.advanceIfUnchanged(tableId, it, selection.nextCursor) }
             if (selection.discoveryBudget.discoveryExhausted) {
                 log.info("rewrite_data_files: %s.%s paused untrusted era discovery at per-call budget " +
                         "(%d probes, %d historical queries); call again to resume",
@@ -224,7 +224,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
         val nonEmpty = outputs.filter { it.fragment.recordCount > 0L }
         if (nonEmpty.isEmpty()) {
-            discoveryCursors.advanceIfUnchanged(tableId, selection.cursorSnapshot, selection.nextCursor)
+            selection.cursorSnapshot?.let { discoveryCursors.advanceIfUnchanged(tableId, it, selection.nextCursor) }
             log.info("rewrite_data_files: %s.%s merged to 0 live rows — skipping (no file written)", schemaArg, tableArg)
             return
         }
@@ -244,7 +244,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
     private data class SelectionResult(
             val groups: Map<PartitionGroup, List<DucklakeSplit>>,
             val discoveryBudget: EraDiscoveryBudget,
-            val cursorSnapshot: DucklakeRewriteDiscoveryCursors.CursorSnapshot,
+            val cursorSnapshot: DucklakeRewriteDiscoveryCursors.CursorSnapshot?,
             val nextCursor: DucklakeRewriteDiscoveryCursors.DiscoveryCursor?)
 
     private data class UntrustedGroupOutcome(
@@ -269,7 +269,6 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             topLevelColumns: List<DucklakeColumn>,
             maxFiles: Long): SelectionResult {
         val discoveryBudget = eraDiscoveryBudgetFor(maxFiles)
-        val cursorSnapshot = discoveryCursors.get(tableId)
         val topLevelById: Map<Long, DucklakeColumn> = topLevelColumns.associateBy { it.columnId }
         val coarseGroups: Map<CoarsePartitionGroup, List<DucklakeSplit>> = matchedSplits
                 .groupBy {
@@ -277,13 +276,20 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                             candidatesByPath[it.dataFilePath], partitionValuesByFile, activeSpecsById, topLevelById)
                 }
                 .filterValues { it.size >= 2 }
+        val hasUntrustedCoarse = coarseGroups.keys.any { !it.preservePartitionMetadata && it.sourcePartitionId != null }
+        val cursorSnapshot = if (hasUntrustedCoarse || discoveryCursors.peek(tableId) != null) {
+            discoveryCursors.beginScan(tableId)
+        }
+        else {
+            null
+        }
         if (coarseGroups.isEmpty()) {
             return SelectionResult(emptyMap(), discoveryBudget, cursorSnapshot, nextCursor = null)
         }
 
         val orderedCoarse = coarseGroups.entries.sortedBy { entry -> entry.value.minOf { it.dataFilePath } }
-        val startIndex = findResumeStartIndex(orderedCoarse, cursorSnapshot.cursor)
-        val effectiveCursor = if (startIndex >= 0) cursorSnapshot.cursor else null
+        val startIndex = findResumeStartIndex(orderedCoarse, cursorSnapshot?.cursor)
+        val effectiveCursor = if (startIndex >= 0) cursorSnapshot?.cursor else null
         val resumeStart = if (startIndex >= 0) startIndex else 0
         val scanOrder = resumeStart until orderedCoarse.size
 

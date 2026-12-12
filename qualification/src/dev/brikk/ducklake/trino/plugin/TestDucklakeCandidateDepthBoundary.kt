@@ -101,6 +101,133 @@ class TestDucklakeCandidateDepthBoundary {
         }
     }
 
+    @Test
+    fun renderedSignatureOverflowChargesCandidateByteBudgetEvenWhenRawColumnsFit() {
+        val root = Files.createTempDirectory("ducklake-candidate-render-budget-")
+        try {
+            val db = root.resolve("metadata.db")
+            val data = Files.createDirectories(root.resolve("data"))
+            seedFinal11RenderOverflowTables(db, data)
+
+            val config = DucklakeConfig()
+                    .setCatalogDatabaseUrl("jdbc:duckdb:$db")
+                    .setDataPath(data.toString())
+                    .setMaxCatalogConnections(1)
+                    .setEnableFinal11Reads(true)
+                    .setReadPageSize(64)
+            val converter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
+            val session = testingDucklakeSession()
+
+            JdbcDucklakeCatalog(config.toCatalogConfig().apply { enableFinal11Reads = true }).use { jdbc ->
+                val paged = PagedDucklakeCatalog(jdbc, config)
+                val metadata = testingDucklakeMetadata(paged, converter)
+
+                val (overflowId, smallId, snapshotId) = paged.readSession(Supplier {
+                    val snap = paged.currentSnapshotId
+                    val overflow = checkNotNull(paged.getTable("main", "t_render_overflow", snap))
+                    val small = checkNotNull(paged.getTable("main", "t_small", snap))
+                    Triple(overflow.tableId, small.tableId, snap)
+                })
+
+                // Control: raw column hierarchy fits well within the 16 MiB budget and depth 64 cap.
+                val rawRows = paged.readSession(Supplier { paged.getAllColumnsWithParentage(overflowId, snapshotId) })
+                assertThat(rawRows).hasSize(124)
+
+                // Rendering 64 nested struct subtrees around 60 x 2000-char leaf names exceeds 16 MiB
+                // and must abort through the same owned PlanningBudget on a single read.
+                assertThatThrownBy {
+                    paged.readSession(Supplier { DucklakeTableColumns.load(paged, overflowId, snapshotId) })
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("total planning byte budget")
+
+                assertThatThrownBy {
+                    metadata.getTableMetadata(session, DucklakeTableHandle("main", "t_render_overflow", overflowId, snapshotId))
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("total planning byte budget")
+
+                assertThatThrownBy {
+                    metadata.getColumnHandles(session, DucklakeTableHandle("main", "t_render_overflow", overflowId, snapshotId))
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("total planning byte budget")
+
+                // Even if a caller swallows the budget exception inside readSession, the poisoned
+                // budget must still fail when the view closes.
+                assertThatThrownBy {
+                    paged.readSession(Supplier {
+                        runCatching { DucklakeTableColumns.load(paged, overflowId, snapshotId) }
+                        "must not publish partial plan"
+                    })
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("total planning byte budget")
+
+                // Recovery: subsequent queries on a normal table succeed cleanly.
+                val smallMeta = metadata.getTableMetadata(session, DucklakeTableHandle("main", "t_small", smallId, snapshotId))
+                assertThat(smallMeta.columns.filterNot { it.isHidden }.map { it.name }).containsExactly("i")
+            }
+        }
+        finally {
+            Files.walk(root).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+    }
+
+    private fun seedFinal11RenderOverflowTables(db: Path, data: Path) {
+        DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+            connection.createStatement().use { statement ->
+                statement.execute("INSTALL ducklake; LOAD ducklake")
+                statement.execute(
+                        "ATTACH 'ducklake:$db' AS lake (DATA_PATH '$data', DUCKLAKE_VERSION '1.1', " +
+                                "AUTOMATIC_MIGRATION FALSE, METADATA_CATALOG 'meta')")
+                statement.execute("CREATE TABLE lake.t_render_overflow (s INTEGER)")
+                statement.execute("CREATE TABLE lake.t_small (i INTEGER)")
+                statement.execute("DETACH lake")
+            }
+        }
+        DriverManager.getConnection("jdbc:duckdb:$db").use { connection ->
+            connection.createStatement().use { statement ->
+                val (tableId, beginSnapshot) = statement.executeQuery(
+                        "SELECT table_id, begin_snapshot FROM ducklake_table " +
+                                "WHERE table_name = 't_render_overflow' AND end_snapshot IS NULL").use { rs ->
+                    check(rs.next()) { "Missing table t_render_overflow" }
+                    rs.getLong(1) to rs.getLong(2)
+                }
+                statement.execute("DELETE FROM ducklake_column WHERE table_id = $tableId")
+                val baseId = tableId * 1000L
+                // 64 nested struct nodes (depths 0..63), then 60 scalar leaf fields at depth 64
+                // with 2000-char names (~120 KB raw / ~360 KB charged raw; ~23 MB charged across
+                // the 64 rendered struct signatures).
+                for (depth in 0 until 64) {
+                    val columnId = baseId + depth + 1L
+                    val parentSql = if (depth == 0) "NULL" else (columnId - 1L).toString()
+                    val name = if (depth == 0) "root" else "s$depth"
+                    statement.execute(
+                            "INSERT INTO ducklake_column " +
+                                    "(column_id, begin_snapshot, end_snapshot, table_id, column_order, " +
+                                    "column_name, column_type, initial_default, default_value, nulls_allowed, parent_column) " +
+                                    "VALUES ($columnId, $beginSnapshot, NULL, $tableId, 0, " +
+                                    "'$name', 'struct', NULL, NULL, TRUE, $parentSql)")
+                }
+                val deepestStructId = baseId + 64L
+                val pad = "a".repeat(1995)
+                for (i in 0 until 60) {
+                    val columnId = baseId + 65L + i
+                    val fieldName = "f%04d%s".format(i, pad)
+                    statement.execute(
+                            "INSERT INTO ducklake_column " +
+                                    "(column_id, begin_snapshot, end_snapshot, table_id, column_order, " +
+                                    "column_name, column_type, initial_default, default_value, nulls_allowed, parent_column) " +
+                                    "VALUES ($columnId, $beginSnapshot, NULL, $tableId, $i, " +
+                                    "'$fieldName', 'varchar', NULL, NULL, TRUE, $deepestStructId)")
+                }
+            }
+        }
+    }
+
     private fun seedFinal11NestedDepthTables(db: Path, data: Path) {
         DriverManager.getConnection("jdbc:duckdb:").use { connection ->
             connection.createStatement().use { statement ->

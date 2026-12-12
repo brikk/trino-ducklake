@@ -268,6 +268,12 @@ internal class PagedDucklakeCatalog(
         return budget().attempt { jdbc.getMissingFileColumnDefaultDecoded(tableId, columnId, snapshot) }.also { budget().value(it) }
     }
 
+    override fun chargePlanningText(text: String) {
+        if (paged()) {
+            budget().text(text)
+        }
+    }
+
     override fun getDeletionsBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeChangeFeedDeletion> =
         if (!paged()) jdbc.getDeletionsBetween(tableId, startSnapshot, endSnapshot)
         else drain<DucklakeDeletionCursor, DucklakeDeletionPageEntry>({ after, limit ->

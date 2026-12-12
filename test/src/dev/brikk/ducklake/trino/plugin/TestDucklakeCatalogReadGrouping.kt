@@ -466,6 +466,7 @@ class TestDucklakeCatalogReadGrouping {
     fun controlledReadsReceiveSessionQueryIdAcrossGroupedMetadataCalls() {
         val harness = CountingCatalogHarness()
         val seenQueryIds = mutableListOf<String?>()
+        val chargedTexts = mutableListOf<String>()
         val controlledCatalog = object : DucklakeCatalog by harness.catalog, DucklakeControlledReads {
             override val jdbc: JdbcDucklakeCatalog
                 get() = error("unused in unit test")
@@ -478,6 +479,9 @@ class TestDucklakeCatalogReadGrouping {
             override fun cancelQuery(queryId: String) = Unit
             override fun inlineRows(tableId: Long, version: Long, snapshot: Long, ids: List<Long>) = emptyList<DucklakeInlinedChangeRow>()
             override fun fileDefault(tableId: Long, columnId: Long, snapshot: Long): Any? = null
+            override fun chargePlanningText(text: String) {
+                chargedTexts += text
+            }
         }
         val metadata = testingDucklakeMetadata(controlledCatalog, typeConverter)
 
@@ -488,6 +492,10 @@ class TestDucklakeCatalogReadGrouping {
         assertThat(harness.getTableColumnsCalls).isZero()
         assertThat(harness.readCallsOutsideSession).isEmpty()
         assertThat(seenQueryIds).isNotEmpty().containsOnly(session.queryId)
+        assertThat(chargedTexts).contains(
+                "struct<a:int32,\"Meta,Key:1\":varchar,inner:struct<x:float64>,tags:list<varchar>,props:map<varchar,int64>>",
+                "list<struct<code:int32,name:varchar>>",
+                "map<varchar,list<int32>>")
     }
 
     @Test

@@ -36,14 +36,18 @@ internal data class DucklakeTableColumns(
         private val COMPOSITE_BASE_TYPES = setOf("list", "map", "struct")
 
         fun load(catalog: DucklakeCatalog, tableId: Long, snapshotId: Long): DucklakeTableColumns =
-                fromAllColumns(catalog.getAllColumnsWithParentage(tableId, snapshotId))
+                fromAllColumns(catalog.getAllColumnsWithParentage(tableId, snapshotId), catalog::chargePlanningText)
 
-        fun fromAllColumns(allColumns: List<DucklakeColumn>): DucklakeTableColumns =
-                DucklakeTableColumns(resolveTopLevelColumns(allColumns), allColumns)
+        fun fromAllColumns(
+                allColumns: List<DucklakeColumn>,
+                chargeRenderedText: (String) -> Unit = {}): DucklakeTableColumns =
+                DucklakeTableColumns(resolveTopLevelColumns(allColumns, chargeRenderedText), allColumns)
 
         private fun corrupt(message: String): Nothing = throw DucklakeCatalogCorruptionException(message)
 
-        fun resolveTopLevelColumns(allColumns: List<DucklakeColumn>): List<DucklakeColumn> {
+        fun resolveTopLevelColumns(
+                allColumns: List<DucklakeColumn>,
+                chargeRenderedText: (String) -> Unit = {}): List<DucklakeColumn> {
             val childrenByParent: Map<Long, List<DucklakeColumn>> = allColumns
                     .mapNotNull { column -> column.parentColumn?.let { parent -> parent to column } }
                     .groupBy({ it.first }, { it.second })
@@ -61,7 +65,7 @@ internal data class DucklakeTableColumns(
                 try {
                     val children = childrenByParent[column.columnId].orEmpty()
                     val normalizedType = column.columnType.trim().lowercase(Locale.ROOT)
-                    return when (normalizedType) {
+                    val result = when (normalizedType) {
                         "list" -> {
                             if (children.size != 1) {
                                 corrupt("List column must have exactly one child column: ${column.columnName}")
@@ -96,6 +100,8 @@ internal data class DucklakeTableColumns(
                             column.columnType
                         }
                     }
+                    chargeRenderedText(result)
+                    return result
                 }
                 finally {
                     visiting.remove(column.columnId)

@@ -174,30 +174,22 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         val columnTypes: List<Type> = columnHandles.map { it.columnType }
         val activeSpecsById: Map<Long, DucklakePartitionSpec> =
                 catalog.getPartitionSpecs(tableId, snapshotId).associateBy { it.partitionId }
-        val topLevelById: Map<Long, DucklakeColumn> = topLevelColumns.associateBy { it.columnId }
         val partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>> =
                 if (activeSpecsById.isEmpty() && candidates.none { it.partitionId != null }) emptyMap()
                 else catalog.getFilePartitionValues(tableId, snapshotId)
 
         val tableHandle = DucklakeTableHandle(schemaArg, tableArg, tableId, snapshotId)
         val matchedSplits: List<DucklakeSplit> = collectCandidateSplits(session, tableHandle, candidatesByPath.keys)
-        val eraColumnsBySnapshot = mutableMapOf<Long, List<DucklakeColumn>>()
-        val eraSpecsBySnapshot = mutableMapOf<Long, List<DucklakePartitionSpec>>()
-        // Group splits by partition; only compact groups with >= 2 files (a lone file per partition
-        // is nothing to merge). Cross-partition files are never merged.
-        val uncappedGroups: Map<PartitionGroup, List<DucklakeSplit>> = matchedSplits
-                .groupBy {
-                    partitionGroupOf(
-                            tableId,
-                            candidatesByPath[it.dataFilePath],
-                            partitionValuesByFile,
-                            activeSpecsById,
-                            topLevelById,
-                            eraColumnsBySnapshot,
-                            eraSpecsBySnapshot)
-                }
-                .filterValues { it.size >= 2 }
-        val groups: Map<PartitionGroup, List<DucklakeSplit>> = capSourceFiles(uncappedGroups, maxCompactedFiles)
+        // Group splits by coarse partition first and apply max_compacted_files lazily so
+        // historical column/spec lookups only touch selected untrusted groups, never all files.
+        val groups: Map<PartitionGroup, List<DucklakeSplit>> = selectCappedGroups(
+                tableId,
+                matchedSplits,
+                candidatesByPath,
+                partitionValuesByFile,
+                activeSpecsById,
+                topLevelColumns,
+                maxCompactedFiles)
         if (groups.isEmpty()) {
             log.info("rewrite_data_files: %s.%s — no partition has >= 2 compactable files; nothing to compact",
                     schemaArg, tableArg)
@@ -234,30 +226,103 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         }
 
     /**
-     * Caps the total SOURCE FILES consumed this invocation at [maxFiles] (0 or
-     * negative = unlimited). Groups are taken in deterministic order (smallest
-     * member path first); the last group is trimmed to the remaining budget when
-     * that still leaves >= 2 files to merge, otherwise dropped. Mirrors
-     * upstream's `max_compacted_files` on `ducklake_rewrite_data_files`.
+     * Groups candidate splits by partition and enforces [maxFiles] (0 or negative = unlimited)
+     * BEFORE querying historical column/spec eras. Coarse groups (active spec + stored partition
+     * values + metadata validity) are built in-memory with zero extra catalog queries, ordered
+     * deterministically by smallest member path, and consumed until the budget is exhausted.
+     * Untrusted partitioned coarse groups are refined lazily by source column era using
+     * interval-cached column lifetimes, stopping as soon as the remaining budget is filled.
      */
-    private fun capSourceFiles(
-            groups: Map<PartitionGroup, List<DucklakeSplit>>,
+    private fun selectCappedGroups(
+            tableId: Long,
+            matchedSplits: List<DucklakeSplit>,
+            candidatesByPath: Map<String, DucklakeDataFile>,
+            partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>>,
+            activeSpecsById: Map<Long, DucklakePartitionSpec>,
+            topLevelColumns: List<DucklakeColumn>,
             maxFiles: Long): Map<PartitionGroup, List<DucklakeSplit>> {
-        if (maxFiles <= 0L) {
-            return groups
+        val topLevelById: Map<Long, DucklakeColumn> = topLevelColumns.associateBy { it.columnId }
+        val coarseGroups: Map<CoarsePartitionGroup, List<DucklakeSplit>> = matchedSplits
+                .groupBy {
+                    coarsePartitionGroupOf(
+                            candidatesByPath[it.dataFilePath], partitionValuesByFile, activeSpecsById, topLevelById)
+                }
+                .filterValues { it.size >= 2 }
+        if (coarseGroups.isEmpty()) {
+            return emptyMap()
         }
-        val ordered = groups.entries.sortedBy { entry -> entry.value.minOf { it.dataFilePath } }
+
+        val orderedCoarse = coarseGroups.entries.sortedBy { entry -> entry.value.minOf { it.dataFilePath } }
         val capped = LinkedHashMap<PartitionGroup, List<DucklakeSplit>>()
-        var budget = maxFiles
-        for ((group, splits) in ordered) {
-            if (budget < 2) {
+        val bounded = maxFiles > 0L
+        var budget = if (bounded) maxFiles else Long.MAX_VALUE
+        val eraResolver = LazyEraResolver(tableId, activeSpecsById, topLevelColumns)
+
+        for ((coarse, rawSplits) in orderedCoarse) {
+            if (budget < 2L) {
                 break
             }
-            val take = minOf(budget, splits.size.toLong()).toInt()
-            capped[group] = if (take == splits.size) splits else splits.sortedBy { it.dataFilePath }.take(take)
-            budget -= take
+            val sortedSplits = rawSplits.sortedBy { it.dataFilePath }
+            if (coarse.preservePartitionMetadata || coarse.sourcePartitionId == null) {
+                val take = minOf(budget, sortedSplits.size.toLong()).toInt()
+                val group = PartitionGroup(
+                        coarse.sourcePartitionId, coarse.sourcePartitionValues, coarse.preservePartitionMetadata, null)
+                capped[group] = if (take == sortedSplits.size) sortedSplits else sortedSplits.take(take)
+                budget -= take
+            }
+            else {
+                budget = selectUntrustedCoarseGroup(
+                        coarse, sortedSplits, candidatesByPath, eraResolver, budget, bounded, capped)
+            }
         }
         return capped
+    }
+
+    private fun selectUntrustedCoarseGroup(
+            coarse: CoarsePartitionGroup,
+            sortedSplits: List<DucklakeSplit>,
+            candidatesByPath: Map<String, DucklakeDataFile>,
+            eraResolver: LazyEraResolver,
+            initialBudget: Long,
+            bounded: Boolean,
+            out: MutableMap<PartitionGroup, List<DucklakeSplit>>): Long {
+        val byEra = LinkedHashMap<SourceEraKey, MutableList<DucklakeSplit>>()
+        for (split in sortedSplits) {
+            val file = candidatesByPath[split.dataFilePath]
+            if (file != null) {
+                val eraKey = eraResolver.eraKeyOf(file)
+                byEra.getOrPut(eraKey) { mutableListOf() }.add(split)
+                if (bounded && computableSelectedFiles(byEra, initialBudget) >= initialBudget) {
+                    break
+                }
+            }
+        }
+        var budget = initialBudget
+        for ((eraKey, eraSplits) in byEra) {
+            if (eraSplits.size < 2 || budget < 2L) {
+                continue
+            }
+            val take = minOf(budget, eraSplits.size.toLong()).toInt()
+            val group = PartitionGroup(
+                    coarse.sourcePartitionId, coarse.sourcePartitionValues, preservePartitionMetadata = false, eraKey)
+            out[group] = if (take == eraSplits.size) eraSplits else eraSplits.take(take)
+            budget -= take
+        }
+        return budget
+    }
+
+    private fun computableSelectedFiles(byEra: Map<SourceEraKey, List<DucklakeSplit>>, budget: Long): Long {
+        var remaining = budget
+        var selected = 0L
+        for (eraSplits in byEra.values) {
+            if (eraSplits.size < 2 || remaining < 2L) {
+                continue
+            }
+            val take = minOf(remaining, eraSplits.size.toLong())
+            selected += take
+            remaining -= take
+        }
+        return selected
     }
 
     /** Parquet data files below [threshold]; partial mode also requires clean, non-partial sources. */
@@ -272,71 +337,91 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 (!partial || (f.partialMax == null && f.deleteFilePath == null && f.dataFileId !in filesWithInlinedDeletes))
         }
 
-    /** Partition group of a candidate file: its source `partition_id`, stored values, metadata validity, and untrusted era. */
-    private fun partitionGroupOf(
-            tableId: Long,
+    /** Coarse partition group computed purely from already-loaded current catalog metadata. */
+    private fun coarsePartitionGroupOf(
             file: DucklakeDataFile?,
             partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>>,
             activeSpecsById: Map<Long, DucklakePartitionSpec>,
-            topLevelById: Map<Long, DucklakeColumn>,
-            eraColumnsBySnapshot: MutableMap<Long, List<DucklakeColumn>>,
-            eraSpecsBySnapshot: MutableMap<Long, List<DucklakePartitionSpec>>): PartitionGroup {
+            topLevelById: Map<Long, DucklakeColumn>): CoarsePartitionGroup {
         if (file == null) {
-            return PartitionGroup(null, emptyMap(), preservePartitionMetadata = false, untrustedEraKey = null)
+            return CoarsePartitionGroup(null, emptyMap(), preservePartitionMetadata = false)
         }
         val values: Map<Int, String?> = partitionValuesByFile[file.dataFileId]
                 ?.associate { it.partitionKeyIndex to it.partitionValue }
                 ?: emptyMap()
         val preserve = canPreservePartitionMetadata(file, values, activeSpecsById, topLevelById)
-        val untrustedEraKey = if (preserve || file.partitionId == null) {
-            null
-        }
-        else {
-            sourceEraKeyOf(tableId, file, activeSpecsById, eraColumnsBySnapshot, eraSpecsBySnapshot)
-        }
-        return PartitionGroup(file.partitionId, values, preserve, untrustedEraKey)
+        return CoarsePartitionGroup(file.partitionId, values, preserve)
     }
 
     /**
-     * Resolves the partition-column schema era active when [file] was written so untrusted
-     * partitioned files from different type/column eras (e.g. pre-promotion FLOAT `"0.1"` vs
-     * post-promotion DOUBLE `"0.1"` after a subsequent rename) never merge into one group.
+     * Lazily resolves partition-column schema eras using `[beginSnapshot, endSnapshot)` column
+     * lifetime intervals and immutable `partition_id -> DucklakePartitionSpec` mappings, so files
+     * sharing a column version or retired spec reuse cached metadata without per-file queries.
      */
-    private fun sourceEraKeyOf(
-            tableId: Long,
-            file: DucklakeDataFile,
+    private inner class LazyEraResolver(
+            private val tableId: Long,
             activeSpecsById: Map<Long, DucklakePartitionSpec>,
-            eraColumnsBySnapshot: MutableMap<Long, List<DucklakeColumn>>,
-            eraSpecsBySnapshot: MutableMap<Long, List<DucklakePartitionSpec>>): SourceEraKey {
-        val partitionId = file.partitionId ?: return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
-        val spec = activeSpecsById[partitionId]
-                ?: eraSpecsBySnapshot.getOrPut(file.beginSnapshot) {
-                    catalog.getPartitionSpecs(tableId, file.beginSnapshot)
-                }.firstOrNull { it.partitionId == partitionId }
-                ?: return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
-        if (spec.fields.isEmpty()) {
-            return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
-        }
-        val orderedFields = spec.fields.sortedBy { it.partitionKeyIndex }
-        val versionsAtBegin = partitionColumnVersionsAt(tableId, file.beginSnapshot, orderedFields, eraColumnsBySnapshot)
-        val partialMax = file.partialMax
-        if (partialMax != null &&
-                partitionColumnVersionsAt(tableId, partialMax, orderedFields, eraColumnsBySnapshot) != versionsAtBegin) {
-            return SourceEraKey.ByFileSnapshot(file.beginSnapshot, partialMax)
-        }
-        return SourceEraKey.ByPartitionColumns(versionsAtBegin)
-    }
+            currentTopLevelColumns: List<DucklakeColumn>) {
+        private val specsById = HashMap<Long, DucklakePartitionSpec>(activeSpecsById)
+        private val queriedSpecSnapshots = mutableSetOf<Long>()
+        private val columnVersionsById = mutableMapOf<Long, MutableList<DucklakeColumn>>()
+        private val queriedColumnSnapshots = mutableSetOf<Long>()
 
-    private fun partitionColumnVersionsAt(
-            tableId: Long,
-            snapshotId: Long,
-            orderedFields: List<DucklakePartitionField>,
-            eraColumnsBySnapshot: MutableMap<Long, List<DucklakeColumn>>): List<Triple<Long, Long?, String?>> {
-        val columns = eraColumnsBySnapshot.getOrPut(snapshotId) { catalog.getTableColumns(tableId, snapshotId) }
-        val byId = columns.associateBy { it.columnId }
-        return orderedFields.map { field ->
-            val col = byId[field.columnId]
-            Triple(field.columnId, col?.beginSnapshot, col?.columnType)
+        init {
+            recordColumns(currentTopLevelColumns)
+        }
+
+        fun eraKeyOf(file: DucklakeDataFile): SourceEraKey {
+            val partitionId = file.partitionId ?: return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
+            val spec = resolveSpec(partitionId, file.beginSnapshot)
+                    ?: return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
+            if (spec.fields.isEmpty()) {
+                return SourceEraKey.ByFileSnapshot(file.beginSnapshot, file.partialMax)
+            }
+            val orderedFields = spec.fields.sortedBy { it.partitionKeyIndex }
+            val versionsAtBegin = partitionColumnVersionsAt(file.beginSnapshot, orderedFields)
+            val partialMax = file.partialMax
+            if (partialMax != null && partitionColumnVersionsAt(partialMax, orderedFields) != versionsAtBegin) {
+                return SourceEraKey.ByFileSnapshot(file.beginSnapshot, partialMax)
+            }
+            return SourceEraKey.ByPartitionColumns(versionsAtBegin)
+        }
+
+        private fun resolveSpec(partitionId: Long, beginSnapshot: Long): DucklakePartitionSpec? {
+            specsById[partitionId]?.let { return it }
+            if (queriedSpecSnapshots.add(beginSnapshot)) {
+                for (spec in catalog.getPartitionSpecs(tableId, beginSnapshot)) {
+                    specsById.putIfAbsent(spec.partitionId, spec)
+                }
+            }
+            return specsById[partitionId]
+        }
+
+        private fun partitionColumnVersionsAt(
+                snapshotId: Long,
+                orderedFields: List<DucklakePartitionField>): List<Triple<Long, Long?, String?>> {
+            val missingAny = orderedFields.any { field -> cachedColumnAt(field.columnId, snapshotId) == null }
+            if (missingAny && queriedColumnSnapshots.add(snapshotId)) {
+                recordColumns(catalog.getTableColumns(tableId, snapshotId))
+            }
+            return orderedFields.map { field ->
+                val col = cachedColumnAt(field.columnId, snapshotId)
+                Triple(field.columnId, col?.beginSnapshot, col?.columnType)
+            }
+        }
+
+        private fun cachedColumnAt(columnId: Long, snapshotId: Long): DucklakeColumn? =
+            columnVersionsById[columnId]?.firstOrNull { col ->
+                col.beginSnapshot <= snapshotId && (col.endSnapshot == null || snapshotId < col.endSnapshot!!)
+            }
+
+        private fun recordColumns(columns: List<DucklakeColumn>) {
+            for (col in columns) {
+                val list = columnVersionsById.getOrPut(col.columnId) { mutableListOf() }
+                if (list.none { it.beginSnapshot == col.beginSnapshot && it.endSnapshot == col.endSnapshot }) {
+                    list.add(col)
+                }
+            }
         }
     }
 
@@ -463,6 +548,11 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         pageSourceProvider.createPageSource(
                 null, session, split, tableHandle, Optional.empty(), columns, DynamicFilter.EMPTY)
 
+    private data class CoarsePartitionGroup(
+            val sourcePartitionId: Long?,
+            val sourcePartitionValues: Map<Int, String?>,
+            val preservePartitionMetadata: Boolean)
+
     private sealed interface SourceEraKey {
         data class ByPartitionColumns(val versions: List<Triple<Long, Long?, String?>>) : SourceEraKey
         data class ByFileSnapshot(val beginSnapshot: Long, val partialMax: Long?) : SourceEraKey
@@ -542,8 +632,14 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
         private fun addPage(page: Page, sourceBegin: Long) {
             val snapshots = page.getBlock(page.channelCount - 2)
-            if (partial && (0 until page.positionCount).any { BIGINT.getLong(snapshots, it) > sourceBegin })
-                throw TrinoException(NOT_SUPPORTED, "Cannot backdate a source file whose row snapshots exceed its visibility begin")
+            // Partial compaction backdates output begin_snapshot to min(sourceBegin) while keeping
+            // embedded row origin snapshots for snapshot filtering. Reject any source whose row
+            // origin snapshots differ from its visibility begin (both > sourceBegin, which would
+            // hide live rows, and < sourceBegin, e.g. ordinary-rewritten files whose retired
+            // originals remain visible before sourceBegin and would duplicate rows if backdated).
+            if (partial && (0 until page.positionCount).any { BIGINT.getLong(snapshots, it) != sourceBegin })
+                throw TrinoException(NOT_SUPPORTED,
+                        "Cannot backdate a source file whose row origin snapshots differ from its visibility begin")
             if (writer == null) {
                 openNew()
             }

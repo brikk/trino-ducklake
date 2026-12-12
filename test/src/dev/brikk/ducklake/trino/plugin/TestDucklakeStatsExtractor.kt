@@ -398,8 +398,10 @@ internal class TestDucklakeStatsExtractor {
                 DucklakeFileColumnStats(2L, 340L, 8L, 1L, "-32768", "32767", null))
         assertThat(stats[2]).isEqualTo(
                 DucklakeFileColumnStats(3L, 360L, 7L, 2L, "-128", "127", null))
+        // Unsigned INT32 bounds must stay unknown (null) until readers honor unsigned annotations;
+        // zero-extending > Int.MAX_VALUE disagrees with sign-extending readers and could mis-prune.
         assertThat(stats[3]).isEqualTo(
-                DucklakeFileColumnStats(4L, 380L, 8L, 1L, "1", "4294967295", null))
+                DucklakeFileColumnStats(4L, 380L, 8L, 1L, null, null, null))
         assertThat(stats[4]).isEqualTo(
                 DucklakeFileColumnStats(5L, 400L, 8L, 1L, Long.MIN_VALUE.toString(), Long.MAX_VALUE.toString(), null))
 
@@ -510,6 +512,51 @@ internal class TestDucklakeStatsExtractor {
         assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(2L, 260L, 12L, 3L, null, null, null))
         assertThat(stats[2]).isEqualTo(DucklakeFileColumnStats(3L, 370L, 13L, 2L, null, null, null))
         assertThat(stats[3]).isEqualTo(DucklakeFileColumnStats(4L, 480L, 14L, 1L, null, null, null))
+    }
+
+    @Test
+    fun nonFiniteFloatBoundsMergeWithoutLexicalFallback() {
+        val schema = Types.buildMessage()
+                .addField(Types.optional(PrimitiveTypeName.FLOAT).named("widened_neg_inf_first"))
+                .addField(Types.optional(PrimitiveTypeName.FLOAT).named("widened_neg_inf_second"))
+                .addField(Types.optional(PrimitiveTypeName.FLOAT).named("widened_only_neg_inf_rg"))
+                .addField(Types.optional(PrimitiveTypeName.FLOAT).named("widened_pos_inf"))
+                .addField(Types.optional(PrimitiveTypeName.DOUBLE).named("same_width_double"))
+                .addField(Types.optional(PrimitiveTypeName.FLOAT).named("same_width_real"))
+                .named("root")
+        val file = fileMetaData(
+                rowGroup(4L,
+                        column(Type.FLOAT, floatBytes(Float.NEGATIVE_INFINITY), floatBytes(-2.0f), 1L, compressedSize = 10L),
+                        column(Type.FLOAT, floatBytes(-1.0f), floatBytes(-0.5f), 0L, compressedSize = 20L),
+                        column(Type.FLOAT, floatBytes(Float.NEGATIVE_INFINITY), floatBytes(Float.NEGATIVE_INFINITY), 0L, compressedSize = 30L),
+                        column(Type.FLOAT, floatBytes(1.0f), floatBytes(2.0f), 1L, compressedSize = 40L),
+                        column(Type.DOUBLE, doubleBytes(Double.NEGATIVE_INFINITY), doubleBytes(-2.0), 1L, compressedSize = 50L),
+                        column(Type.FLOAT, floatBytes(Float.NEGATIVE_INFINITY), floatBytes(-2.0f), 0L, compressedSize = 60L)),
+                rowGroup(4L,
+                        column(Type.FLOAT, floatBytes(-1.0f), floatBytes(-0.5f), 0L, compressedSize = 15L),
+                        column(Type.FLOAT, floatBytes(Float.NEGATIVE_INFINITY), floatBytes(-2.0f), 1L, compressedSize = 25L),
+                        column(Type.FLOAT, floatBytes(-1.0f), floatBytes(-0.5f), 0L, compressedSize = 35L),
+                        column(Type.FLOAT, floatBytes(3.0f), floatBytes(Float.POSITIVE_INFINITY), 0L, compressedSize = 45L),
+                        column(Type.DOUBLE, doubleBytes(-1.0), doubleBytes(-0.5), 0L, compressedSize = 55L),
+                        column(Type.FLOAT, floatBytes(-1.0f), floatBytes(-0.5f), 1L, compressedSize = 65L)))
+
+        val stats = DucklakeStatsExtractor.extractStats(
+                file,
+                listOf(
+                        LeafStatsTarget(1L, DOUBLE, 0),
+                        LeafStatsTarget(2L, DOUBLE, 1),
+                        LeafStatsTarget(3L, DOUBLE, 2),
+                        LeafStatsTarget(4L, DOUBLE, 3),
+                        LeafStatsTarget(5L, DOUBLE, 4),
+                        LeafStatsTarget(6L, REAL, 5)),
+                schema)
+
+        assertThat(stats[0]).isEqualTo(DucklakeFileColumnStats(1L, 25L, 7L, 1L, "-Infinity", "-0.5", null))
+        assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(2L, 45L, 7L, 1L, "-Infinity", "-0.5", null))
+        assertThat(stats[2]).isEqualTo(DucklakeFileColumnStats(3L, 65L, 8L, 0L, "-Infinity", "-0.5", null))
+        assertThat(stats[3]).isEqualTo(DucklakeFileColumnStats(4L, 85L, 7L, 1L, "1.0", "Infinity", null))
+        assertThat(stats[4]).isEqualTo(DucklakeFileColumnStats(5L, 105L, 7L, 1L, "-Infinity", "-0.5", null))
+        assertThat(stats[5]).isEqualTo(DucklakeFileColumnStats(6L, 125L, 7L, 1L, "-Infinity", "-0.5", null))
     }
 
     companion object {

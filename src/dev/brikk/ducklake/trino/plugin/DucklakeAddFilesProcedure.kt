@@ -221,11 +221,11 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     "$schemaName.$tableName")
             val result: DucklakeAddFilesNameMapper.Result = mapColumns(mapper, fileMetadata, allColumns, topLevelColumns)
 
-            // Convert the trimmed Trino-side ParquetMetadata to the legacy
-            // org.apache.parquet.format.FileMetaData thrift shape that our extractor
-            // consumes. (The extractor walks RowGroup.columns positionally and decodes
-            // min/max bytes using the physical leaf's width and logical annotations.)
-            val thriftMetadata: org.apache.parquet.format.FileMetaData = toThriftFileMetaData(parquetMetadata)
+            // Use the raw Thrift FileMetaData directly instead of ParquetMetadata.blocks:
+            // getBlocks() eagerly decodes column statistics via ParquetMetadataConverter /
+            // BytesUtils, which throws on truncated bounds (<4/8 bytes) and silently truncates
+            // oversized bounds (>4/8 bytes) before DucklakeStatsExtractor can inspect them.
+            val thriftMetadata: org.apache.parquet.format.FileMetaData = parquetMetadata.parquetMetadata
 
             val stats: List<DucklakeFileColumnStats> = DucklakeStatsExtractor.extractStats(
                     thriftMetadata, result.leafStatsTargets, fileMetadata.schema)
@@ -468,66 +468,5 @@ class DucklakeAddFilesProcedure @Inject constructor(
             }
             return out
         }
-
-        /**
-         * Adapter from Trino's [ParquetMetadata] to the legacy thrift
-         * [org.apache.parquet.format.FileMetaData] consumed by
-         * [DucklakeStatsExtractor]. Trino's view exposes the per-row-group block
-         * metadata but the existing extractor needs the thrift form; this rebuilds the
-         * pieces the extractor actually reads (row_groups[].columns[].meta_data with
-         * statistics) and leaves unused fields default-initialized.
-         */
-        @Throws(IOException::class)
-        private fun toThriftFileMetaData(metadata: ParquetMetadata): org.apache.parquet.format.FileMetaData {
-            val thrift = org.apache.parquet.format.FileMetaData()
-            var numRows: Long = 0
-            val rowGroups: MutableList<org.apache.parquet.format.RowGroup> = mutableListOf()
-            for (block in metadata.blocks) {
-                val rg = org.apache.parquet.format.RowGroup()
-                rg.setNum_rows(block.rowCount())
-                rg.setColumns(block.columns().map { column -> toThriftColumnChunk(column) })
-                rowGroups.add(rg)
-                numRows += block.rowCount()
-            }
-            thrift.setRow_groups(rowGroups)
-            thrift.setNum_rows(numRows)
-            return thrift
-        }
-
-        private fun toThriftColumnChunk(column: io.trino.parquet.metadata.ColumnChunkMetadata): org.apache.parquet.format.ColumnChunk {
-            val chunk = org.apache.parquet.format.ColumnChunk()
-            val meta = org.apache.parquet.format.ColumnMetaData()
-            meta.setType(toThriftPhysicalType(column.primitiveType.primitiveTypeName))
-            meta.setNum_values(column.valueCount)
-            meta.setTotal_compressed_size(column.totalSize)
-            val nativeStats: org.apache.parquet.column.statistics.Statistics<*>? = column.statistics
-            if (nativeStats != null) {
-                meta.setStatistics(toThriftStatistics(nativeStats))
-            }
-            chunk.setMeta_data(meta)
-            return chunk
-        }
-
-        private fun toThriftStatistics(nativeStats: org.apache.parquet.column.statistics.Statistics<*>): org.apache.parquet.format.Statistics {
-            val statistics = org.apache.parquet.format.Statistics()
-            // isEmpty is false whenever null_count is set, even for all-null or NaN-only chunks
-            // whose min/max fields were never populated (leaving default zero bytes).
-            if (nativeStats.hasNonNullValue()) {
-                nativeStats.minBytes?.let { statistics.setMin_value(it) }
-                nativeStats.maxBytes?.let { statistics.setMax_value(it) }
-            }
-            if (nativeStats.numNulls >= 0) {
-                statistics.setNull_count(nativeStats.numNulls)
-            }
-            return statistics
-        }
-
-        private fun toThriftPhysicalType(
-                type: org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName): org.apache.parquet.format.Type =
-            when (type) {
-                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY ->
-                    org.apache.parquet.format.Type.BYTE_ARRAY
-                else -> org.apache.parquet.format.Type.valueOf(type.name)
-            }
     }
 }

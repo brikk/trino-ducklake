@@ -70,7 +70,7 @@ object DucklakeStatsExtractor {
         val physicalLeaves = parquetSchema?.let { primitiveLeaves(it) }.orEmpty()
         return leafTargets.map { target ->
             val accumulator = StatsAccumulator(target, physicalLeaves.getOrNull(target.parquetColumnIndex))
-            fileMetaData.getRow_groups().forEach(accumulator::add)
+            fileMetaData.getRow_groups().orEmpty().forEach(accumulator::add)
             accumulator.result()
         }
     }
@@ -88,7 +88,7 @@ object DucklakeStatsExtractor {
         private var boundsKnown = true
 
         fun add(rowGroup: org.apache.parquet.format.RowGroup) {
-            val columnMeta = rowGroup.columns.getOrNull(target.parquetColumnIndex)?.meta_data
+            val columnMeta = rowGroup.columns?.getOrNull(target.parquetColumnIndex)?.meta_data
             if (columnMeta == null) {
                 countsKnown = false
                 boundsKnown = false
@@ -100,7 +100,7 @@ object DucklakeStatsExtractor {
                 statistics.null_count
             else
                 null
-            if (nullCount == null) {
+            if (nullCount == null || nullCount < 0 || nullCount > columnMeta.num_values) {
                 countsKnown = false
                 boundsKnown = false
                 return
@@ -136,9 +136,16 @@ object DucklakeStatsExtractor {
                 boundsKnown = false
                 return
             }
-            val numeric = isNumericTrinoType(target.leafType)
-            minValue = minValue?.let { DucklakeStatTypes.min(it, groupMin, numeric) } ?: groupMin
-            maxValue = maxValue?.let { DucklakeStatTypes.max(it, groupMax, numeric) } ?: groupMax
+            val currentMin = minValue
+            val currentMax = maxValue
+            val mergedMin = if (currentMin == null) groupMin else mergeBound(target.leafType, currentMin, groupMin, takeMin = true)
+            val mergedMax = if (currentMax == null) groupMax else mergeBound(target.leafType, currentMax, groupMax, takeMin = false)
+            if (mergedMin == null || mergedMax == null) {
+                boundsKnown = false
+                return
+            }
+            minValue = mergedMin
+            maxValue = mergedMax
             hasBounds = true
         }
 
@@ -219,23 +226,24 @@ object DucklakeStatsExtractor {
             value: ByteArray,
             physicalType: org.apache.parquet.format.Type?,
             unsignedInt: Boolean): String? {
-        if (physicalType != null && physicalType != org.apache.parquet.format.Type.INT32) {
+        if (unsignedInt || (physicalType != null && physicalType != org.apache.parquet.format.Type.INT32)) {
             return null
         }
-        val intValue = littleEndianIntOrNull(value) ?: return null
-        return if (unsignedInt) Integer.toUnsignedLong(intValue).toString() else intValue.toString()
+        return littleEndianIntOrNull(value)?.toString()
     }
 
     private fun convertBigint(
             value: ByteArray,
             physicalType: org.apache.parquet.format.Type?,
-            unsignedInt: Boolean): String? = when (physicalType) {
-        org.apache.parquet.format.Type.INT32 -> littleEndianIntOrNull(value)?.let { intValue ->
-            if (unsignedInt) Integer.toUnsignedLong(intValue).toString() else intValue.toLong().toString()
+            unsignedInt: Boolean): String? {
+        if (unsignedInt) {
+            return null
         }
-        org.apache.parquet.format.Type.INT64, null ->
-            if (unsignedInt) null else littleEndianLongOrNull(value)?.toString()
-        else -> null
+        return when (physicalType) {
+            org.apache.parquet.format.Type.INT32 -> littleEndianIntOrNull(value)?.toLong()?.toString()
+            org.apache.parquet.format.Type.INT64, null -> littleEndianLongOrNull(value)?.toString()
+            else -> null
+        }
     }
 
     private fun convertReal(value: ByteArray, physicalType: org.apache.parquet.format.Type?): String? {
@@ -404,6 +412,30 @@ object DucklakeStatsExtractor {
     }
 
     private const val UUID_BYTES = 16
+
+    private fun mergeBound(type: Type, current: String, incoming: String, takeMin: Boolean): String? =
+        when (type) {
+            is RealType, is DoubleType -> mergeFloatBound(current, incoming, takeMin)
+            else -> {
+                val numeric = isNumericTrinoType(type)
+                if (takeMin) DucklakeStatTypes.min(current, incoming, numeric)
+                else DucklakeStatTypes.max(current, incoming, numeric)
+            }
+        }
+
+    /**
+     * Compares IEEE-754 float/double stat text numerically instead of falling back to lexical
+     * order for non-finite values (`"-Infinity"` sorts after `"-1.0"` lexically).
+     */
+    private fun mergeFloatBound(current: String, incoming: String, takeMin: Boolean): String? {
+        val left = current.toDoubleOrNull() ?: return null
+        val right = incoming.toDoubleOrNull() ?: return null
+        if (left.isNaN() || right.isNaN()) {
+            return null
+        }
+        val cmp = left.compareTo(right)
+        return if (takeMin) (if (cmp <= 0) current else incoming) else (if (cmp >= 0) current else incoming)
+    }
 
     private fun isNumericTrinoType(type: Type): Boolean {
         return type is TinyintType

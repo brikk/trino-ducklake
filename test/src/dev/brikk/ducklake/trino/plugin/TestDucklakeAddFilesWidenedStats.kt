@@ -25,11 +25,17 @@ import io.trino.spi.predicate.ValueSet
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.testing.connector.TestingConnectorSession.SESSION
+import org.apache.parquet.format.FileMetaData
+import org.apache.parquet.format.Util
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
@@ -312,6 +318,212 @@ internal class TestDucklakeAddFilesWidenedStats : AbstractDucklakeCrossEngineTes
             tryDropTable(table)
             tryDropTable("test_schema.add_files_trino_real_src")
         }
+    }
+
+    @Test
+    fun uint32IntoBigintKeepsBoundsUnknownAndCannotPrune() {
+        val dir = outputDir("uint32_to_bigint")
+        val uint32File = writeParquet(
+                dir.resolve("uint32_high.parquet"),
+                "SELECT 3000000000::UINTEGER AS v UNION ALL SELECT 4000000000::UINTEGER UNION ALL SELECT NULL::UINTEGER")
+        val controlFile = writeParquet(
+                dir.resolve("control_int64.parquet"),
+                "SELECT 10::BIGINT AS v UNION ALL SELECT 20::BIGINT")
+
+        val table = "test_schema.add_files_uint32_to_bigint"
+        computeActual("CREATE TABLE $table (v BIGINT)")
+        try {
+            addFiles("add_files_uint32_to_bigint", uint32File, controlFile)
+
+            val statsByPath = storedStats("add_files_uint32_to_bigint", "v")
+            val uintStats = statsByPath.getValue(uint32File.toString())
+            assertThat(uintStats.columnSizeBytes).isGreaterThan(0L)
+            assertThat(uintStats.valueCount).isEqualTo(2L)
+            assertThat(uintStats.nullCount).isEqualTo(1L)
+            assertThat(uintStats.minValue).isNull()
+            assertThat(uintStats.maxValue).isNull()
+
+            // Unknown bounds retain the unsigned file for both unsigned and sign-extended predicates
+            // while still allowing the signed control file to prune.
+            val signExtended = 3_000_000_000L.toInt().toLong()
+            assertThat(splitPaths("add_files_uint32_to_bigint", "v", Domain.singleValue(BIGINT, signExtended)))
+                    .containsExactly(uint32File.toString())
+            assertThat(splitPaths("add_files_uint32_to_bigint", "v", Domain.singleValue(BIGINT, 3_000_000_000L)))
+                    .containsExactly(uint32File.toString())
+            assertThat(splitPaths(
+                    "add_files_uint32_to_bigint",
+                    "v",
+                    Domain.create(ValueSet.ofRanges(Range.lessThan(BIGINT, 0L)), false)))
+                    .containsExactly(uint32File.toString())
+            assertThat(splitPaths("add_files_uint32_to_bigint", "v", Domain.singleValue(BIGINT, 15L)))
+                    .containsExactlyInAnyOrder(uint32File.toString(), controlFile.toString())
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun malformedFooterStatWidthsSucceedWithUnknownBoundsAndPreservedCounts() {
+        val dir = outputDir("malformed_footer_widths")
+        val baseInt32 = writeParquet(
+                dir.resolve("base_int32.parquet"),
+                "SELECT 10::INTEGER AS v UNION ALL SELECT 20::INTEGER UNION ALL SELECT NULL::INTEGER")
+        val baseFloat = writeParquet(
+                dir.resolve("base_float.parquet"),
+                "SELECT 1.5::FLOAT AS v UNION ALL SELECT 2.5::FLOAT UNION ALL SELECT NULL::FLOAT")
+
+        val int32Short3 = rewriteFooterStats(
+                baseInt32, dir.resolve("int32_short3.parquet"), byteArrayOf(10, 0, 0), byteArrayOf(20, 0, 0))
+        val int32Wide5 = rewriteFooterStats(
+                baseInt32, dir.resolve("int32_wide5.parquet"), byteArrayOf(10, 0, 0, 0, 99), byteArrayOf(20, 0, 0, 0, 99))
+        val floatShort3 = rewriteFooterStats(
+                baseFloat, dir.resolve("float_short3.parquet"), byteArrayOf(0, 0, -64), byteArrayOf(0, 0, 32))
+        val floatWide5 = rewriteFooterStats(
+                baseFloat,
+                dir.resolve("float_wide5.parquet"),
+                byteArrayOf(0, 0, -64, 63, 99),
+                byteArrayOf(0, 0, 32, 64, 99))
+
+        val intTable = "test_schema.add_files_malformed_int32"
+        val floatTable = "test_schema.add_files_malformed_float"
+        computeActual("CREATE TABLE $intTable (v BIGINT)")
+        computeActual("CREATE TABLE $floatTable (v DOUBLE)")
+        try {
+            addFiles("add_files_malformed_int32", int32Short3, int32Wide5)
+            addFiles("add_files_malformed_float", floatShort3, floatWide5)
+
+            val intStats = storedStats("add_files_malformed_int32", "v")
+            for (path in listOf(int32Short3, int32Wide5)) {
+                val stat = intStats.getValue(path.toString())
+                assertThat(stat.columnSizeBytes).isGreaterThan(0L)
+                assertThat(stat.valueCount).isEqualTo(2L)
+                assertThat(stat.nullCount).isEqualTo(1L)
+                assertThat(stat.minValue).isNull()
+                assertThat(stat.maxValue).isNull()
+            }
+            assertThat(splitPaths("add_files_malformed_int32", "v", Domain.singleValue(BIGINT, 999L)))
+                    .containsExactlyInAnyOrder(int32Short3.toString(), int32Wide5.toString())
+
+            val floatStats = storedStats("add_files_malformed_float", "v")
+            for (path in listOf(floatShort3, floatWide5)) {
+                val stat = floatStats.getValue(path.toString())
+                assertThat(stat.columnSizeBytes).isGreaterThan(0L)
+                assertThat(stat.valueCount).isEqualTo(2L)
+                assertThat(stat.nullCount).isEqualTo(1L)
+                assertThat(stat.minValue).isNull()
+                assertThat(stat.maxValue).isNull()
+            }
+            assertThat(splitPaths("add_files_malformed_float", "v", Domain.singleValue(DOUBLE, -999.0)))
+                    .containsExactlyInAnyOrder(floatShort3.toString(), floatWide5.toString())
+        }
+        finally {
+            tryDropTable(intTable)
+            tryDropTable(floatTable)
+        }
+    }
+
+    @Test
+    fun multiRowGroupNegativeInfinityFloatPreservesMinAndRetainsSplits() {
+        val dir = outputDir("multi_rg_neg_inf")
+        val floatMultiRg = writeMultiRowGroupParquet(
+                dir.resolve("float_neg_inf_multi_rg.parquet"),
+                "SELECT CASE WHEN i = 1 THEN '-Infinity'::FLOAT WHEN i <= 2048 THEN (-2.0)::FLOAT " +
+                        "WHEN i = 2049 THEN (-1.0)::FLOAT ELSE (-0.5)::FLOAT END AS v " +
+                        "FROM range(1, 4097) t(i) ORDER BY i",
+                rowGroupSize = 2048)
+        val doubleMultiRg = writeMultiRowGroupParquet(
+                dir.resolve("double_neg_inf_multi_rg.parquet"),
+                "SELECT CASE WHEN i = 1 THEN '-Infinity'::DOUBLE WHEN i <= 2048 THEN (-2.0)::DOUBLE " +
+                        "WHEN i = 2049 THEN (-1.0)::DOUBLE ELSE (-0.5)::DOUBLE END AS v " +
+                        "FROM range(1, 4097) t(i) ORDER BY i",
+                rowGroupSize = 2048)
+        val finitePositive = writeParquet(
+                dir.resolve("finite_pos_float.parquet"),
+                "SELECT 5.0::FLOAT AS v UNION ALL SELECT 10.0::FLOAT")
+
+        assertThat(readParquetFooter(floatMultiRg).row_groups).hasSize(2)
+        assertThat(readParquetFooter(doubleMultiRg).row_groups).hasSize(2)
+
+        val table = "test_schema.add_files_multi_rg_neg_inf"
+        computeActual("CREATE TABLE $table (v DOUBLE)")
+        try {
+            addFiles("add_files_multi_rg_neg_inf", floatMultiRg, doubleMultiRg, finitePositive)
+
+            val statsByPath = storedStats("add_files_multi_rg_neg_inf", "v")
+            for (path in listOf(floatMultiRg, doubleMultiRg)) {
+                val stat = statsByPath.getValue(path.toString())
+                assertThat(stat.columnSizeBytes).isGreaterThan(0L)
+                assertThat(stat.valueCount).isEqualTo(4096L)
+                assertThat(stat.nullCount).isEqualTo(0L)
+                assertThat(stat.minValue).isEqualTo("-Infinity")
+                assertThat(stat.maxValue).isEqualTo("-0.5")
+            }
+
+            // Predicate `v < -10.0` must retain both -Infinity files (and prune finitePositive [5, 10]).
+            val belowNegTen = splitPaths(
+                    "add_files_multi_rg_neg_inf",
+                    "v",
+                    Domain.create(ValueSet.ofRanges(Range.lessThan(DOUBLE, -10.0)), false))
+            assertThat(belowNegTen)
+                    .containsExactlyInAnyOrder(floatMultiRg.toString(), doubleMultiRg.toString())
+
+            // Predicate `v <= -2.0` must also retain both -Infinity files.
+            val atMostNegTwo = splitPaths(
+                    "add_files_multi_rg_neg_inf",
+                    "v",
+                    Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(DOUBLE, -2.0)), false))
+            assertThat(atMostNegTwo)
+                    .containsExactlyInAnyOrder(floatMultiRg.toString(), doubleMultiRg.toString())
+
+            // Cross-engine DuckDB query verifies no rows are lost.
+            assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v < -10.0::DOUBLE", 2L)
+            assertDuckdbCount("SELECT count(*) FROM ducklake_db.$table WHERE v <= -2.0::DOUBLE", 4096L)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    private fun writeMultiRowGroupParquet(path: Path, query: String, rowGroupSize: Int): Path {
+        val absolute = path.toAbsolutePath()
+        createDuckdbConnection().use { duckdb ->
+            duckdb.createStatement().use { stmt ->
+                stmt.execute("COPY ($query) TO '$absolute' (FORMAT PARQUET, ROW_GROUP_SIZE $rowGroupSize)")
+            }
+        }
+        return absolute
+    }
+
+    private fun readParquetFooter(path: Path): FileMetaData {
+        val bytes = Files.readAllBytes(path)
+        val footerLen = ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
+        val footerStart = bytes.size - 8 - footerLen
+        return Util.readFileMetaData(ByteArrayInputStream(bytes, footerStart, footerLen))
+    }
+
+    private fun rewriteFooterStats(source: Path, destination: Path, minBytes: ByteArray, maxBytes: ByteArray): Path {
+        val bytes = Files.readAllBytes(source)
+        val oldFooterLen = ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
+        val oldFooterStart = bytes.size - 8 - oldFooterLen
+        val metadata = Util.readFileMetaData(ByteArrayInputStream(bytes, oldFooterStart, oldFooterLen))
+        for (rg in metadata.row_groups) {
+            for (chunk in rg.columns) {
+                val stats = chunk.meta_data.statistics
+                stats.setMin_value(minBytes)
+                stats.setMax_value(maxBytes)
+            }
+        }
+        val newFooter = ByteArrayOutputStream()
+        Util.writeFileMetaData(metadata, newFooter)
+        val footerBytes = newFooter.toByteArray()
+        val out = ByteArrayOutputStream(oldFooterStart + footerBytes.size + 8)
+        out.write(bytes, 0, oldFooterStart)
+        out.write(footerBytes)
+        out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(footerBytes.size).array())
+        out.write("PAR1".toByteArray(Charsets.US_ASCII))
+        Files.write(destination, out.toByteArray())
+        return destination.toAbsolutePath()
     }
 
     private fun writeTrinoRealParquet(unqualifiedTable: String, valuesSql: String): Path {

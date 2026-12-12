@@ -154,13 +154,13 @@ internal class DucklakeViewMetadata(
         }
 
         val snapshotId = snapshotResolver.resolveSnapshotId(session)
-        val sourceView: DucklakeView? = catalog.getView(source.schemaName, source.tableName, snapshotId)
-        if (sourceView == null || !isViewAccessible(sourceView)) {
-            throw ViewNotFoundException(source)
-        }
+        requireMutableTrinoView(snapshotId, source)
 
-        if (catalog.getTable(target.schemaName, target.tableName, snapshotId) != null ||
-                catalog.getView(target.schemaName, target.tableName, snapshotId) != null) {
+        if (relationExists(target, snapshotId)) {
+            throw TrinoException(ALREADY_EXISTS, "Relation already exists: $target")
+        }
+        val currentSnapshotId = catalog.currentSnapshotId
+        if (currentSnapshotId != snapshotId && relationExists(target, currentSnapshotId)) {
             throw TrinoException(ALREADY_EXISTS, "Relation already exists: $target")
         }
 
@@ -234,20 +234,7 @@ internal class DucklakeViewMetadata(
     fun dropView(session: ConnectorSession, viewName: SchemaTableName)
     {
         val snapshotId = snapshotResolver.resolveSnapshotId(session)
-        val view: DucklakeView? = catalog.getView(viewName.schemaName, viewName.tableName, snapshotId)
-        if (view == null || !isViewAccessible(view)) {
-            throw ViewNotFoundException(viewName)
-        }
-        // catalog.dropView always mutates the current snapshot by name, so ownership must also be
-        // verified at the current snapshot (not only a read-pinned snapshot); atomic ownership
-        // enforcement across concurrent writers requires catalog-side CAS.
-        val currentSnapshotId = catalog.currentSnapshotId
-        if (currentSnapshotId != snapshotId) {
-            val currentView: DucklakeView? = catalog.getView(viewName.schemaName, viewName.tableName, currentSnapshotId)
-            if (currentView == null || !isViewAccessible(currentView)) {
-                throw ViewNotFoundException(viewName)
-            }
-        }
+        requireMutableTrinoView(snapshotId, viewName)
 
         translateCatalogExceptions { catalog.dropView(viewName.schemaName, viewName.tableName) }
     }
@@ -255,13 +242,36 @@ internal class DucklakeViewMetadata(
     private fun getRequiredViewDefinition(session: ConnectorSession, viewName: SchemaTableName): ConnectorViewDefinition
     {
         val snapshotId = snapshotResolver.resolveSnapshotId(session)
-        val view: DucklakeView = catalog.getView(viewName.schemaName, viewName.tableName, snapshotId)
-            ?: throw ViewNotFoundException(viewName)
-        if (!isViewAccessible(view)) {
+        val currentView: DucklakeView = requireMutableTrinoView(snapshotId, viewName)
+        return DucklakeTrinoViewCodec.decode(currentView, viewName)
+    }
+
+    /**
+     * Verifies [viewName] is an accessible Trino-family view at both [snapshotId] (the resolved
+     * read snapshot) and the current snapshot that catalog mutations target by name. Returns the
+     * current active [DucklakeView]. Atomic ownership enforcement across concurrent writers
+     * requires catalog-side CAS (separate work).
+     */
+    private fun requireMutableTrinoView(snapshotId: Long, viewName: SchemaTableName): DucklakeView
+    {
+        val view: DucklakeView? = catalog.getView(viewName.schemaName, viewName.tableName, snapshotId)
+        if (view == null || !isViewAccessible(view)) {
             throw ViewNotFoundException(viewName)
         }
-        return DucklakeTrinoViewCodec.decode(view, viewName)
+        val currentSnapshotId = catalog.currentSnapshotId
+        if (currentSnapshotId == snapshotId) {
+            return view
+        }
+        val currentView: DucklakeView? = catalog.getView(viewName.schemaName, viewName.tableName, currentSnapshotId)
+        if (currentView == null || !isViewAccessible(currentView)) {
+            throw ViewNotFoundException(viewName)
+        }
+        return currentView
     }
+
+    private fun relationExists(name: SchemaTableName, snapshotId: Long): Boolean =
+        catalog.getTable(name.schemaName, name.tableName, snapshotId) != null ||
+            catalog.getView(name.schemaName, name.tableName, snapshotId) != null
 
     /**
      * Views this connector LISTS: those whose SQL is Trino SQL (dialect `trino`, or a

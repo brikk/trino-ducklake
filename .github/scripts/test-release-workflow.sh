@@ -133,7 +133,7 @@ build_fixture() {
       printf 'main-jar' > "$dir/trino-ducklake-${trino}-${ver}.jar"
     fi
     if [[ "$trino" != "483" || "$omit_catalog_483" -ne 1 ]]; then
-      printf 'catalog-jar' > "$dir/ducklake-catalog-0.18.0.jar"
+      printf 'catalog-jar' > "$dir/ducklake-catalog-0.19.0.jar"
     fi
     if [[ "$trino" == "483" && -n "$extra_483_jar" ]]; then
       printf 'bad-jar' > "$dir/$extra_483_jar"

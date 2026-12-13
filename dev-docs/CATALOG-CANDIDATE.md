@@ -2,17 +2,15 @@
 
 ## Current selection
 
-Both builds consume released catalog **0.18.0**, with DuckDB JDBC
+Both builds consume released catalog **0.19.0**, with DuckDB JDBC
 **2.0.1.0** and test-only Java Quack JDBC **0.13.0**. This adopts the library, not
-default-on final-1.1 planning; formal 0.18.0 replaces the snapshot before the next plugin
-release. All three modules remain in lockstep:
+default-on final-1.1 planning. All three modules remain in lockstep:
 
 - `dev.brikk.ducklake:ducklake-catalog`, including its test-fixtures variant;
 - `dev.brikk.ducklake:ducklake-test-corpus-replay`;
 - `dev.brikk.ducklake:slt-format`.
 
-Repository: `https://central.sonatype.com/repository/maven-snapshots/`, exclusive for the
-three modules. All three have strict pins, including fixture self-dependencies.
+Repository: Maven Central (`mavenCentral()`). All three have strict pins, including fixture self-dependencies.
 All four JARs are checked in both builds against
 [the tracked SHA-256 receipt](../gradle/catalog-release.sha256).
 No sibling build, copied JAR, other snapshot or `mavenLocal` substitution is used.

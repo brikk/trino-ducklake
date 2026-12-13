@@ -13,12 +13,21 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.airlift.slice.Slices
 import io.trino.filesystem.Location
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import io.trino.spi.type.DateTimeEncoding.packTimeWithTimeZone
+import io.trino.spi.type.TimeType
+import io.trino.spi.type.TimeWithTimeZoneType
 import io.trino.spi.type.Type
+import io.trino.spi.type.UuidType
+import io.trino.spi.type.VarbinaryType
 import java.time.DateTimeException
+import java.time.LocalTime
+import java.time.OffsetTime
+import java.util.UUID
 
 /** File-location and projected-value helpers shared by the read-path page sources. */
 internal object DucklakeReadSupport {
@@ -47,7 +56,14 @@ internal object DucklakeReadSupport {
         return Location.of("file://" + path)
     }
 
-    /** Parses a stored partition value or `initial_default` for projection; never projects NULL on failure. */
+    private val CANONICAL_UUID =
+        Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+    private val HOUR_OFFSET = Regex(".*[+-][0-9]{2}$")
+    private val COMPACT_OFFSET = Regex(".*[+-][0-9]{4}$")
+    private val TIME_STEP_NANOS = longArrayOf(
+        1_000_000_000L, 100_000_000L, 10_000_000L, 1_000_000L, 100_000L, 10_000L, 1_000L, 100L, 10L, 1L)
+
+    /** Parses a stored identity partition value for projection; never projects NULL on failure. */
     fun parseProjectedValue(
             column: DucklakeColumnHandle,
             value: String,
@@ -62,7 +78,7 @@ internal object DucklakeReadSupport {
                 column.catalogColumnType,
                 requireExplicitTimeZone)
 
-    /** Parses a stored partition value or `initial_default` for a column or nested field; fails loudly. */
+    /** Parses a stored identity partition value; fails loudly. */
     fun parseProjectedValue(
             columnId: Long,
             columnName: String,
@@ -71,12 +87,82 @@ internal object DucklakeReadSupport {
             origin: String,
             catalogColumnType: String? = null,
             requireExplicitTimeZone: Boolean = false): Any =
-        try {
+        wrapProjectionParse(columnId, columnName, columnType, origin) {
             DucklakePartitionValueParser.parseIdentity(
                     columnType,
                     value,
                     catalogColumnType,
                     requireExplicitTimeZone = requireExplicitTimeZone)
+        }
+
+    /** Parses a stored `initial_default` for a top-level column; fails loudly on invalid/unsupported values. */
+    fun parseInitialDefault(column: DucklakeColumnHandle, value: String, origin: String): Any =
+        parseInitialDefault(
+                column.columnId,
+                column.columnName,
+                column.columnType,
+                value,
+                origin,
+                column.catalogColumnType)
+
+    /** Parses a stored `initial_default` for a column or nested field; fails loudly on invalid/unsupported values. */
+    fun parseInitialDefault(
+            columnId: Long,
+            columnName: String,
+            columnType: Type,
+            value: String,
+            origin: String,
+            catalogColumnType: String? = null): Any =
+        wrapProjectionParse(columnId, columnName, columnType, origin) {
+            decodeInitialDefault(columnType, value, catalogColumnType)
+        }
+
+    private fun decodeInitialDefault(type: Type, value: String, catalogColumnType: String?): Any = when {
+        type is UuidType -> {
+            val trimmed = value.trim()
+            require(CANONICAL_UUID.matches(trimmed)) { "Invalid UUID initial default: $value" }
+            UuidType.javaUuidToTrinoUuid(UUID.fromString(trimmed))
+        }
+        type is VarbinaryType -> Slices.wrappedBuffer(*DucklakeInlinedValueConverter.decodeBlobText(value))
+        type is TimeType -> parseTimeInitialDefault(type, value)
+        type is TimeWithTimeZoneType -> parseTimeWithTimeZoneInitialDefault(type, value)
+        DucklakeJsonSupport.isJson(type) -> DucklakeJsonSupport.nativeValue(type, Slices.utf8Slice(value))
+        else -> DucklakePartitionValueParser.parseIdentity(type, value, catalogColumnType)
+    }
+
+    private fun parseTimeInitialDefault(type: TimeType, value: String): Long {
+        val time = LocalTime.parse(value.trim())
+        val precision = type.precision
+        require(precision in 0..9) { "Unsupported TIME precision: $precision" }
+        require(time.nano % TIME_STEP_NANOS[precision] == 0L) {
+            "TIME initial default precision exceeds $type: $value"
+        }
+        return time.toNanoOfDay() * 1_000L
+    }
+
+    private fun parseTimeWithTimeZoneInitialDefault(type: TimeWithTimeZoneType, value: String): Long {
+        require(type.isShort) { "Unsupported TIME WITH TIME ZONE precision: ${type.precision}" }
+        val trimmed = value.trim()
+        val normalized = when {
+            HOUR_OFFSET.matches(trimmed) -> "$trimmed:00"
+            COMPACT_OFFSET.matches(trimmed) -> "${trimmed.dropLast(2)}:${trimmed.takeLast(2)}"
+            else -> trimmed
+        }
+        val offsetTime = OffsetTime.parse(normalized)
+        require(offsetTime.offset.totalSeconds % 60 == 0 && offsetTime.nano % 1_000 == 0) {
+            "TIMETZ initial default exceeds microsecond/minute precision: $value"
+        }
+        return packTimeWithTimeZone(offsetTime.toLocalTime().toNanoOfDay(), offsetTime.offset.totalSeconds / 60)
+    }
+
+    private inline fun wrapProjectionParse(
+            columnId: Long,
+            columnName: String,
+            columnType: Type,
+            origin: String,
+            parse: () -> Any): Any =
+        try {
+            parse()
         }
         catch (e: UnsupportedOperationException) {
             throw TrinoException(

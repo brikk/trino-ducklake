@@ -129,7 +129,7 @@ internal sealed class DucklakeReadStrategy {
             }
             val initialDefault: String = column.initialDefault
                     ?: return column.columnType.createNullBlock()
-            val nativeValue = DucklakeReadSupport.parseProjectedValue(column, initialDefault, "initial_default")
+            val nativeValue = DucklakeReadSupport.parseInitialDefault(column, initialDefault, "initial_default")
             return writeNativeValue(column.columnType, nativeValue)
         }
 

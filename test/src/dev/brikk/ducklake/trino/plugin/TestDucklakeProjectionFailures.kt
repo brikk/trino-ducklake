@@ -39,7 +39,10 @@ import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.DecimalType
 import io.trino.spi.type.RowType
+import io.trino.spi.type.TimeType.TIME_MICROS
 import io.trino.spi.type.TypeUtils.writeNativeValue
+import io.trino.spi.type.UuidType.UUID
+import io.trino.spi.type.VarbinaryType.VARBINARY
 import io.trino.testing.connector.TestingConnectorSession.SESSION
 import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
 import org.apache.parquet.format.CompressionCodec
@@ -52,6 +55,49 @@ import java.util.Optional
 import java.util.function.Supplier
 
 class TestDucklakeProjectionFailures {
+    @Test
+    fun uuidBlobAndTimeInitialDefaultsDecodeAndMalformedValuesFailLoudly() {
+        val uuidVal = "550e8400-e29b-41d4-a716-446655440000"
+        assertThat(DucklakeReadSupport.parseInitialDefault(1L, "u", UUID, uuidVal, "initial_default"))
+            .isEqualTo(UUID.let { io.trino.spi.type.UuidType.javaUuidToTrinoUuid(java.util.UUID.fromString(uuidVal)) })
+        assertThat((DucklakeReadSupport.parseInitialDefault(2L, "b", VARBINARY, "\\x00\\x5C\\xFF", "initial_default") as io.airlift.slice.Slice).bytes)
+            .containsExactly(0x00, 0x5C, 0xFF.toByte())
+        assertThat((DucklakeReadSupport.parseInitialDefault(2L, "b_empty", VARBINARY, "", "initial_default") as io.airlift.slice.Slice).bytes)
+            .isEmpty()
+        assertThat(DucklakeReadSupport.parseInitialDefault(3L, "t", TIME_MICROS, "12:34:56.123456", "initial_default"))
+            .isEqualTo(java.time.LocalTime.of(12, 34, 56, 123_456_000).toNanoOfDay() * 1_000L)
+
+        val fixture = Fixture()
+        val malformedCases = listOf(
+            UUID to "not-a-uuid",
+            UUID to "1-2-3-4-5",
+            VARBINARY to "\\xZZ",
+            VARBINARY to "\\x0",
+            VARBINARY to "\\",
+            TIME_MICROS to "25:00:00",
+            TIME_MICROS to "12:34:56.123456789",
+            TIME_MICROS to "not-a-time")
+        for ((type, raw) in malformedCases) {
+            assertThatThrownBy { fixture.read(fixture.split, fixture.column.copy(columnType = type, initialDefault = raw)) }
+                .isInstanceOfSatisfying(TrinoException::class.java) {
+                    assertThat(it.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
+                    assertThat(it.cause).isNotNull()
+                }
+                .hasMessageContaining("initial_default")
+
+            val nestedDefaults = DucklakeFileDefaults.forFormat10(listOf(
+                DucklakeColumn(1L, 1L, null, 1L, 0L, "s", "struct", true, null, null),
+                DucklakeColumn(2L, 2L, null, 1L, 0L, "nested_bad", "varchar", true, 1L, raw)))
+            val nestedCol = DucklakeColumn(2L, 2L, null, 1L, 0L, "nested_bad", "varchar", true, 1L, raw)
+            assertThatThrownBy { nestedDefaults.missing(nestedCol, type) }
+                .isInstanceOfSatisfying(TrinoException::class.java) {
+                    assertThat(it.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
+                    assertThat(it.cause).isNotNull()
+                }
+                .hasMessageContaining("nested initial_default")
+        }
+    }
+
     @Test
     fun malformedNestedMissingFieldDefaultFailsLoudly() {
         val fileSystem = MemoryFileSystem()

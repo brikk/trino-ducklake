@@ -135,7 +135,7 @@ internal sealed class DucklakeInlinedRowCodec {
             realColumns.forEachIndexed { index, handle ->
                 val initialDefault = handle.initialDefault
                 if (initialDefault != null && handle.columnId !in eraColumnIds) {
-                    defaults[index] = DucklakeReadSupport.parseProjectedValue(handle, initialDefault, "inlined initial_default")
+                    defaults[index] = DucklakeReadSupport.parseInitialDefault(handle, initialDefault, "inlined initial_default")
                 }
             }
             return defaults

@@ -56,7 +56,7 @@ internal class DucklakeFileDefaults private constructor(
     fun missing(column: DucklakeColumn, type: Type) {
         if (!handlesTopLevelMissing) {
             val initialDefault = column.initialDefault ?: return
-            defaults[column.columnId] = DucklakeReadSupport.parseProjectedValue(
+            defaults[column.columnId] = DucklakeReadSupport.parseInitialDefault(
                 column.columnId,
                 column.columnName,
                 type,

@@ -18,6 +18,7 @@ import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeDataFileCursor
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionCursor
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
+import dev.brikk.ducklake.catalog.DucklakeNameMappingCursor
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
@@ -121,6 +122,9 @@ internal class DucklakeSplitPlanningReads(
 
     fun newAccounting(): SplitPlanningAccounting? =
             if (catalog is DucklakeControlledReads) null else SplitPlanningAccounting(normalLimits)
+
+    fun newNameMapCache(accounting: SplitPlanningAccounting?): SplitNameMapCache =
+            SplitNameMapCache(this, accounting)
 
     fun supportsByIdPartitionSpecs(): Boolean =
             catalog is JdbcDucklakeCatalog || catalog is DucklakeControlledReads
@@ -249,9 +253,192 @@ internal class DucklakeSplitPlanningReads(
         }
     }
 
+    internal fun loadNameMappingsInto(
+            mappingIds: Collection<Long>,
+            needColumnNames: Boolean,
+            needPartitionNames: Boolean,
+            accounting: SplitPlanningAccounting?,
+            cache: SplitNameMapCache) {
+        if (mappingIds.isEmpty() || (!needColumnNames && !needPartitionNames)) {
+            return
+        }
+        if (catalog is JdbcDucklakeCatalog) {
+            val missing = cache.missingAny(mappingIds)
+            if (missing.isNotEmpty()) {
+                loadNameMappingsPaged(catalog, missing, accounting, cache)
+            }
+            return
+        }
+        if (needColumnNames) {
+            val missingCols = cache.missingColumnIds(mappingIds)
+            if (missingCols.isNotEmpty()) {
+                loadNonJdbcNameMaps(missingCols, partition = false, accounting, cache)
+            }
+        }
+        if (needPartitionNames) {
+            val missingParts = cache.missingPartitionIds(mappingIds)
+            if (missingParts.isNotEmpty()) {
+                loadNonJdbcNameMaps(missingParts, partition = true, accounting, cache)
+            }
+        }
+    }
+
+    private fun loadNameMappingsPaged(
+            jdbcCatalog: JdbcDucklakeCatalog,
+            mappingIds: Set<Long>,
+            accounting: SplitPlanningAccounting?,
+            cache: SplitNameMapCache) {
+        val pageSize = normalLimits.pageSize
+        for (chunk in mappingIds.chunked(pageSize)) {
+            drainNameMappingChunk(jdbcCatalog, chunk, pageSize, accounting, cache)
+            cache.markBothLoaded(chunk)
+        }
+    }
+
+    private fun drainNameMappingChunk(
+            jdbcCatalog: JdbcDucklakeCatalog,
+            chunk: List<Long>,
+            pageSize: Int,
+            accounting: SplitPlanningAccounting?,
+            cache: SplitNameMapCache) {
+        var after: DucklakeNameMappingCursor? = null
+        while (true) {
+            checkNotInterrupted()
+            accounting?.page()
+            val page = jdbcCatalog.getNameMappingsByIdsPage(chunk, after, pageSize)
+            if (page.isEmpty()) {
+                return
+            }
+            for (entry in page) {
+                recordNameMappingEntry(entry.cursor.mappingId, entry.row, accounting, cache)
+            }
+            val next = page.last().cursor
+            if (next == after) {
+                throw TrinoException(NOT_SUPPORTED,
+                        "DuckLake split planning budget exceeded or metadata invalid: non-advancing page cursor; incomplete plan")
+            }
+            after = next
+        }
+    }
+
+    private fun recordNameMappingEntry(
+            mappingId: Long,
+            row: dev.brikk.ducklake.catalog.DucklakeNameMappingRow,
+            accounting: SplitPlanningAccounting?,
+            cache: SplitNameMapCache) {
+        accounting?.metadataRow()
+        accounting?.text(row.sourceName)
+        if (row.isPartition == true) {
+            if (row.parentMappingColumnId == null) {
+                cache.putPartitionName(mappingId, row.targetFieldId, row.sourceName)
+            }
+        }
+        else {
+            cache.putColumnName(mappingId, row.targetFieldId, row.sourceName)
+        }
+    }
+
+    private fun loadNonJdbcNameMaps(
+            mappingIds: Set<Long>,
+            partition: Boolean,
+            accounting: SplitPlanningAccounting?,
+            cache: SplitNameMapCache) {
+        val chunks = if (catalog is DucklakeControlledReads) mappingIds.chunked(lookupChunkSize) else listOf(mappingIds.toList())
+        for (chunk in chunks) {
+            checkNotInterrupted()
+            accounting?.page()
+            val chunkSet = chunk.toSet()
+            val fetched = if (partition) catalog.getPartitionNameMaps(chunkSet) else catalog.getNameMaps(chunkSet)
+            for ((mappingId, entries) in fetched) {
+                for ((fieldId, sourceName) in entries) {
+                    accounting?.metadataRow()
+                    accounting?.text(sourceName)
+                    if (partition) {
+                        cache.putPartitionName(mappingId, fieldId, sourceName)
+                    }
+                    else {
+                        cache.putColumnName(mappingId, fieldId, sourceName)
+                    }
+                }
+            }
+            if (partition) {
+                cache.markPartitionLoaded(chunk)
+            }
+            else {
+                cache.markColumnLoaded(chunk)
+            }
+        }
+    }
+
     private fun checkNotInterrupted() {
         if (Thread.currentThread().isInterrupted) {
             throw CancellationException("DuckLake split planning cancelled")
         }
+    }
+}
+
+/**
+ * Per-planning-call cache for column (`is_partition = false/null`) and Hive partition
+ * (`is_partition = true`) name maps backed by [DucklakeSplitPlanningReads]. Loads only requested
+ * missing mapping IDs through paged, [SplitPlanningAccounting]-charged catalog reads, populating
+ * both maps in a single paged pass on released [JdbcDucklakeCatalog] and reusing cached entries
+ * across partition pruning, column-stats pruning, and final split projection.
+ */
+internal class SplitNameMapCache(
+        private val planningReads: DucklakeSplitPlanningReads,
+        private val accounting: SplitPlanningAccounting?) {
+    private val columnNames: MutableMap<Long, MutableMap<Long, String>> = hashMapOf()
+    private val partitionNames: MutableMap<Long, MutableMap<Long, String>> = hashMapOf()
+    private val loadedColumnIds: MutableSet<Long> = hashSetOf()
+    private val loadedPartitionIds: MutableSet<Long> = hashSetOf()
+
+    val columnNamesByMappingId: Map<Long, Map<Long, String>> get() = columnNames
+    val partitionNamesByMappingId: Map<Long, Map<Long, String>> get() = partitionNames
+
+    fun ensurePartitionNames(mappingIds: Collection<Long>): Map<Long, Map<Long, String>> {
+        planningReads.loadNameMappingsInto(
+                mappingIds, needColumnNames = false, needPartitionNames = true, accounting, this)
+        return partitionNames
+    }
+
+    fun ensureColumnNames(mappingIds: Collection<Long>): Map<Long, Map<Long, String>> {
+        planningReads.loadNameMappingsInto(
+                mappingIds, needColumnNames = true, needPartitionNames = false, accounting, this)
+        return columnNames
+    }
+
+    fun ensureBoth(mappingIds: Collection<Long>) {
+        planningReads.loadNameMappingsInto(
+                mappingIds, needColumnNames = true, needPartitionNames = true, accounting, this)
+    }
+
+    internal fun missingAny(mappingIds: Collection<Long>): Set<Long> =
+            mappingIds.filterTo(linkedSetOf()) { it !in loadedColumnIds || it !in loadedPartitionIds }
+
+    internal fun missingColumnIds(mappingIds: Collection<Long>): Set<Long> =
+            mappingIds.filterTo(linkedSetOf()) { it !in loadedColumnIds }
+
+    internal fun missingPartitionIds(mappingIds: Collection<Long>): Set<Long> =
+            mappingIds.filterTo(linkedSetOf()) { it !in loadedPartitionIds }
+
+    internal fun putColumnName(mappingId: Long, fieldId: Long, sourceName: String) {
+        columnNames.getOrPut(mappingId) { linkedMapOf() }[fieldId] = sourceName
+    }
+
+    internal fun putPartitionName(mappingId: Long, fieldId: Long, sourceName: String) {
+        partitionNames.getOrPut(mappingId) { linkedMapOf() }[fieldId] = sourceName
+    }
+
+    internal fun markColumnLoaded(ids: Collection<Long>) {
+        loadedColumnIds.addAll(ids)
+    }
+
+    internal fun markPartitionLoaded(ids: Collection<Long>) {
+        loadedPartitionIds.addAll(ids)
+    }
+
+    internal fun markBothLoaded(ids: Collection<Long>) {
+        loadedColumnIds.addAll(ids)
+        loadedPartitionIds.addAll(ids)
     }
 }

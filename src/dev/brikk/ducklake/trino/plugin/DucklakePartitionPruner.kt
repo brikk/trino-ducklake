@@ -61,7 +61,7 @@ internal class DucklakePartitionPruner(
             tableHandle: DucklakeTableHandle,
             tableDataPath: String,
             storedColumnsProvider: () -> Map<Long, DucklakeColumn>,
-            partitionNameMapsProvider: () -> Map<Long, Map<Long, String>>,
+            partitionNameMapsLoader: (Collection<Long>) -> Map<Long, Map<Long, String>>,
             accounting: SplitPlanningAccounting?): PartitionPruneResult {
         val enforced: TupleDomain<DucklakeColumnHandle> = tableHandle.enforcedPredicate
         if (enforced.isAll) {
@@ -92,7 +92,6 @@ internal class DucklakePartitionPruner(
         }
 
         val storedColumns: Map<Long, DucklakeColumn> = storedColumnsProvider()
-        val partitionNameMaps: Map<Long, Map<Long, String>> = partitionNameMapsProvider()
 
         val partKeysBySpecId: Map<Long, Map<Long, List<PartitionKeyMapping>>> = specs.associate { spec ->
             spec.partitionId to partitionKeysByColumn(spec)
@@ -123,6 +122,17 @@ internal class DucklakePartitionPruner(
             // across REAL -> DOUBLE); keep it conservatively just as catalog-stats pruning does.
             val storedColumn: DucklakeColumn? = storedColumns[column.columnId]
             val columnBeginSnapshot: Long = storedColumn?.beginSnapshot ?: Long.MAX_VALUE
+
+            val neededMappingIds = collectPrunableMappingIds(
+                    candidateFileIds,
+                    dataFileById,
+                    column,
+                    columnBeginSnapshot,
+                    partKeysBySpecId,
+                    singleSpecPartKeys,
+                    filePartValues)
+            val partitionNameMaps: Map<Long, Map<Long, String>> =
+                    if (neededMappingIds.isEmpty()) emptyMap() else partitionNameMapsLoader(neededMappingIds)
 
             candidateFileIds.removeIf { fileId ->
                 val file = dataFileById.getValue(fileId)
@@ -168,6 +178,55 @@ internal class DucklakePartitionPruner(
         val result: List<DucklakeDataFile> = dataFiles.filter { it.dataFileId in candidateFileIds }
         log.debug("Partition pruning: %d -> %d files for table %s", dataFiles.size, result.size, tableHandle.tableName)
         return PartitionPruneResult(result, activeSpecs, filePartValues, candidateFileIdsForLookup)
+    }
+
+    /**
+     * Minimal set of `mapping_id`s among currently surviving [candidateFileIds] whose partition
+     * pruning on [column] can actually inspect `is_partition = true` name-map entries. Files
+     * already excluded, predating [columnBeginSnapshot], lacking a prunable spec mapping on
+     * [column], or missing a stored partition value row are skipped without catalog lookups.
+     */
+    private fun collectPrunableMappingIds(
+            candidateFileIds: Set<Long>,
+            dataFileById: Map<Long, DucklakeDataFile>,
+            column: DucklakeColumnHandle,
+            columnBeginSnapshot: Long,
+            partKeysBySpecId: Map<Long, Map<Long, List<PartitionKeyMapping>>>,
+            singleSpecPartKeys: Map<Long, List<PartitionKeyMapping>>?,
+            filePartValues: Map<Long, List<DucklakeFilePartitionValue>>): Set<Long> {
+        val needed = linkedSetOf<Long>()
+        for (fileId in candidateFileIds) {
+            val file = dataFileById.getValue(fileId)
+            val mappingId = file.mappingId
+            if (mappingId != null &&
+                    fileNeedsPartitionNameMapForColumn(
+                            file, column, columnBeginSnapshot, partKeysBySpecId, singleSpecPartKeys, filePartValues[fileId])) {
+                needed.add(mappingId)
+            }
+        }
+        return needed
+    }
+
+    private fun fileNeedsPartitionNameMapForColumn(
+            file: DucklakeDataFile,
+            column: DucklakeColumnHandle,
+            columnBeginSnapshot: Long,
+            partKeysBySpecId: Map<Long, Map<Long, List<PartitionKeyMapping>>>,
+            singleSpecPartKeys: Map<Long, List<PartitionKeyMapping>>?,
+            values: List<DucklakeFilePartitionValue>?): Boolean {
+        if (file.beginSnapshot < columnBeginSnapshot || values == null) {
+            return false
+        }
+        val specPartKeys = when {
+            file.partitionId != null -> partKeysBySpecId[file.partitionId] ?: return false
+            singleSpecPartKeys != null -> singleSpecPartKeys
+            else -> return false
+        }
+        val mappings = specPartKeys[column.columnId] ?: return false
+        return mappings.any { mapping ->
+            DucklakeFilterPushdown.supportsPartitionPruning(mapping.transform, column.columnType) &&
+                    values.any { v -> v.partitionKeyIndex == mapping.keyIndex }
+        }
     }
 
     /**

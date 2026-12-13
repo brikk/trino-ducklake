@@ -218,28 +218,22 @@ class DucklakeSplitManager private constructor(
                     .associateBy { it.columnId }
                     .also { cachedStoredColumns = it }
         }
-        val cachedNameMaps: MutableMap<Long, Map<Long, String>> = hashMapOf()
         val pathPruned = pruneByPath(dataFiles, tableHandle, tableDataPath)
         if (pathPruned.isEmpty()) {
             return listOf()
         }
-        val pathMappingIds: Set<Long> = pathPruned.mapNotNull { it.mappingId }.toSet()
-        var cachedPartitionNameMaps: Map<Long, Map<Long, String>>? = null
-        val partitionNameMapsProvider: () -> Map<Long, Map<Long, String>> = {
-            cachedPartitionNameMaps ?: fetchPartitionNameMaps(pathMappingIds).also { cachedPartitionNameMaps = it }
-        }
+        val nameMapCache = planningReads.newNameMapCache(accounting)
         val partitionPruneResult = partitionPruner.pruneByPartitionValues(
-                pathPruned, tableHandle, tableDataPath, storedColumnsProvider, partitionNameMapsProvider, accounting)
+                pathPruned, tableHandle, tableDataPath, storedColumnsProvider, nameMapCache::ensurePartitionNames, accounting)
         val prunedFiles: List<DucklakeDataFile> = pruneDataFiles(
                 partitionPruneResult.files,
                 transaction,
                 tableHandle,
                 fileStatisticsDomain,
                 storedColumnsProvider,
-                partitionNameMapsProvider,
+                nameMapCache,
                 session,
-                tableDataPath,
-                cachedNameMaps)
+                tableDataPath)
         if (prunedFiles.isEmpty()) {
             return listOf()
         }
@@ -272,22 +266,13 @@ class DucklakeSplitManager private constructor(
             mapOf()
         }
 
-        // Batch-fetch the source-name overrides recorded in ducklake_name_mapping for
-        // files registered via add_files (those carry a non-null mapping_id). The page
-        // source uses these when a column's table name doesn't appear in the parquet
-        // schema (e.g. case-difference, or a renamed column whose old file kept the old
-        // parquet name). Avoid the query when no files in this set have mapping_ids.
-        val mappingIds: Set<Long> = prunedFiles.mapNotNull { it.mappingId }.toSet()
-        val missingNameMapIds: Set<Long> = mappingIds.filterTo(linkedSetOf()) { it !in cachedNameMaps }
-        if (missingNameMapIds.isNotEmpty()) {
-            cachedNameMaps.putAll(fetchNameMaps(missingNameMapIds))
-        }
-        val nameMapsByMappingId: Map<Long, Map<Long, String>> = cachedNameMaps
-        // Hive-partition entries of the same name maps: columns whose value lives in the
-        // data-file PATH (`key=value/`) rather than the parquet body. Reuse the maps already
-        // fetched during pruning when present, or fetch only for the surviving mapping_ids.
-        val partitionNameMapsByMappingId: Map<Long, Map<Long, String>> =
-                cachedPartitionNameMaps ?: fetchPartitionNameMaps(mappingIds)
+        // Batch-fetch column + Hive-partition name-map entries ONLY for surviving files that carry
+        // a mapping_id, reusing any mapping_ids already loaded during pruning and routing released
+        // reads through paged SplitPlanningReads charged to the same accounting instance.
+        val survivingMappingIds: Set<Long> = prunedFiles.mapNotNull { it.mappingId }.toCollection(linkedSetOf())
+        nameMapCache.ensureBoth(survivingMappingIds)
+        val nameMapsByMappingId: Map<Long, Map<Long, String>> = nameMapCache.columnNamesByMappingId
+        val partitionNameMapsByMappingId: Map<Long, Map<Long, String>> = nameMapCache.partitionNamesByMappingId
 
         // Fetch inlined-delete rows for this table at this snapshot, grouped by
         // data_file_id. DuckLake stores small deletes (below DATA_INLINING_ROW_LIMIT)
@@ -302,7 +287,7 @@ class DucklakeSplitManager private constructor(
             emptyMap()
 
         val storedColumnsForHive: Map<Long, DucklakeColumn>? =
-                if (partitionNameMapsByMappingId.values.any { it.isNotEmpty() }) storedColumnsProvider() else null
+                if (survivingMappingIds.any { !partitionNameMapsByMappingId[it].isNullOrEmpty() }) storedColumnsProvider() else null
 
         val groupedFiles: Map<Long, List<DucklakeDataFile>> = prunedFiles.groupBy { it.dataFileId }
         return groupedFiles.values
@@ -347,12 +332,6 @@ class DucklakeSplitManager private constructor(
         throw IllegalArgumentException("Unknown table function handle: ${function.javaClass.name}")
     }
 
-    private fun fetchNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> =
-        if (mappingIds.isEmpty()) mapOf() else catalog.getNameMaps(mappingIds)
-
-    private fun fetchPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> =
-        if (mappingIds.isEmpty()) mapOf() else catalog.getPartitionNameMaps(mappingIds)
-
     /**
      * Drops data files whose catalog column stats prove that no row can satisfy [predicate]. Trino's
      * `SplitSourceFactory` calls `getSplits` with a `TupleDomain.all()` summary, so the domains that
@@ -366,10 +345,9 @@ class DucklakeSplitManager private constructor(
             tableHandle: DucklakeTableHandle,
             predicate: TupleDomain<DucklakeColumnHandle>,
             storedColumnsProvider: () -> Map<Long, DucklakeColumn>,
-            partitionNameMapsProvider: () -> Map<Long, Map<Long, String>>,
+            nameMapCache: SplitNameMapCache,
             session: ConnectorSession?,
-            tableDataPath: String,
-            cachedNameMaps: MutableMap<Long, Map<Long, String>>): List<DucklakeDataFile> {
+            tableDataPath: String): List<DucklakeDataFile> {
         if (dataFiles.isEmpty() || predicate.isAll) {
             return dataFiles
         }
@@ -385,7 +363,6 @@ class DucklakeSplitManager private constructor(
         }
 
         val storedColumns: Map<Long, DucklakeColumn> = storedColumnsProvider()
-        val partitionNameMaps: Map<Long, Map<Long, String>> = partitionNameMapsProvider()
         val primaryFileById: Map<Long, DucklakeDataFile> = dataFiles.associateBy { it.dataFileId }
         val candidateFileIds: MutableSet<Long> = primaryFileById.keys.toMutableSet()
         var pruningApplied = false
@@ -406,14 +383,23 @@ class DucklakeSplitManager private constructor(
                     tableHandle.snapshotId,
                     range).toSet()
             pruningApplied = true
+            // Only files that this range would exclude (and that meet the current column version)
+            // need Hive-partition or column name maps; kept files and already-excluded files need none.
+            val excludedMappingIds: Set<Long> = candidateFileIds.asSequence()
+                    .filter { it !in matchingFileIds }
+                    .map { primaryFileById.getValue(it) }
+                    .filter { it.beginSnapshot >= stored.beginSnapshot }
+                    .mapNotNull { it.mappingId }
+                    .toCollection(linkedSetOf())
+            val partitionNameMaps: Map<Long, Map<Long, String>> =
+                    if (excludedMappingIds.isEmpty()) emptyMap() else nameMapCache.ensurePartitionNames(excludedMappingIds)
             val guardSession = if (DucklakeCatalogStatsGuard.requiresGuard(column)) {
-                val missingIds = DucklakeCatalogStatsGuard.missingExcludedNameMapIds(
-                        candidateFileIds, matchingFileIds, stored.beginSnapshot, primaryFileById, cachedNameMaps)
-                if (missingIds.isNotEmpty()) {
-                    cachedNameMaps.putAll(fetchNameMaps(missingIds))
+                if (excludedMappingIds.isNotEmpty()) {
+                    nameMapCache.ensureColumnNames(excludedMappingIds)
                 }
                 statsGuardSession ?: catalogStatsGuard.newSessionForTransaction(
-                        transactionManager, transaction, session, tableDataPath, guardedColumns, cachedNameMaps) {
+                        transactionManager, transaction, session, tableDataPath, guardedColumns,
+                        nameMapCache.columnNamesByMappingId) {
                     catalog.getTableColumns(tableHandle.tableId, it)
                 }.also { statsGuardSession = it }
             }

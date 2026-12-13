@@ -22,6 +22,7 @@ import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.catalog.LogicalConflictException
 import dev.brikk.ducklake.catalog.TableColumnSpec
+import dev.brikk.ducklake.catalog.ViewMetadataPrecondition
 import io.airlift.json.JsonCodec
 import io.airlift.slice.Slices.utf8Slice
 import io.trino.spi.TrinoException
@@ -87,6 +88,13 @@ class TestDucklakeTransactionRollback {
                 viewCalls += "replaceViewMetadata"
                 viewWriteFailure?.let { throw it }
                 rawCatalog.replaceViewMetadata(schemaName, viewName, sql, dialect, columnAliases, tags)
+            }
+
+            override fun replaceViewMetadata(schemaName: String, viewName: String, sql: String, dialect: String,
+                    columnAliases: List<String>, tags: Map<String, String?>, precondition: ViewMetadataPrecondition) {
+                viewCalls += "replaceViewMetadata"
+                viewWriteFailure?.let { throw it }
+                rawCatalog.replaceViewMetadata(schemaName, viewName, sql, dialect, columnAliases, tags, precondition)
             }
 
             override fun dropView(schemaName: String, viewName: String) {

@@ -292,7 +292,10 @@ outcomes rather than returning structured result tables.
   files. `cleanup_old_files` performs the later physical deletion. The latest
   snapshot cannot be expired. Explicit snapshot IDs bypass the age floor.
 - Cleanup selects at most one configured batch. Repeat calls for more work. Owner
-  reference pages are budgeted; exceeding a bound fails before deletion/cancellation.
+  reference pages (retained data/delete files and younger/equal/future/undated scheduled
+  queue entries under the same cutoff) share the per-call reference budget; exceeding a
+  bound fails before deletion/cancellation, and eligible entries matching or overlapping
+  a protected scheduled entry are deferred without acknowledging ineligible rows.
 - Orphan removal targets old, unreferenced DuckLake-managed residue, not arbitrary
   foreign files (`.lance` dataset detection checks path ancestor segments only, never
   URI bucket/authority). Within one pinned read session it captures the head snapshot

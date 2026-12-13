@@ -20,8 +20,12 @@ import io.trino.spi.ErrorCodeSupplier
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import io.trino.spi.block.Bitmap
+import io.trino.spi.block.RowBlock
+import io.trino.spi.block.RunLengthEncodedBlock
 import io.trino.spi.type.ArrayType
 import io.trino.spi.type.IntegerType
+import io.trino.spi.type.RowType
 import io.trino.spi.type.VarcharType.VARCHAR
 import org.apache.parquet.io.ColumnIOFactory
 import org.apache.parquet.io.MessageColumnIO
@@ -30,6 +34,7 @@ import org.apache.parquet.schema.MessageTypeParser
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import java.util.Optional
 
 /**
  * Unit tests for [DucklakeParquetTypeUtils.constructField], focused on the parquet LIST
@@ -92,6 +97,74 @@ class TestDucklakeParquetTypeUtils {
         val columnIO = columnIO("message m { required int32 my_list; }")
 
         assertErrorCode(GENERIC_INTERNAL_ERROR) { DucklakeParquetTypeUtils.constructField(arrayOfInt, columnIO.getChild(0)) }
+    }
+
+    @Test
+    fun testStructAllTargetChildrenMissingBuildsWitnessAndComposesInitialDefault() {
+        val columnIO = columnIO("message m { optional group s { optional int32 a = 2; } }")
+        val targetType = RowType.from(listOf(RowType.field("b", IntegerType.INTEGER)))
+        val parentCol = DucklakeColumn(1L, 1L, null, 1L, 0L, "s", "struct", true, null, null)
+        val childB = DucklakeColumn(3L, 2L, null, 1L, 0L, "b", "int32", true, 1L, "42")
+        val currentTree = listOf(parentCol, childB)
+        val eraTree = listOf(parentCol, DucklakeColumn(2L, 1L, 2L, 1L, 0L, "a", "int32", true, 1L, null))
+        val defaults = DucklakeFileDefaults.forFormat10(currentTree)
+
+        val fieldPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                targetType,
+                columnIO.getChild(0),
+                1L,
+                currentTree,
+                eraTree,
+                emptyMap(),
+                hasNameMap = false,
+                missingField = defaults::missing,
+                authoritativeIds = false)
+
+        assertThat(fieldPlan).isPresent
+        val plan = fieldPlan.get()
+        assertThat(plan.coercion).isNotNull
+        assertThat(defaults.needsRewrite(1L)).isTrue()
+        val witnessGroup = plan.field as GroupField
+        assertThat(witnessGroup.children).hasSize(1)
+        assertThat(witnessGroup.children[0]).isPresent
+        assertThat(witnessGroup.children[0].get()).isInstanceOf(PrimitiveField::class.java)
+
+        // Simulate 3 rows from Parquet: non-null parent, SQL NULL parent, non-null parent.
+        val validBits = LongArray(Bitmap.wordsForBits(3))
+        Bitmap.set(validBits, 0, 0)
+        Bitmap.set(validBits, 0, 2)
+        val rawWitness = RowBlock.fromNotNullSuppressedFieldBlocks(
+                3,
+                Optional.of(validBits),
+                arrayOf(RunLengthEncodedBlock.create(IntegerType.INTEGER, null, 3)))
+        val handle = DucklakeColumnHandle(1L, "s", targetType, true)
+        val rewritten = defaults.rewrite(handle, plan.coercion!!.coerce(rawWitness)) as RowBlock
+
+        assertThat(rewritten.positionCount).isEqualTo(3)
+        assertThat(rewritten.isNull(0)).isFalse()
+        assertThat(rewritten.isNull(1)).isTrue()
+        assertThat(rewritten.isNull(2)).isFalse()
+        assertThat(IntegerType.INTEGER.getInt(rewritten.getFieldBlock(0), 0)).isEqualTo(42)
+        assertThat(IntegerType.INTEGER.getInt(rewritten.getFieldBlock(0), 2)).isEqualTo(42)
+    }
+
+    @Test
+    fun testStructAllTargetChildrenMissingWithEmptyParquetGroupFailsExplicitly() {
+        val columnIO = columnIO("message m { optional group s { } }")
+        val targetType = RowType.from(listOf(RowType.field("b", IntegerType.INTEGER)))
+        val parentCol = DucklakeColumn(1L, 1L, null, 1L, 0L, "s", "struct", true, null, null)
+        val childB = DucklakeColumn(3L, 2L, null, 1L, 0L, "b", "int32", true, 1L, "42")
+
+        assertErrorCode(NOT_SUPPORTED) {
+            DucklakeParquetTypeUtils.constructFieldPlan(
+                    targetType,
+                    columnIO.getChild(0),
+                    1L,
+                    listOf(parentCol, childB),
+                    listOf(parentCol),
+                    emptyMap(),
+                    hasNameMap = false)
+        }
     }
 
     private fun assertErrorCode(expected: ErrorCodeSupplier, action: () -> Unit) {

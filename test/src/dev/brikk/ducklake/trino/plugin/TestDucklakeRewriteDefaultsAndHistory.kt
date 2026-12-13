@@ -229,6 +229,141 @@ class TestDucklakeRewriteDefaultsAndHistory : AbstractDucklakeCrossEngineTest() 
     }
 
     @Test
+    fun ordinaryRewritePreservesParentNullabilityAndDefaultsWhenAllStructTargetChildrenAbsent() {
+        val tableName = "rewrite_all_children_absent_default"
+        val table = "test_schema.$tableName"
+        try {
+            var preEvolutionSnapshot = 0L
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("CREATE TABLE ducklake_db.$table (" +
+                            "id INT, " +
+                            "s STRUCT(a INT), " +
+                            "outer_s STRUCT(k INT, inner_s STRUCT(a INT)), " +
+                            "arr STRUCT(a INT)[], " +
+                            "m MAP(VARCHAR, STRUCT(a INT)))")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => '$tableName')")
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES " +
+                            "(1, {'a': 10}, {'k': 100, 'inner_s': {'a': 11}}, [{'a': 1}, NULL, {'a': NULL}], " +
+                            "MAP {'k1': {'a': 1}, 'k2': NULL, 'k3': {'a': NULL}}), " +
+                            "(2, NULL, NULL, NULL, NULL), " +
+                            "(3, {'a': NULL}, {'k': 300, 'inner_s': NULL}, [], MAP {})")
+                    preEvolutionSnapshot = currentSnapshotId()
+
+                    // Add defaulted child then drop the only pre-existing child on every struct:
+                    // all target children are physically absent in file 1, while parent groups remain.
+                    statement.execute("ALTER TABLE ducklake_db.$table ADD COLUMN s.b INTEGER DEFAULT 42")
+                    statement.execute("ALTER TABLE ducklake_db.$table DROP COLUMN s.a")
+                    statement.execute("ALTER TABLE ducklake_db.$table ADD COLUMN outer_s.inner_s.b INTEGER DEFAULT 52")
+                    statement.execute("ALTER TABLE ducklake_db.$table DROP COLUMN outer_s.inner_s.a")
+                    statement.execute("ALTER TABLE ducklake_db.$table ADD COLUMN arr.element.b INTEGER DEFAULT 88")
+                    statement.execute("ALTER TABLE ducklake_db.$table DROP COLUMN arr.element.a")
+                    statement.execute("ALTER TABLE ducklake_db.$table ADD COLUMN m.value.b INTEGER DEFAULT 99")
+                    statement.execute("ALTER TABLE ducklake_db.$table DROP COLUMN m.value.a")
+
+                    // Post-evolution file with explicit NULL child, explicit non-default child, and SQL NULL parent.
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES " +
+                            "(4, {'b': NULL}, {'k': 400, 'inner_s': {'b': NULL}}, [{'b': NULL}], MAP {'k4': {'b': NULL}}), " +
+                            "(5, {'b': 55}, {'k': 500, 'inner_s': {'b': 555}}, [{'b': 888}], MAP {'k5': {'b': 999}}), " +
+                            "(6, NULL, {'k': 600, 'inner_s': NULL}, NULL, NULL)")
+                }
+            }
+            assertFileCount(table, 2)
+
+            val trinoQuery = """
+                SELECT
+                    id,
+                    s IS NULL,
+                    s.b,
+                    outer_s IS NULL,
+                    outer_s.k,
+                    outer_s.inner_s IS NULL,
+                    outer_s.inner_s.b,
+                    arr IS NULL,
+                    cardinality(arr),
+                    CASE WHEN cardinality(arr) >= 1 THEN arr[1] IS NULL END,
+                    CASE WHEN cardinality(arr) >= 1 THEN arr[1].b END,
+                    CASE WHEN cardinality(arr) >= 2 THEN arr[2] IS NULL END,
+                    CASE WHEN cardinality(arr) >= 3 THEN arr[3] IS NULL END,
+                    CASE WHEN cardinality(arr) >= 3 THEN arr[3].b END,
+                    m IS NULL,
+                    CASE WHEN m IS NOT NULL AND contains(map_keys(m), 'k1') THEN element_at(m, 'k1') IS NULL END,
+                    element_at(m, 'k1').b,
+                    CASE WHEN m IS NOT NULL AND contains(map_keys(m), 'k2') THEN element_at(m, 'k2') IS NULL END,
+                    CASE WHEN m IS NOT NULL AND contains(map_keys(m), 'k3') THEN element_at(m, 'k3') IS NULL END,
+                    element_at(m, 'k3').b,
+                    element_at(m, 'k4').b,
+                    element_at(m, 'k5').b
+                FROM $table
+                ORDER BY id
+            """.trimIndent()
+            val duckdbQuery = """
+                SELECT
+                    id,
+                    s IS NULL,
+                    s.b,
+                    outer_s IS NULL,
+                    outer_s.k,
+                    outer_s.inner_s IS NULL,
+                    outer_s.inner_s.b,
+                    arr IS NULL,
+                    CAST(len(arr) AS BIGINT),
+                    CASE WHEN len(arr) >= 1 THEN arr[1] IS NULL END,
+                    CASE WHEN len(arr) >= 1 THEN arr[1].b END,
+                    CASE WHEN len(arr) >= 2 THEN arr[2] IS NULL END,
+                    CASE WHEN len(arr) >= 3 THEN arr[3] IS NULL END,
+                    CASE WHEN len(arr) >= 3 THEN arr[3].b END,
+                    m IS NULL,
+                    CASE WHEN m IS NOT NULL AND list_contains(map_keys(m), 'k1') THEN m['k1'] IS NULL END,
+                    m['k1'].b,
+                    CASE WHEN m IS NOT NULL AND list_contains(map_keys(m), 'k2') THEN m['k2'] IS NULL END,
+                    CASE WHEN m IS NOT NULL AND list_contains(map_keys(m), 'k3') THEN m['k3'] IS NULL END,
+                    m['k3'].b,
+                    m['k4'].b,
+                    m['k5'].b
+                FROM ducklake_db.$table
+                ORDER BY id
+            """.trimIndent()
+
+            val expected = listOf(
+                    listOf<Any?>(1, false, 42, false, 100, false, 52, false, 3L, false, 88, true, false, 88, false, false, 99, true, false, 99, null, null),
+                    listOf<Any?>(2, true, null, true, null, true, null, true, null, null, null, null, null, null, true, null, null, null, null, null, null, null),
+                    listOf<Any?>(3, false, 42, false, 300, true, null, false, 0L, null, null, null, null, null, false, null, null, null, null, null, null, null),
+                    listOf<Any?>(4, false, null, false, 400, false, null, false, 1L, false, null, null, null, null, false, null, null, null, null, null, null, null),
+                    listOf<Any?>(5, false, 55, false, 500, false, 555, false, 1L, false, 888, null, null, null, false, null, null, null, null, null, null, 999),
+                    listOf<Any?>(6, true, null, false, 600, true, null, true, null, null, null, null, null, null, true, null, null, null, null, null, null, null))
+
+            assertThat(computeActual(trinoQuery).materializedRows.map { it.fields })
+                    .`as`("Trino read before rewrite must preserve parent nullability and project defaults when all children are absent")
+                    .isEqualTo(expected)
+            assertThat(duckdbRows(duckdbQuery))
+                    .`as`("DuckDB read before rewrite")
+                    .isEqualTo(expected)
+
+            computeActual("CALL system.rewrite_data_files(schema_name => 'test_schema', table_name => '$tableName')")
+            assertFileCount(table, 1)
+
+            assertThat(computeActual(trinoQuery).materializedRows.map { it.fields })
+                    .`as`("Trino read after rewrite must preserve parent nullability and defaults when all children were absent")
+                    .isEqualTo(expected)
+            assertThat(duckdbRows(duckdbQuery))
+                    .`as`("DuckDB read after rewrite must match Trino")
+                    .isEqualTo(expected)
+
+            val historical = computeActual("SELECT id, s IS NULL, s.a, outer_s.inner_s.a FROM $table " +
+                    "FOR VERSION AS OF $preEvolutionSnapshot ORDER BY id").materializedRows.map { it.fields }
+            assertThat(historical).containsExactly(
+                    listOf<Any?>(1, false, 10, 11),
+                    listOf<Any?>(2, true, null, null),
+                    listOf<Any?>(3, false, null, null))
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
     fun partialRewriteRefusesDroppedColumnsAndNestedFieldsWhileControlsSucceed() {
         val topDropName = "rv06_top_drop"
         val topDropTable = "test_schema.$topDropName"

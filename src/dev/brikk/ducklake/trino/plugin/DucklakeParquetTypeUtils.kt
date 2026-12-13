@@ -22,13 +22,45 @@ import io.trino.parquet.PrimitiveField
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import io.trino.spi.block.Bitmap
+import io.trino.spi.block.Block
+import io.trino.spi.block.BlockBuilder
+import io.trino.spi.block.RowBlock
+import io.trino.spi.block.RowBlockBuilder
+import io.trino.spi.block.RunLengthEncodedBlock
 import io.trino.spi.type.ArrayType
+import io.trino.spi.type.BigintType
+import io.trino.spi.type.BooleanType
+import io.trino.spi.type.DateType
+import io.trino.spi.type.DecimalType
+import io.trino.spi.type.Decimals
+import io.trino.spi.type.DoubleType
+import io.trino.spi.type.IntegerType
 import io.trino.spi.type.MapType
+import io.trino.spi.type.RealType
 import io.trino.spi.type.RowType
+import io.trino.spi.type.TimeType
+import io.trino.spi.type.TimestampType
+import io.trino.spi.type.TimestampWithTimeZoneType
 import io.trino.spi.type.Type
+import io.trino.spi.type.UuidType
+import io.trino.spi.type.VarbinaryType
+import io.trino.spi.type.VarcharType
 import org.apache.parquet.io.ColumnIO
 import org.apache.parquet.io.GroupColumnIO
 import org.apache.parquet.io.PrimitiveColumnIO
+import org.apache.parquet.schema.LogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.MapLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.StringLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.TimeLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit
+import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.UUIDLogicalTypeAnnotation
+import org.apache.parquet.schema.PrimitiveType
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.parquet.schema.Type.Repetition.OPTIONAL
 import org.apache.parquet.schema.Type.Repetition.REPEATED
 import java.util.Locale
@@ -38,7 +70,13 @@ import java.util.Optional
  * Utility class for converting between Ducklake/Trino types and Parquet Field objects.
  */
 object DucklakeParquetTypeUtils {
-    /** A Parquet [Field] paired with an optional post-decode block coercion for promoted physical types. */
+    private const val MAX_WITNESS_DEPTH = 64
+
+    /**
+     * A Parquet [Field] paired with an optional post-decode [DucklakeBlockCoercion] (for promoted
+     * physical leaves or witness-backed all-missing-children structs whose parent nullability is
+     * preserved from Parquet definition levels).
+     */
     internal data class FieldPlan(val field: Field, val coercion: DucklakeBlockCoercion?)
 
     /**
@@ -165,7 +203,7 @@ object DucklakeParquetTypeUtils {
             childCoercions.add(childCoercion)
         }
         if (!hasAnyField) {
-            return Optional.empty()
+            return constructAllMissingRowField(rowType, columnIO)
         }
         if (!hasAnyCoercion) {
             return Optional.of(FieldPlan(groupField(rowType, columnIO, children.build()), null))
@@ -176,6 +214,210 @@ object DucklakeParquetTypeUtils {
         return Optional.of(FieldPlan(
                 groupField(readRowType, columnIO, children.build()),
                 DucklakeParquetPromotedCoercion.rowCoercion(readRowType, rowType, childCoercions)))
+    }
+
+    private fun constructAllMissingRowField(rowType: RowType, columnIO: GroupColumnIO): Optional<FieldPlan> {
+        val witness = constructWitnessFromGroup(columnIO, 0)
+                ?: throw TrinoException(
+                        NOT_SUPPORTED,
+                        "Cannot preserve parent struct nullability for '${columnIO.name}' when all target fields are missing from Parquet file")
+        val witnessRowType = RowType.anonymous(listOf(witness.type))
+        val witnessField = groupField(witnessRowType, columnIO, ImmutableList.of(Optional.of(witness)))
+        return Optional.of(FieldPlan(witnessField, AllMissingStructCoercion(witnessRowType, rowType)))
+    }
+
+    private class AllMissingStructCoercion(
+            override val readType: RowType,
+            override val targetType: RowType) : DucklakeBlockCoercion {
+        override fun coerce(block: Block): Block = rewriteAllMissingStructBlock(block, targetType)
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            val rowBuilder = builder as RowBlockBuilder
+            if (source.isNull(position)) {
+                rowBuilder.appendNull()
+                return
+            }
+            rowBuilder.buildEntry<RuntimeException> { fieldBuilders ->
+                for (fieldBuilder in fieldBuilders) {
+                    fieldBuilder.appendNull()
+                }
+            }
+        }
+    }
+
+    private fun constructWitnessFromGroup(group: GroupColumnIO, depth: Int): Field? {
+        if (depth > MAX_WITNESS_DEPTH || group.childrenCount == 0) {
+            return null
+        }
+        for (index in 0 until group.childrenCount) {
+            val child = group.getChild(index)
+            if (child is PrimitiveColumnIO && child.type.repetition != REPEATED) {
+                constructWitnessChild(child, depth + 1)?.let { return it }
+            }
+        }
+        for (index in 0 until group.childrenCount) {
+            val child = group.getChild(index)
+            if (child is PrimitiveColumnIO && child.type.repetition != REPEATED) {
+                continue
+            }
+            constructWitnessChild(child, depth + 1)?.let { return it }
+        }
+        return null
+    }
+
+    private fun constructWitnessChild(columnIO: ColumnIO, depth: Int): Field? {
+        if (depth > MAX_WITNESS_DEPTH) {
+            return null
+        }
+        if (columnIO is PrimitiveColumnIO) {
+            val primitiveType = witnessPrimitiveType(columnIO.type.asPrimitiveType()) ?: return null
+            if (columnIO.type.repetition == REPEATED) {
+                if (columnIO.repetitionLevel == 0 || columnIO.definitionLevel == 0) {
+                    return null
+                }
+                val elem = PrimitiveField(primitiveType, true, columnIO.columnDescriptor, columnIO.id)
+                return GroupField(
+                        ArrayType(primitiveType),
+                        columnIO.repetitionLevel - 1,
+                        columnIO.definitionLevel - 1,
+                        true,
+                        ImmutableList.of(Optional.of(elem)))
+            }
+            return PrimitiveField(primitiveType, columnIO.type.repetition != OPTIONAL, columnIO.columnDescriptor, columnIO.id)
+        }
+        val group = columnIO as GroupColumnIO
+        if (group.childrenCount == 0) {
+            return null
+        }
+        if (group.type.repetition == REPEATED) {
+            if (group.repetitionLevel == 0 || group.definitionLevel == 0) {
+                return null
+            }
+            val inner = constructWitnessFromGroup(group, depth + 1) ?: return null
+            val elemGroup = GroupField(
+                    RowType.anonymous(listOf(inner.type)),
+                    group.repetitionLevel,
+                    group.definitionLevel,
+                    true,
+                    ImmutableList.of(Optional.of(inner)))
+            return GroupField(
+                    ArrayType(elemGroup.type),
+                    group.repetitionLevel - 1,
+                    group.definitionLevel - 1,
+                    true,
+                    ImmutableList.of(Optional.of(elemGroup)))
+        }
+        if (group.childrenCount == 1 && group.getChild(0).type.repetition == REPEATED) {
+            val repeatedChild = group.getChild(0)
+            if (repeatedChild is PrimitiveColumnIO) {
+                val primitiveType = witnessPrimitiveType(repeatedChild.type.asPrimitiveType()) ?: return null
+                val elemField = PrimitiveField(primitiveType, true, repeatedChild.columnDescriptor, repeatedChild.id)
+                return groupField(ArrayType(primitiveType), group, ImmutableList.of(Optional.of(elemField)))
+            }
+            val repeatedGroup = repeatedChild as GroupColumnIO
+            if (group.type.logicalTypeAnnotation is MapLogicalTypeAnnotation || repeatedGroup.childrenCount != 1) {
+                val inner = constructWitnessFromGroup(repeatedGroup, depth + 1) ?: return null
+                val elemGroup = groupField(RowType.anonymous(listOf(inner.type)), repeatedGroup, ImmutableList.of(Optional.of(inner)))
+                return groupField(ArrayType(elemGroup.type), group, ImmutableList.of(Optional.of(elemGroup)))
+            }
+            val elem = constructWitnessChild(repeatedGroup.getChild(0), depth + 1) ?: return null
+            return groupField(ArrayType(elem.type), group, ImmutableList.of(Optional.of(elem)))
+        }
+        val inner = constructWitnessFromGroup(group, depth + 1) ?: return null
+        return groupField(RowType.anonymous(listOf(inner.type)), group, ImmutableList.of(Optional.of(inner)))
+    }
+
+    private fun witnessPrimitiveType(type: PrimitiveType): Type? {
+        val annotation: LogicalTypeAnnotation? = type.logicalTypeAnnotation
+        return when (annotation) {
+            is DecimalLogicalTypeAnnotation ->
+                if (annotation.precision in 1..Decimals.MAX_PRECISION && annotation.scale in 0..annotation.precision) {
+                    DecimalType.createDecimalType(annotation.precision, annotation.scale)
+                }
+                else {
+                    null
+                }
+            is DateLogicalTypeAnnotation ->
+                if (type.primitiveTypeName == PrimitiveTypeName.INT32) DateType.DATE else null
+            is TimeLogicalTypeAnnotation ->
+                when {
+                    type.primitiveTypeName == PrimitiveTypeName.INT32 && annotation.unit == TimeUnit.MILLIS ->
+                        TimeType.createTimeType(3)
+                    type.primitiveTypeName == PrimitiveTypeName.INT64 && annotation.unit == TimeUnit.MICROS ->
+                        TimeType.createTimeType(6)
+                    else -> null
+                }
+            is TimestampLogicalTypeAnnotation ->
+                if (type.primitiveTypeName == PrimitiveTypeName.INT64) {
+                    val precision = when (annotation.unit) {
+                        TimeUnit.MILLIS -> 3
+                        TimeUnit.MICROS -> 6
+                        TimeUnit.NANOS -> 9
+                    }
+                    if (annotation.isAdjustedToUTC) {
+                        TimestampWithTimeZoneType.createTimestampWithTimeZoneType(precision)
+                    }
+                    else {
+                        TimestampType.createTimestampType(precision)
+                    }
+                }
+                else {
+                    null
+                }
+            is UUIDLogicalTypeAnnotation ->
+                if (type.primitiveTypeName == PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY && type.typeLength == 16) {
+                    UuidType.UUID
+                }
+                else {
+                    null
+                }
+            is IntLogicalTypeAnnotation ->
+                when (type.primitiveTypeName) {
+                    PrimitiveTypeName.INT32 -> IntegerType.INTEGER
+                    PrimitiveTypeName.INT64 -> BigintType.BIGINT
+                    else -> null
+                }
+            is StringLogicalTypeAnnotation ->
+                if (type.primitiveTypeName == PrimitiveTypeName.BINARY) VarcharType.VARCHAR else null
+            else ->
+                when (type.primitiveTypeName) {
+                    PrimitiveTypeName.BOOLEAN -> BooleanType.BOOLEAN
+                    PrimitiveTypeName.INT32 -> IntegerType.INTEGER
+                    PrimitiveTypeName.INT64 -> BigintType.BIGINT
+                    PrimitiveTypeName.INT96 -> TimestampType.createTimestampType(6)
+                    PrimitiveTypeName.FLOAT -> RealType.REAL
+                    PrimitiveTypeName.DOUBLE -> DoubleType.DOUBLE
+                    PrimitiveTypeName.BINARY,
+                    PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY -> VarbinaryType.VARBINARY
+                }
+        }
+    }
+
+    private fun rewriteAllMissingStructBlock(block: Block, targetRowType: RowType): Block {
+        val positionCount = block.positionCount
+        val valueIsValid = validityBitmap(block)
+        val nullChildren = Array<Block>(targetRowType.fields.size) { index ->
+            RunLengthEncodedBlock.create(targetRowType.fields[index].type, null, positionCount)
+        }
+        return RowBlock.fromNotNullSuppressedFieldBlocks(positionCount, valueIsValid, nullChildren)
+    }
+
+    private fun validityBitmap(block: Block): Optional<LongArray> {
+        if (!block.mayHaveNull()) {
+            return Optional.empty()
+        }
+        val count = block.positionCount
+        val words = LongArray(Bitmap.wordsForBits(count))
+        var hasNull = false
+        for (position in 0 until count) {
+            if (block.isNull(position)) {
+                hasNull = true
+            }
+            else {
+                Bitmap.set(words, 0, position)
+            }
+        }
+        return if (hasNull) Optional.of(words) else Optional.empty()
     }
 
     private fun constructMapField(

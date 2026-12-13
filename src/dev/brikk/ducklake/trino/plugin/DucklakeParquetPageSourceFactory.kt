@@ -527,17 +527,37 @@ internal class DucklakeParquetPageSourceFactory(
                     requireCompleteRootIds(messageColumnIO)
                     return null
                 }
-                val eraName: String? = eraColumns.firstOrNull { it.columnId == column.columnId }?.columnName
-                if (eraName != null && !eraName.equals(column.columnName, ignoreCase = true)) {
-                    DucklakeParquetTypeUtils.childByName(messageColumnIO, eraName)?.let { return it }
-                }
             }
-            // Name fallback is for legacy files without field ids, but only when this identity
-            // existed in the file's era. Otherwise a dropped/re-added name belongs to another id.
-            if (eraColumns.isEmpty() || eraColumns.any { it.columnId == column.columnId }) {
-                return DucklakeParquetTypeUtils.childByName(messageColumnIO, column.columnName)
+            if (eraColumns.isEmpty()) {
+                return childByNameIfUnconflicted(messageColumnIO, column.columnName, column.columnId)
             }
-            return null
+            val eraColumn: DucklakeColumn = eraColumns.firstOrNull {
+                it.parentColumn == null && it.columnId == column.columnId
+            } ?: return null
+            childByNameIfUnconflicted(messageColumnIO, eraColumn.columnName, column.columnId)?.let { return it }
+            if (eraColumn.columnName.equals(column.columnName, ignoreCase = true)) {
+                return null
+            }
+            // Reject fallback to the END/current name when that name belonged to a different
+            // file-era column ID (e.g. drop secret, rename public -> secret).
+            val endNameOwnedByOtherEraColumn = eraColumns.any {
+                it.parentColumn == null &&
+                        it.columnId != column.columnId &&
+                        it.columnName.equals(column.columnName, ignoreCase = true)
+            }
+            if (endNameOwnedByOtherEraColumn) {
+                return null
+            }
+            return childByNameIfUnconflicted(messageColumnIO, column.columnName, column.columnId)
+        }
+
+        private fun childByNameIfUnconflicted(
+                messageColumnIO: MessageColumnIO,
+                name: String,
+                expectedColumnId: Long): ColumnIO? {
+            val child = DucklakeParquetTypeUtils.childByName(messageColumnIO, name) ?: return null
+            val embeddedId = child.type.id?.intValue()?.toLong()
+            return if (embeddedId == null || embeddedId == expectedColumnId) child else null
         }
 
         private fun requireCompleteRootIds(message: MessageColumnIO) {

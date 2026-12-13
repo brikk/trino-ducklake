@@ -210,6 +210,52 @@ class TestDucklakeParquetTypeUtils {
         assertThat(IntegerType.INTEGER.getInt(rewritten.getFieldBlock(0), 0)).isEqualTo(42)
     }
 
+    @Test
+    fun testUnmappedNestedNameFallbackRejectsEraSiblingCollisionAndEmbeddedIdMismatch() {
+        val parentCol = DucklakeColumn(1L, 1L, null, 1L, 0L, "s", "struct", true, null, null)
+        // Era had s.secret (id=2) and s.public (id=3); later s.secret was dropped and s.public renamed to s.secret.
+        val eraTree = listOf(
+                parentCol,
+                DucklakeColumn(2L, 1L, 2L, 1L, 0L, "secret", "varchar", true, 1L, null),
+                DucklakeColumn(3L, 1L, 2L, 1L, 1L, "public", "varchar", true, 1L, null))
+        val currentTree = listOf(
+                parentCol,
+                DucklakeColumn(3L, 2L, null, 1L, 1L, "secret", "varchar", true, 1L, null))
+        val targetType = RowType.from(listOf(RowType.field("secret", VARCHAR)))
+
+        // 1. Field-id-less file has only old `secret`, missing `public`: must NOT bind id=3 to era sibling `secret`.
+        val siblingCollisionIO = columnIO("message m { optional group s { optional binary secret (STRING); } }")
+        val missingCalled = mutableListOf<Long>()
+        val collisionPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                targetType,
+                siblingCollisionIO.getChild(0),
+                1L,
+                currentTree,
+                eraTree,
+                emptyMap(),
+                hasNameMap = false,
+                missingField = { col, _ -> missingCalled.add(col.columnId) })
+        assertThat(collisionPlan).isPresent
+        assertThat(collisionPlan.get().coercion).isNotNull
+        assertThat(missingCalled).containsExactly(3L)
+
+        // 2. Embedded field-id mismatch: file carries `public = 99` (different embedded ID than 3): must NOT bind by name.
+        val embeddedMismatchIO = columnIO("message m { optional group s { optional binary public (STRING) = 99; } }")
+        missingCalled.clear()
+        val mismatchPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                targetType,
+                embeddedMismatchIO.getChild(0),
+                1L,
+                currentTree,
+                eraTree,
+                emptyMap(),
+                hasNameMap = false,
+                missingField = { col, _ -> missingCalled.add(col.columnId) })
+        assertThat(mismatchPlan).isPresent
+        assertThat(mismatchPlan.get().coercion).isNotNull
+        assertThat(missingCalled).containsExactly(3L)
+    }
+
     private fun assertErrorCode(expected: ErrorCodeSupplier, action: () -> Unit) {
         assertThatThrownBy(action)
                 .isInstanceOfSatisfying(TrinoException::class.java) {

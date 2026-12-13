@@ -521,6 +521,7 @@ object DucklakeParquetTypeUtils {
             val missingField: ((DucklakeColumn, Type) -> Unit)?) {
         private val currentById = currentColumns.associateBy { it.columnId }
         private val eraById = eraColumns.associateBy { it.columnId }
+        private val eraByParent = eraColumns.groupBy { it.parentColumn }
         private val childrenByParent = currentColumns
                 .mapNotNull { column -> column.parentColumn?.let { parent -> parent to column } }
                 .groupBy({ it.first }, { it.second })
@@ -542,17 +543,32 @@ object DucklakeParquetTypeUtils {
                     "Cannot prove absent final-1.1 nested field in a partially ID-annotated Parquet group")
                 return null
             }
-            val era = eraById[child.columnId]
-            if (era != null) {
-                childByName(group, era.columnName)?.let { return it }
+            if (eraColumnsAbsent()) {
+                return childByNameIfUnconflicted(group, child.columnName, child.columnId)
             }
-            if (eraColumnsAbsent() || era != null) {
-                return childByName(group, child.columnName)
+            val era = eraById[child.columnId] ?: return null
+            childByNameIfUnconflicted(group, era.columnName, child.columnId)?.let { return it }
+            if (era.columnName.equals(child.columnName, ignoreCase = true)) {
+                return null
             }
-            return null
+            if (eraSiblingNameOwnedByOtherId(era.parentColumn, child.columnId, child.columnName)) {
+                return null
+            }
+            return childByNameIfUnconflicted(group, child.columnName, child.columnId)
         }
 
         private fun eraColumnsAbsent(): Boolean = eraById.isEmpty()
+
+        private fun eraSiblingNameOwnedByOtherId(parentId: Long?, columnId: Long, name: String): Boolean =
+            eraByParent[parentId].orEmpty().any {
+                it.columnId != columnId && it.columnName.equals(name, ignoreCase = true)
+            }
+
+        private fun childByNameIfUnconflicted(group: GroupColumnIO, name: String, expectedColumnId: Long): ColumnIO? {
+            val matched = childByName(group, name) ?: return null
+            val embeddedId = matched.type.id?.intValue()?.toLong()
+            return if (embeddedId == null || embeddedId == expectedColumnId) matched else null
+        }
 
         private fun directChildWithFieldId(group: GroupColumnIO, fieldId: Long): ColumnIO? {
             for (index in 0 until group.childrenCount) {

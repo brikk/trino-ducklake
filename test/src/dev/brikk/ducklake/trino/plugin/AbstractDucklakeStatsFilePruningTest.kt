@@ -16,6 +16,9 @@ package dev.brikk.ducklake.trino.plugin
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.trino.filesystem.cache.NoopSplitAffinityProvider
+import io.trino.filesystem.local.LocalFileSystemFactory
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
 import io.trino.spi.connector.Constraint
 import io.trino.spi.connector.DynamicFilterSnapshot
@@ -80,7 +83,14 @@ abstract class AbstractDucklakeStatsFilePruningTest : AbstractDucklakeCrossEngin
             val tableHandle = DucklakeTableHandle(
                     "test_schema", tableName, table.tableId, snapshotId,
                     TupleDomain.withColumnDomains(mapOf(handle to domain)), TupleDomain.all())
-            val splitManager = DucklakeSplitManager(catalog, config, DucklakePathResolver(catalog, config), NoopSplitAffinityProvider())
+            val splitManager = DucklakeSplitManager(
+                    catalog,
+                    config,
+                    DucklakePathResolver(catalog, config),
+                    NoopSplitAffinityProvider(),
+                    DefaultDucklakeFileSystemFactory(LocalFileSystemFactory(java.nio.file.Path.of("/"))),
+                    ParquetReaderConfig(),
+                    FileFormatDataSourceStats())
             splitManager.getSplits(null, SESSION, tableHandle, mutableSetOf(), Constraint.alwaysTrue()).use { source ->
                 val paths = mutableListOf<String>()
                 while (!source.isFinished) {

@@ -26,7 +26,7 @@ import io.trino.spi.security.ConnectorIdentity
 
 class DefaultDucklakeFileSystemFactory @Inject constructor(
     private val fileSystemFactory: TrinoFileSystemFactory,
-    private val schemeFactories: Map<String, @JvmSuppressWildcards TrinoFileSystemFactory>,
+    private val schemeFactories: Map<String, @JvmSuppressWildcards TrinoFileSystemFactory> = emptyMap(),
 ) : DucklakeFileSystemFactory {
 
     override fun create(identity: ConnectorIdentity): TrinoFileSystem {

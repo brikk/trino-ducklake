@@ -56,6 +56,8 @@ import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.spi.type.RowType
 import io.trino.spi.type.StandardTypes
+import io.trino.spi.type.TimeWithTimeZoneType.TIME_TZ_MICROS
+import io.trino.spi.type.TimestampType.TIMESTAMP_SECONDS
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS
@@ -322,10 +324,11 @@ class TestDucklakeCatalogReadGrouping {
                         ColumnMetadata("s", expectedStructType()),
                         ColumnMetadata("items", expectedItemsType()),
                         ColumnMetadata("buckets", expectedBucketsType()),
-                        ColumnMetadata("ts_ns", TIMESTAMP_TZ_NANOS)))
+                        ColumnMetadata("ts_ns", TIMESTAMP_TZ_MICROS)))
 
         val handle = metadata.beginCreateTable(session, createMeta, Optional.empty(), RetryMode.NO_RETRIES, false) as DucklakeWritableTableHandle
 
+        assertThat(harness.createTableCalls).isEqualTo(1)
         assertThat(harness.writeCallsInsideSession).isEmpty()
         assertThat(harness.getTableColumnsCalls).isZero()
         assertThat(harness.getAllColumnsCalls).isEqualTo(1)
@@ -336,10 +339,37 @@ class TestDucklakeCatalogReadGrouping {
         assertThat(byName.getValue("s").columnType).isEqualTo(expectedStructType())
         assertThat(byName.getValue("items").columnType).isEqualTo(expectedItemsType())
         assertThat(byName.getValue("buckets").columnType).isEqualTo(expectedBucketsType())
-        assertThat(byName.getValue("ts_ns").columnType).isEqualTo(TIMESTAMP_TZ_NANOS)
+        assertThat(byName.getValue("ts_ns").columnType).isEqualTo(TIMESTAMP_TZ_MICROS)
         // Raw parentage tree stays unmodified (raw "struct"/"list"/"map" node types).
         assertThat(handle.allCatalogColumns).containsExactlyElementsOf(NESTED_RAW_COLUMNS)
         assertThat(handle.allCatalogColumns.single { it.columnName == "s" }.columnType).isEqualTo("struct")
+    }
+
+    @Test
+    fun beginCreateTableRejectsUnsupportedWriteTypesBeforeTouchingCatalog() {
+        val harness = CountingCatalogHarness()
+        val metadata = testingDucklakeMetadata(harness.catalog, typeConverter)
+        val unsupported = listOf(
+                TIMESTAMP_TZ_NANOS to "DuckLake stores this type with microsecond precision",
+                RowType.from(listOf(RowType.Field(Optional.of("x"), TIMESTAMP_TZ_NANOS))) to
+                        "DuckLake stores this type with microsecond precision",
+                ArrayType(TIMESTAMP_TZ_NANOS) to "DuckLake stores this type with microsecond precision",
+                TIMESTAMP_SECONDS to "trino-parquet has no value writer for timestamp(0)",
+                TIME_TZ_MICROS to "Parquet has no time-with-time-zone logical type")
+
+        for ((type, expectedMessage) in unsupported) {
+            val createMeta = ConnectorTableMetadata(
+                    SchemaTableName("main", "t"),
+                    listOf(ColumnMetadata("c", type)))
+            assertThatThrownBy {
+                metadata.beginCreateTable(session, createMeta, Optional.empty(), RetryMode.NO_RETRIES, false)
+            }.isInstanceOf(io.trino.spi.TrinoException::class.java)
+                    .hasMessageContaining(expectedMessage)
+            assertThat(harness.createTableCalls).isZero()
+            assertThat(harness.topLevelReadSessions).isZero()
+            assertThat(harness.readCallsOutsideSession).isEmpty()
+            assertThat(harness.writeCallsInsideSession).isEmpty()
+        }
     }
 
     @Test
@@ -790,6 +820,8 @@ class TestDucklakeCatalogReadGrouping {
             private set
         var planningAllColumnsCalls = 0
             private set
+        var createTableCalls = 0
+            private set
         private var sawFileIo = false
         val readCallsOutsideSession = mutableListOf<String>()
         val writeCallsInsideSession = mutableListOf<String>()
@@ -821,6 +853,7 @@ class TestDucklakeCatalogReadGrouping {
             getTableCalls = 0
             getAllColumnsCalls = 0
             planningAllColumnsCalls = 0
+            createTableCalls = 0
             sawFileIo = false
             readCallsOutsideSession.clear()
             writeCallsInsideSession.clear()
@@ -999,6 +1032,7 @@ class TestDucklakeCatalogReadGrouping {
                     listOf(DucklakeColumnStats(1L, 42L, 0L, 336L, "1", "42"))
                 }
                 "createTable" -> {
+                    createTableCalls++
                     recordWrite(method.name)
                     null
                 }

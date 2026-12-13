@@ -13,6 +13,8 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -126,6 +128,115 @@ internal open class TestDucklakeSetColumnType : AbstractDucklakeIntegrationTest(
         }
         finally {
             tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun timestampNineToTimestampTzRejectedBeforeCatalogChange() {
+        val table = "test_schema.promote_ts9_reject"
+        try {
+            computeActual("CREATE TABLE $table (id INTEGER, c TIMESTAMP(9))")
+            computeActual("INSERT INTO $table VALUES " +
+                    "(1, TIMESTAMP '1969-12-31 23:59:59.999999999'), " +
+                    "(2, TIMESTAMP '1970-01-01 00:00:00.000000001'), " +
+                    "(3, TIMESTAMP '2024-06-15 12:34:56.999999999'), " +
+                    "(4, TIMESTAMP '2262-04-11 23:47:16.854775806')")
+            val snapshotBefore = getCurrentSnapshotIdFromCatalog()
+
+            for (target in listOf(
+                    "TIMESTAMP(0) WITH TIME ZONE",
+                    "TIMESTAMP(3) WITH TIME ZONE",
+                    "TIMESTAMP(6) WITH TIME ZONE",
+                    "TIMESTAMP(9) WITH TIME ZONE")) {
+                assertTrinoExceptionThrownBy {
+                    computeActual("ALTER TABLE $table ALTER COLUMN c SET DATA TYPE $target")
+                }.hasErrorCode(NOT_SUPPORTED)
+                        .hasMessageContaining("widening")
+                assertThat(getCurrentSnapshotIdFromCatalog())
+                        .`as`("failed ALTER to %s must not advance catalog snapshot", target)
+                        .isEqualTo(snapshotBefore)
+            }
+
+            assertThat(computeScalar("SELECT typeof(c) FROM $table LIMIT 1")).isEqualTo("timestamp(9)")
+            val rows = computeActual("SELECT id, CAST(c AS VARCHAR) FROM $table ORDER BY id").materializedRows
+                    .map { it.getField(1) }
+            assertThat(rows).containsExactly(
+                    "1969-12-31 23:59:59.999999999",
+                    "1970-01-01 00:00:00.000000001",
+                    "2024-06-15 12:34:56.999999999",
+                    "2262-04-11 23:47:16.854775806")
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun timestampToTimestampTzTargetPrecisionContract() {
+        val ts0Table = "test_schema.promote_ts0_tz"
+        val ts3Table = "test_schema.promote_ts3_tz"
+        val ts6Table = "test_schema.promote_ts6_tz"
+        try {
+            // p0: rejects >6 before catalog change; accepts p6
+            computeActual("CREATE TABLE $ts0Table (c TIMESTAMP(0))")
+            val ts0Snap = getCurrentSnapshotIdFromCatalog()
+            assertTrinoExceptionThrownBy {
+                computeActual("ALTER TABLE $ts0Table ALTER COLUMN c SET DATA TYPE TIMESTAMP(9) WITH TIME ZONE")
+            }.hasErrorCode(NOT_SUPPORTED)
+            assertThat(getCurrentSnapshotIdFromCatalog()).isEqualTo(ts0Snap)
+            computeActual("ALTER TABLE $ts0Table ALTER COLUMN c SET DATA TYPE TIMESTAMP(6) WITH TIME ZONE")
+            computeActual("INSERT INTO $ts0Table VALUES (TIMESTAMP '2025-01-15 12:30:45.123456 UTC')")
+            assertThat(computeScalar("SELECT typeof(c) FROM $ts0Table LIMIT 1"))
+                    .isEqualTo("timestamp(6) with time zone")
+
+            // p3: rejects narrowing (<3) and >6 before catalog change; accepts p6 and reads old + new files
+            computeActual("CREATE TABLE $ts3Table (id INTEGER, c TIMESTAMP(3))")
+            computeActual("INSERT INTO $ts3Table VALUES " +
+                    "(1, TIMESTAMP '1969-12-31 23:59:59.999'), " +
+                    "(2, TIMESTAMP '2025-01-15 12:30:45.123')")
+            val ts3Snap = getCurrentSnapshotIdFromCatalog()
+            for (bad in listOf("TIMESTAMP(0) WITH TIME ZONE", "TIMESTAMP(9) WITH TIME ZONE")) {
+                assertTrinoExceptionThrownBy {
+                    computeActual("ALTER TABLE $ts3Table ALTER COLUMN c SET DATA TYPE $bad")
+                }.hasErrorCode(NOT_SUPPORTED)
+                assertThat(getCurrentSnapshotIdFromCatalog()).isEqualTo(ts3Snap)
+            }
+            computeActual("ALTER TABLE $ts3Table ALTER COLUMN c SET DATA TYPE TIMESTAMP(6) WITH TIME ZONE")
+            computeActual("INSERT INTO $ts3Table VALUES (3, TIMESTAMP '2025-02-01 00:00:00.123456 UTC')")
+            assertThat(computeScalar("SELECT typeof(c) FROM $ts3Table LIMIT 1"))
+                    .isEqualTo("timestamp(6) with time zone")
+            val ts3Rows = computeActual("SELECT id, CAST(c AS VARCHAR) FROM $ts3Table ORDER BY id").materializedRows
+                    .map { it.getField(1) }
+            assertThat(ts3Rows).containsExactly(
+                    "1969-12-31 23:59:59.999000 UTC",
+                    "2025-01-15 12:30:45.123000 UTC",
+                    "2025-02-01 00:00:00.123456 UTC")
+
+            // p6: rejects narrowing (<6) and >6 before catalog change; accepts p6
+            computeActual("CREATE TABLE $ts6Table (id INTEGER, c TIMESTAMP(6))")
+            computeActual("INSERT INTO $ts6Table VALUES (1, TIMESTAMP '2025-01-15 12:30:45.123456')")
+            val ts6Snap = getCurrentSnapshotIdFromCatalog()
+            for (bad in listOf(
+                    "TIMESTAMP(0) WITH TIME ZONE",
+                    "TIMESTAMP(3) WITH TIME ZONE",
+                    "TIMESTAMP(9) WITH TIME ZONE")) {
+                assertTrinoExceptionThrownBy {
+                    computeActual("ALTER TABLE $ts6Table ALTER COLUMN c SET DATA TYPE $bad")
+                }.hasErrorCode(NOT_SUPPORTED)
+                assertThat(getCurrentSnapshotIdFromCatalog()).isEqualTo(ts6Snap)
+            }
+            computeActual("ALTER TABLE $ts6Table ALTER COLUMN c SET DATA TYPE TIMESTAMP(6) WITH TIME ZONE")
+            computeActual("INSERT INTO $ts6Table VALUES (2, TIMESTAMP '2025-02-01 00:00:00.654321 UTC')")
+            val ts6Rows = computeActual("SELECT id, CAST(c AS VARCHAR) FROM $ts6Table ORDER BY id").materializedRows
+                    .map { it.getField(1) }
+            assertThat(ts6Rows).containsExactly(
+                    "2025-01-15 12:30:45.123456 UTC",
+                    "2025-02-01 00:00:00.654321 UTC")
+        }
+        finally {
+            tryDropTable(ts0Table)
+            tryDropTable(ts3Table)
+            tryDropTable(ts6Table)
         }
     }
 }

@@ -13,14 +13,12 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
-import io.airlift.units.Duration
 import io.trino.spi.type.TimeType.TIME_MICROS
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS
 import io.trino.spi.type.Type
 import io.trino.spi.type.UuidType.UUID
 import io.trino.spi.type.UuidType.javaUuidToTrinoUuid
 import io.trino.testing.MaterializedRow
-import io.trino.testing.assertions.Assert.assertEventually
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -30,7 +28,6 @@ import org.junit.jupiter.api.parallel.ExecutionMode
 import java.sql.DriverManager
 import java.time.LocalTime
 import java.time.OffsetDateTime
-import java.util.concurrent.TimeUnit.SECONDS
 
 /**
  * `time(6)`, `timestamp(6) with time zone` and `uuid` written by Trino and by DuckDB for the same
@@ -298,15 +295,35 @@ class TestDucklakeCrossEngineWriterTypes : AbstractDucklakeCrossEngineTest() {
             assertThat(computeScalar("SELECT count(*) FROM test_schema.\"xw_timetz\$files\"")).isEqualTo(0L)
             assertThat(computeScalar("SELECT count(*) FROM test_schema.\"xw_ts0\$files\"")).isEqualTo(0L)
 
-            for (select in listOf(
-                    "SELECT TIMESTAMP '2024-01-01 00:00:00.123456789 UTC' AS c",
-                    "SELECT CAST(ROW(TIMESTAMP '2024-01-01 00:00:00.123456789 UTC') AS ROW(x TIMESTAMP(9) WITH TIME ZONE)) AS c")) {
+            val ctasUnsupported = listOf(
+                    "SELECT TIMESTAMP '2024-01-01 00:00:00.123456789 UTC' AS c" to
+                            "DuckLake stores this type with microsecond precision",
+                    "SELECT CAST(ROW(TIMESTAMP '2024-01-01 00:00:00.123456789 UTC') AS ROW(x TIMESTAMP(9) WITH TIME ZONE)) AS c" to
+                            "DuckLake stores this type with microsecond precision",
+                    "SELECT ARRAY[TIMESTAMP '2024-01-01 00:00:00.123456789 UTC'] AS c" to
+                            "DuckLake stores this type with microsecond precision",
+                    "SELECT MAP(ARRAY['k'], ARRAY[TIMESTAMP '2024-01-01 00:00:00.123456789 UTC']) AS c" to
+                            "DuckLake stores this type with microsecond precision",
+                    "SELECT CAST(TIMESTAMP '2024-01-01 00:00:01' AS TIMESTAMP(0)) AS c" to
+                            "trino-parquet has no value writer for timestamp(0)",
+                    "SELECT CAST(ROW(CAST(TIMESTAMP '2024-01-01 00:00:01' AS TIMESTAMP(0))) AS ROW(x TIMESTAMP(0))) AS c" to
+                            "trino-parquet has no value writer for timestamp(0)",
+                    "SELECT TIME '12:00:00.000000 +02:00' AS c" to
+                            "Parquet has no time-with-time-zone logical type",
+                    "SELECT ARRAY[TIME '12:00:00.000000 +02:00'] AS c" to
+                            "Parquet has no time-with-time-zone logical type")
+            val snapshotBeforeCtas = catalogRows("SELECT max(snapshot_id) FROM ducklake_snapshot").single()
+            for ((select, expectedMessage) in ctasUnsupported) {
                 assertThatThrownBy { computeActual("CREATE TABLE test_schema.xw_ts9 AS $select") }
-                        .hasMessageContaining("DuckLake stores this type with microsecond precision")
-                // Trino reports the sink failure before the transaction-finishing thread drops the CTAS table.
-                assertEventually<RuntimeException>(Duration(30.0, SECONDS)) {
-                    assertThat(computeActual("SHOW TABLES FROM test_schema LIKE 'xw_ts9'").rowCount).isZero()
-                }
+                        .`as`("CTAS %s must be refused before creating catalog table", select)
+                        .hasMessageContaining(expectedMessage)
+                assertThat(computeActual("SHOW TABLES FROM test_schema LIKE 'xw_ts9'").rowCount).isZero()
+                assertThat(catalogRows("SELECT count(*) FROM ducklake_table WHERE table_name = 'xw_ts9'"))
+                        .`as`("no catalog table row (active or dropped) for %s", select)
+                        .containsExactly("0")
+                assertThat(catalogRows("SELECT max(snapshot_id) FROM ducklake_snapshot"))
+                        .`as`("no catalog snapshot advance for %s", select)
+                        .containsExactly(snapshotBeforeCtas)
             }
             for ((name, type) in listOf("u" to "UUID", "t" to "TIME(6)")) {
                 assertThatThrownBy {
@@ -319,6 +336,44 @@ class TestDucklakeCrossEngineWriterTypes : AbstractDucklakeCrossEngineTest() {
             tryDropTable("test_schema.xw_ts0")
             tryDropTable("test_schema.xw_ts9")
             tryDropTable("test_schema.xw_part_bad")
+        }
+    }
+
+    @Test
+    fun supportedTypesCtasPublishesAcrossEngines() {
+        val table = "test_schema.xw_ctas_supported"
+        try {
+            computeActual("CREATE TABLE $table AS SELECT " +
+                    "1 AS id, " +
+                    "true AS b, " +
+                    "DECIMAL '123.45' AS dec, " +
+                    "DATE '2024-02-29' AS d, " +
+                    "TIME '12:34:56.123456' AS t, " +
+                    "TIMESTAMP '2024-02-29 12:34:56.123' AS ts3, " +
+                    "TIMESTAMP '2024-02-29 12:34:56.123456' AS ts6, " +
+                    "TIMESTAMP '2024-02-29 12:34:56.123456789' AS ts9, " +
+                    "TIMESTAMP '2024-02-29 12:34:56.123456 UTC' AS tstz6, " +
+                    "UUID '550e8400-e29b-41d4-a716-446655440000' AS u, " +
+                    "JSON '{\"k\":1}' AS j, " +
+                    "CAST(ROW(TIME '01:02:03.000004', UUID '00000000-0000-0000-0000-000000000001', " +
+                    "TIMESTAMP '2024-01-01 00:00:00.123 UTC') AS " +
+                    "ROW(a TIME(6), b UUID, c TIMESTAMP(3) WITH TIME ZONE)) AS r, " +
+                    "MAP(ARRAY[UUID '00000000-0000-0000-0000-000000000002'], " +
+                    "ARRAY[TIMESTAMP '2024-01-01 00:00:00.5 UTC']) AS m")
+            assertRowsWrittenToParquet("xw_ctas_supported")
+            assertThat(computeScalar("SELECT typeof(tstz6) FROM $table")).isEqualTo("timestamp(6) with time zone")
+            assertThat(computeScalar("SELECT typeof(r) FROM $table"))
+                    .isEqualTo("row(\"a\" time(6), \"b\" uuid, \"c\" timestamp(6) with time zone)")
+            assertThat(duckdbRows("SELECT id, b, dec::VARCHAR, d::VARCHAR, t::VARCHAR, ts3::VARCHAR, " +
+                    "ts6::VARCHAR, ts9::VARCHAR, tstz6::VARCHAR, u::VARCHAR, j::VARCHAR " +
+                    "FROM ducklake_db.$table"))
+                    .containsExactly(
+                            "1|true|123.45|2024-02-29|12:34:56.123456|2024-02-29 12:34:56.123|" +
+                                    "2024-02-29 12:34:56.123456|2024-02-29 12:34:56.123456789|" +
+                                    "2024-02-29 12:34:56.123456+00|550e8400-e29b-41d4-a716-446655440000|{\"k\":1}")
+        }
+        finally {
+            tryDropTable(table)
         }
     }
 

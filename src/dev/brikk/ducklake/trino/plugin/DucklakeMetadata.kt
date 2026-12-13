@@ -522,10 +522,9 @@ class DucklakeMetadata(
             return
         }
         if (!DucklakeTypePromotion.isWidening(sourceType, type)) {
-            throw TrinoException(NOT_SUPPORTED, String.format(
-                    "ALTER COLUMN SET DATA TYPE supports only widening type promotions; " +
-                            "%s -> %s is not allowed for column \"%s\"",
-                    sourceType.displayName, type.displayName, ducklakeColumn.columnName))
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    DucklakeTypePromotion.unsupportedMessage(sourceType, type, "column", ducklakeColumn.columnName))
         }
         // toDucklakeType rejects any target with no DuckLake representation (e.g. an unsupported
         // timestamp precision) with its own NOT_SUPPORTED before we touch the catalog.
@@ -541,10 +540,9 @@ class DucklakeMetadata(
             return
         }
         if (!DucklakeTypePromotion.isWidening(sourceType, type)) {
-            throw TrinoException(NOT_SUPPORTED, String.format(
-                    "ALTER COLUMN SET DATA TYPE supports only widening type promotions; " +
-                            "%s -> %s is not allowed for field \"%s\"",
-                    sourceType.displayName, type.displayName, fieldPath.joinToString(".")))
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    DucklakeTypePromotion.unsupportedMessage(sourceType, type, "field", fieldPath.joinToString(".")))
         }
         val newDucklakeType: String = typeConverter.toDucklakeType(type)
         translateCatalogExceptions { catalog.setFieldType(handle.tableId, fieldPath, newDucklakeType) }

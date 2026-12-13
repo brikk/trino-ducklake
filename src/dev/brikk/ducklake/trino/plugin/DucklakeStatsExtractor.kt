@@ -32,6 +32,7 @@ import io.trino.spi.type.UuidType
 import io.trino.spi.type.VarbinaryType
 import io.trino.spi.type.VarcharType
 import org.apache.parquet.format.FileMetaData
+import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit
@@ -68,12 +69,14 @@ object DucklakeStatsExtractor {
             leafTargets: List<LeafStatsTarget>,
             parquetSchema: MessageType? = null,
             footerNanCounts: List<List<Long?>>? = null): List<DucklakeFileColumnStats> {
-        val physicalLeaves = parquetSchema?.let { primitiveLeaves(it) }.orEmpty()
+        val columnDescriptors = parquetSchema?.columns.orEmpty()
         val nanCountsDecoded = DucklakeTrinoApi.supportsParquetStatNanCount || footerNanCounts != null
         return leafTargets.map { target ->
+            val descriptor = columnDescriptors.getOrNull(target.parquetColumnIndex)
             val accumulator = StatsAccumulator(
                     target,
-                    physicalLeaves.getOrNull(target.parquetColumnIndex),
+                    descriptor?.primitiveType,
+                    fullyRequired = descriptor?.maxDefinitionLevel == 0,
                     nanCountsDecoded)
             fileMetaData.getRow_groups().orEmpty().forEachIndexed { rgIndex, rowGroup ->
                 val decodedNanCount = footerNanCounts?.getOrNull(rgIndex)?.getOrNull(target.parquetColumnIndex)
@@ -86,6 +89,7 @@ object DucklakeStatsExtractor {
     private class StatsAccumulator(
             private val target: LeafStatsTarget,
             private val physicalLeaf: PrimitiveType?,
+            private val fullyRequired: Boolean,
             private val nanCountsDecoded: Boolean) {
         private var totalCompressedSize = 0L
         private var totalValueCount = 0L
@@ -98,12 +102,16 @@ object DucklakeStatsExtractor {
         private var anyNanSeen = false
         private var nanCountKnown = true
 
+        private fun invalidateAll() {
+            countsKnown = false
+            boundsKnown = false
+            nanCountKnown = false
+        }
+
         fun add(rowGroup: org.apache.parquet.format.RowGroup, decodedNanCount: Long? = null) {
             val columnMeta = rowGroup.columns?.getOrNull(target.parquetColumnIndex)?.meta_data
             if (columnMeta == null) {
-                countsKnown = false
-                boundsKnown = false
-                nanCountKnown = false
+                invalidateAll()
                 return
             }
             totalCompressedSize += columnMeta.total_compressed_size
@@ -112,10 +120,12 @@ object DucklakeStatsExtractor {
                 statistics.null_count
             else
                 null
-            if (nullCount == null || nullCount < 0 || nullCount > columnMeta.num_values) {
-                countsKnown = false
-                boundsKnown = false
-                nanCountKnown = false
+            if (nullCount == null || nullCount !in 0..columnMeta.num_values) {
+                invalidateAll()
+                return
+            }
+            if (fullyRequired && nullCount > 0) {
+                invalidateAll()
                 return
             }
             val valueCount = columnMeta.num_values - nullCount
@@ -187,13 +197,14 @@ object DucklakeStatsExtractor {
             }
             val physicalType = leafType ?: chunkType
             val timeUnit = temporalUnit(physicalLeaf, target.leafType)
+            val decimalScale = physicalDecimalScale(physicalLeaf, target.leafType)
             val unsignedInt = isUnsignedIntLeaf(physicalLeaf)
             if (unsignedInt) {
                 boundsKnown = false
                 return
             }
-            val groupMin = convertStatValue(minBytes, target.leafType, physicalType, timeUnit, unsignedInt)
-            val groupMax = convertStatValue(maxBytes, target.leafType, physicalType, timeUnit, unsignedInt)
+            val groupMin = convertStatValue(minBytes, target.leafType, physicalType, timeUnit, unsignedInt, decimalScale)
+            val groupMax = convertStatValue(maxBytes, target.leafType, physicalType, timeUnit, unsignedInt, decimalScale)
             if (groupMin == null || groupMax == null) {
                 boundsKnown = false
                 return
@@ -290,6 +301,7 @@ object DucklakeStatsExtractor {
         val bloomWidthMismatch = hasBloomFilterPhysicalMismatch(leaf, targetType)
         val leafType = physicalType(leaf)
         val timeUnit = temporalUnit(leaf, targetType)
+        val decimalScale = physicalDecimalScale(leaf, targetType)
         for (rowGroup in fileMetaData.getRow_groups().orEmpty()) {
             val columnMeta = rowGroup.columns?.getOrNull(leafIndex)?.meta_data ?: return false
             if (bloomWidthMismatch && columnMeta.isSetBloom_filter_offset()) {
@@ -298,7 +310,7 @@ object DucklakeStatsExtractor {
             if (fullyRequired && hasPositiveNullCount(columnMeta)) {
                 return false
             }
-            if (!isRowGroupChunkStatsSafe(columnMeta, leafType, timeUnit, targetType)) {
+            if (!isRowGroupChunkStatsSafe(columnMeta, leafType, timeUnit, decimalScale, targetType)) {
                 return false
             }
         }
@@ -308,10 +320,27 @@ object DucklakeStatsExtractor {
     private fun hasUnsafePhysicalPromotion(leaf: PrimitiveType, targetType: Type): Boolean = when (targetType) {
         is DoubleType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.DOUBLE
         is RealType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.FLOAT
-        is TimestampType, is TimestampWithTimeZoneType ->
-            leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT64 &&
-                    leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT96
+        is TimestampType -> isNonTimestampPhysicalLeaf(leaf)
+        is TimestampWithTimeZoneType -> isUnsafeTimestampTzPromotion(leaf, targetType)
+        is DecimalType -> {
+            val annotation = leaf.logicalTypeAnnotation as? DecimalLogicalTypeAnnotation
+            annotation == null ||
+                    annotation.scale > targetType.scale ||
+                    (annotation.precision - annotation.scale) > (targetType.precision - targetType.scale)
+        }
         else -> false
+    }
+
+    private fun isNonTimestampPhysicalLeaf(leaf: PrimitiveType): Boolean =
+        leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT64 &&
+                leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT96
+
+    private fun isUnsafeTimestampTzPromotion(leaf: PrimitiveType, targetType: TimestampWithTimeZoneType): Boolean {
+        if (isNonTimestampPhysicalLeaf(leaf)) {
+            return true
+        }
+        val unit = (leaf.logicalTypeAnnotation as? TimestampLogicalTypeAnnotation)?.unit
+        return !targetType.isShort && unit == TimeUnit.MILLIS
     }
 
     private fun hasPositiveNullCount(columnMeta: org.apache.parquet.format.ColumnMetaData): Boolean =
@@ -346,6 +375,7 @@ object DucklakeStatsExtractor {
             columnMeta: org.apache.parquet.format.ColumnMetaData,
             leafType: org.apache.parquet.format.Type?,
             timeUnit: TimeUnit?,
+            decimalScale: Int?,
             targetType: Type): Boolean {
         if (!columnMeta.isSetStatistics) {
             return true
@@ -384,8 +414,8 @@ object DucklakeStatsExtractor {
             return java.util.Arrays.compareUnsigned(bounds.first, bounds.second) <= 0
         }
         val physicalType = leafType ?: chunkType
-        val groupMin = convertStatValue(bounds.first, targetType, physicalType, timeUnit) ?: return false
-        val groupMax = convertStatValue(bounds.second, targetType, physicalType, timeUnit) ?: return false
+        val groupMin = convertStatValue(bounds.first, targetType, physicalType, timeUnit, decimalScale = decimalScale) ?: return false
+        val groupMax = convertStatValue(bounds.second, targetType, physicalType, timeUnit, decimalScale = decimalScale) ?: return false
         val order = compareBounds(targetType, groupMin, groupMax)
         return order != null && order <= 0
     }
@@ -403,7 +433,8 @@ object DucklakeStatsExtractor {
             type: Type,
             physicalType: org.apache.parquet.format.Type?,
             temporalUnit: TimeUnit?,
-            unsignedInt: Boolean = false): String? {
+            unsignedInt: Boolean = false,
+            decimalScale: Int? = (type as? DecimalType)?.scale): String? {
         if (value == null || value.isEmpty()) {
             return null
         }
@@ -413,14 +444,30 @@ object DucklakeStatsExtractor {
                 is TimestampType -> convertTimestamp(value, type, physicalType, temporalUnit)
                 is TimestampWithTimeZoneType -> convertTimestampTz(value, physicalType, temporalUnit)
                 is TimeType -> temporalUnit?.let { convertTime(value, physicalType, it) }
-                is DecimalType -> decodeDecimalUnscaled(value, physicalType)
-                        ?.let { BigDecimal(it, type.scale).toPlainString() }
+                is DecimalType -> convertDecimal(value, type, physicalType, decimalScale, unsignedInt)
                 else -> convertBasic(value, type, physicalType, unsignedInt)
             }
         }
         catch (e: RuntimeException) {
             null
         }
+    }
+
+    private fun convertDecimal(
+            value: ByteArray,
+            type: DecimalType,
+            physicalType: org.apache.parquet.format.Type?,
+            sourceScale: Int?,
+            unsignedInt: Boolean): String? {
+        if (unsignedInt || sourceScale == null || sourceScale !in 0..type.scale) {
+            return null
+        }
+        val unscaled = decodeDecimalUnscaled(value, physicalType) ?: return null
+        val scaled = BigDecimal(unscaled, sourceScale).setScale(type.scale)
+        if (scaled.precision() > type.precision) {
+            return null
+        }
+        return scaled.toPlainString()
     }
 
     private fun convertBasic(
@@ -561,15 +608,27 @@ object DucklakeStatsExtractor {
      * big-endian (`new BigInteger(byte[])`) silently corrupts min/max for
      * low-precision decimals.
      */
-    private fun decodeDecimalUnscaled(value: ByteArray, physicalType: org.apache.parquet.format.Type?): BigInteger? {
-        if (physicalType == org.apache.parquet.format.Type.INT32) {
-            return littleEndianIntOrNull(value)?.let { BigInteger.valueOf(it.toLong()) }
+    private fun decodeDecimalUnscaled(value: ByteArray, physicalType: org.apache.parquet.format.Type?): BigInteger? =
+        when (physicalType) {
+            org.apache.parquet.format.Type.INT32 ->
+                littleEndianIntOrNull(value)?.let { BigInteger.valueOf(it.toLong()) }
+            org.apache.parquet.format.Type.INT64 ->
+                littleEndianLongOrNull(value)?.let { BigInteger.valueOf(it) }
+            // FIXED_LEN_BYTE_ARRAY / BINARY (and the unknown/test path): big-endian two's complement.
+            org.apache.parquet.format.Type.FIXED_LEN_BYTE_ARRAY,
+            org.apache.parquet.format.Type.BYTE_ARRAY,
+            null -> BigInteger(value)
+            else -> null
         }
-        if (physicalType == org.apache.parquet.format.Type.INT64) {
-            return littleEndianLongOrNull(value)?.let { BigInteger.valueOf(it) }
+
+    private fun physicalDecimalScale(leaf: PrimitiveType?, targetType: Type): Int? {
+        if (targetType !is DecimalType) {
+            return null
         }
-        // FIXED_LEN_BYTE_ARRAY / BINARY (and the unknown/test path): big-endian two's complement.
-        return BigInteger(value)
+        if (leaf == null) {
+            return targetType.scale
+        }
+        return (leaf.logicalTypeAnnotation as? DecimalLogicalTypeAnnotation)?.scale
     }
 
     internal fun primitiveLeaves(schema: MessageType): List<PrimitiveType> {
@@ -667,12 +726,25 @@ object DucklakeStatsExtractor {
         is RealType, is DoubleType -> compareFloatBounds(left, right)
         is TinyintType, is SmallintType, is IntegerType, is BigintType, is DecimalType ->
             runCatching { BigDecimal(left).compareTo(BigDecimal(right)) }.getOrNull()
-        is BooleanType -> (left == "true").compareTo(right == "true")
+        is BooleanType -> compareBooleanBounds(left, right)
         is DateType -> DucklakeStatTypes.compareOrNull(left, right, "date")
         is TimeType -> DucklakeStatTypes.compareOrNull(left, right, "time")
         is TimestampType -> DucklakeStatTypes.compareOrNull(left, right, "timestamp")
         is TimestampWithTimeZoneType -> DucklakeStatTypes.compareOrNull(left, right, "timestamptz")
-        is VarcharType, is UuidType -> DucklakeStatTypes.compare(left, right, numeric = false)
+        is VarcharType -> DucklakeStatTypes.compareOrNull(left, right, "varchar")
+        is UuidType -> DucklakeStatTypes.compareOrNull(left, right, "uuid")
+        else -> null
+    }
+
+    private fun compareBooleanBounds(left: String, right: String): Int? {
+        val a = parseBooleanBound(left) ?: return null
+        val b = parseBooleanBound(right) ?: return null
+        return a.compareTo(b)
+    }
+
+    private fun parseBooleanBound(value: String): Boolean? = when (value) {
+        "true" -> true
+        "false" -> false
         else -> null
     }
 
@@ -685,40 +757,31 @@ object DucklakeStatsExtractor {
         return if (a == b) 0 else a.compareTo(b)
     }
 
-    private fun mergeBound(type: Type, current: String, incoming: String, takeMin: Boolean): String? =
-        when (type) {
-            is RealType, is DoubleType -> mergeFloatBound(current, incoming, takeMin)
-            else -> {
-                val numeric = isNumericTrinoType(type)
-                if (takeMin) DucklakeStatTypes.min(current, incoming, numeric)
-                else DucklakeStatTypes.max(current, incoming, numeric)
-            }
-        }
+    /**
+     * Merges row-group bounds using typed comparison only; returns `null` (unknown file bounds)
+     * whenever either value cannot be compared under [type], never falling back to lexical order.
+     */
+    private fun mergeBound(type: Type, current: String, incoming: String, takeMin: Boolean): String? {
+        val cmp = when (type) {
+            is RealType, is DoubleType -> compareFloatOrder(current, incoming)
+            else -> compareBounds(type, current, incoming)
+        } ?: return null
+        return if (takeMin) (if (cmp <= 0) current else incoming) else (if (cmp >= 0) current else incoming)
+    }
 
     /**
-     * Compares IEEE-754 float/double stat text numerically instead of falling back to lexical
-     * order for non-finite values (`"-Infinity"` sorts after `"-1.0"` lexically).
+     * Compares IEEE-754 float/double stat text numerically (including `-Infinity`/`Infinity` and
+     * signed zero order) without lexical fallback (`"-Infinity"` sorts after `"-1.0"` lexically).
      */
-    private fun mergeFloatBound(current: String, incoming: String, takeMin: Boolean): String? {
-        val left = current.toDoubleOrNull() ?: return null
-        val right = incoming.toDoubleOrNull() ?: return null
-        if (left.isNaN() || right.isNaN()) {
+    private fun compareFloatOrder(left: String, right: String): Int? {
+        val a = left.toDoubleOrNull() ?: return null
+        val b = right.toDoubleOrNull() ?: return null
+        if (a.isNaN() || b.isNaN()) {
             return null
         }
-        val cmp = left.compareTo(right)
-        return if (takeMin) (if (cmp <= 0) current else incoming) else (if (cmp >= 0) current else incoming)
+        return a.compareTo(b)
     }
 
     private fun isFloatTrinoType(type: Type): Boolean =
         type is RealType || type is DoubleType
-
-    private fun isNumericTrinoType(type: Type): Boolean {
-        return type is TinyintType
-                || type is SmallintType
-                || type is IntegerType
-                || type is BigintType
-                || type is RealType
-                || type is DoubleType
-                || type is DecimalType
-    }
 }

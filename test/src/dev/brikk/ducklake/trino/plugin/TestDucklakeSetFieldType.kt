@@ -13,6 +13,8 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -75,6 +77,53 @@ internal open class TestDucklakeSetFieldType : AbstractDucklakeIntegrationTest()
             assertThatThrownBy {
                 computeActual("ALTER TABLE $table ALTER COLUMN s.a SET DATA TYPE VARCHAR")
             }.hasMessageContaining("widening")
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun nestedTimestampPrecisionPromotionContract() {
+        val table = "test_schema.promote_field_ts_tz"
+        try {
+            computeActual("CREATE TABLE $table (id INTEGER, " +
+                    "s ROW(ts3 TIMESTAMP(3), ts6 TIMESTAMP(6), ts9 TIMESTAMP(9)))")
+            computeActual("INSERT INTO $table VALUES (1, CAST(ROW(" +
+                    "TIMESTAMP '2025-01-15 12:30:45.123', " +
+                    "TIMESTAMP '2025-01-15 12:30:45.123456', " +
+                    "TIMESTAMP '2262-04-11 23:47:16.854775806') AS " +
+                    "ROW(ts3 TIMESTAMP(3), ts6 TIMESTAMP(6), ts9 TIMESTAMP(9))))")
+            val snapBefore = getCurrentSnapshotIdFromCatalog()
+
+            for (badAlter in listOf(
+                    "s.ts9 SET DATA TYPE TIMESTAMP(6) WITH TIME ZONE",
+                    "s.ts9 SET DATA TYPE TIMESTAMP(9) WITH TIME ZONE",
+                    "s.ts6 SET DATA TYPE TIMESTAMP(3) WITH TIME ZONE",
+                    "s.ts6 SET DATA TYPE TIMESTAMP(9) WITH TIME ZONE",
+                    "s.ts3 SET DATA TYPE TIMESTAMP(0) WITH TIME ZONE",
+                    "s.ts3 SET DATA TYPE TIMESTAMP(9) WITH TIME ZONE")) {
+                assertTrinoExceptionThrownBy {
+                    computeActual("ALTER TABLE $table ALTER COLUMN $badAlter")
+                }.hasErrorCode(NOT_SUPPORTED)
+                assertThat(getCurrentSnapshotIdFromCatalog())
+                        .`as`("failed nested ALTER %s must not advance snapshot", badAlter)
+                        .isEqualTo(snapBefore)
+            }
+
+            computeActual("ALTER TABLE $table ALTER COLUMN s.ts3 SET DATA TYPE TIMESTAMP(6) WITH TIME ZONE")
+            computeActual("ALTER TABLE $table ALTER COLUMN s.ts6 SET DATA TYPE TIMESTAMP(6) WITH TIME ZONE")
+            computeActual("INSERT INTO $table VALUES (2, CAST(ROW(" +
+                    "TIMESTAMP '2025-02-01 00:00:00.000001 UTC', " +
+                    "TIMESTAMP '2025-02-01 00:00:00.000002 UTC', " +
+                    "TIMESTAMP '1969-12-31 23:59:59.999999999') AS " +
+                    "ROW(ts3 TIMESTAMP(6) WITH TIME ZONE, ts6 TIMESTAMP(6) WITH TIME ZONE, ts9 TIMESTAMP(9))))")
+
+            val rows = computeActual("SELECT id, CAST(s.ts3 AS VARCHAR), CAST(s.ts6 AS VARCHAR), CAST(s.ts9 AS VARCHAR) " +
+                    "FROM $table ORDER BY id").materializedRows
+            assertThat(rows.map { listOf(it.getField(1), it.getField(2), it.getField(3)) }).containsExactly(
+                    listOf("2025-01-15 12:30:45.123000 UTC", "2025-01-15 12:30:45.123456 UTC", "2262-04-11 23:47:16.854775806"),
+                    listOf("2025-02-01 00:00:00.000001 UTC", "2025-02-01 00:00:00.000002 UTC", "1969-12-31 23:59:59.999999999"))
         }
         finally {
             tryDropTable(table)

@@ -63,6 +63,7 @@ class DucklakeSplitManager private constructor(
         config: DucklakeConfig,
         private val pathResolver: DucklakePathResolver,
         private val splitAffinityProvider: SplitAffinityProvider,
+        private val transactionManager: DucklakeTransactionManager?,
         private val decimalStatsGuard: DucklakeDecimalStatsGuard) : ConnectorSplitManager {
     private val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding = config.getTemporalPartitionEncoding()
     private val temporalPartitionEncodingReadLeniency: Boolean = config.isTemporalPartitionEncodingReadLeniency()
@@ -70,23 +71,27 @@ class DucklakeSplitManager private constructor(
     private val readStrategy = DucklakeReadStrategy.of(config)
 
     @Inject
-    constructor(
+    internal constructor(
             catalog: DucklakeCatalog,
             config: DucklakeConfig,
             pathResolver: DucklakePathResolver,
             splitAffinityProvider: SplitAffinityProvider,
+            transactionManager: DucklakeTransactionManager,
             fileSystemFactory: DucklakeFileSystemFactory,
             parquetReaderConfig: ParquetReaderConfig,
-            fileFormatDataSourceStats: FileFormatDataSourceStats) : this(
+            fileFormatDataSourceStats: FileFormatDataSourceStats,
+            decimalStatsGuardPolicy: DucklakeDecimalStatsGuardPolicy) : this(
             catalog,
             config,
             pathResolver,
             splitAffinityProvider,
+            transactionManager,
             DucklakeDecimalStatsGuard(
                     fileSystemFactory,
                     pathResolver,
                     parquetReaderConfig.toParquetReaderOptions(),
-                    fileFormatDataSourceStats))
+                    fileFormatDataSourceStats,
+                    footerInspectionEnabled = decimalStatsGuardPolicy.footerInspectionEnabled))
 
     internal constructor(
             catalog: DucklakeCatalog,
@@ -96,17 +101,21 @@ class DucklakeSplitManager private constructor(
             fileSystemFactory: DucklakeFileSystemFactory,
             parquetReaderConfig: ParquetReaderConfig,
             fileFormatDataSourceStats: FileFormatDataSourceStats,
-            maxDecimalFooterInspections: Int) : this(
+            maxDecimalFooterInspections: Int = DucklakeDecimalStatsGuard.DEFAULT_MAX_INSPECTED_FILES,
+            transactionManager: DucklakeTransactionManager? = null,
+            footerInspectionEnabled: Boolean = true) : this(
             catalog,
             config,
             pathResolver,
             splitAffinityProvider,
+            transactionManager,
             DucklakeDecimalStatsGuard(
                     fileSystemFactory,
                     pathResolver,
                     parquetReaderConfig.toParquetReaderOptions(),
                     fileFormatDataSourceStats,
-                    maxInspectedFiles = maxDecimalFooterInspections))
+                    maxInspectedFiles = maxDecimalFooterInspections,
+                    footerInspectionEnabled = footerInspectionEnabled))
 
     constructor(
             catalog: DucklakeCatalog,
@@ -117,6 +126,7 @@ class DucklakeSplitManager private constructor(
             config,
             pathResolver,
             splitAffinityProvider,
+            transactionManager = null,
             DucklakeDecimalStatsGuard(
                     fileSystemFactory = null,
                     pathResolver = pathResolver,
@@ -163,7 +173,7 @@ class DucklakeSplitManager private constructor(
                 }
 
         val parquetSplits: List<DucklakeSplit> = if (dataFiles.isEmpty()) listOf()
-            else dataFileSplits(tableHandle, dataFiles, constraint, session)
+            else dataFileSplits(transaction, tableHandle, dataFiles, constraint, session)
 
         // Empty table (no data files at all) with an inlined data table: emit an inlined
         // split so the engine gets a proper empty result instead of zero splits.
@@ -195,6 +205,7 @@ class DucklakeSplitManager private constructor(
 
     /** One split per data file (its delete files merged in), after `$path`, partition and stats pruning. */
     private fun dataFileSplits(
+            transaction: ConnectorTransactionHandle?,
             tableHandle: DucklakeTableHandle,
             dataFiles: List<DucklakeDataFile>,
             constraint: Constraint,
@@ -217,7 +228,14 @@ class DucklakeSplitManager private constructor(
         val pathPruned: List<DucklakeDataFile> = pruneByPath(dataFiles, tableHandle, tableDataPath)
         val partitionPruned: List<DucklakeDataFile> = pruneByPartitionValues(pathPruned, tableHandle, storedColumnsProvider)
         val prunedFiles: List<DucklakeDataFile> = pruneDataFiles(
-                partitionPruned, tableHandle, fileStatisticsDomain, storedColumnsProvider, session, tableDataPath, cachedNameMaps)
+                partitionPruned,
+                transaction,
+                tableHandle,
+                fileStatisticsDomain,
+                storedColumnsProvider,
+                session,
+                tableDataPath,
+                cachedNameMaps)
 
         // Pre-fetch partition spec + file partition values for the splits we're about
         // to build. The page source uses these to constant-fill partition columns
@@ -321,6 +339,7 @@ class DucklakeSplitManager private constructor(
      */
     private fun pruneDataFiles(
             dataFiles: List<DucklakeDataFile>,
+            transaction: ConnectorTransactionHandle?,
             tableHandle: DucklakeTableHandle,
             predicate: TupleDomain<DucklakeColumnHandle>,
             storedColumnsProvider: () -> Map<Long, DucklakeColumn>,
@@ -363,9 +382,13 @@ class DucklakeSplitManager private constructor(
                     range).toSet()
             pruningApplied = true
             val guardSession = if (column.columnType is DecimalType) {
-                ensureExcludedNameMapsLoaded(candidateFileIds, matchingFileIds, stored, primaryFileById, cachedNameMaps)
-                decimalGuardSession ?: decimalStatsGuard.newSession(
-                        session, tableDataPath, decimalColumns, cachedNameMaps)
+                val missingIds = DucklakeDecimalStatsGuard.missingExcludedNameMapIds(
+                        candidateFileIds, matchingFileIds, stored.beginSnapshot, primaryFileById, cachedNameMaps)
+                if (missingIds.isNotEmpty()) {
+                    cachedNameMaps.putAll(fetchNameMaps(missingIds))
+                }
+                decimalGuardSession ?: decimalStatsGuard.newSessionForTransaction(
+                        transactionManager, transaction, session, tableDataPath, decimalColumns, cachedNameMaps)
                         .also { decimalGuardSession = it }
             }
             else {
@@ -394,28 +417,6 @@ class DucklakeSplitManager private constructor(
         val prunedDataFiles: List<DucklakeDataFile> = dataFiles.filter { it.dataFileId in candidateFileIds }
         log.debug("Pruned data files from %d to %d for table %s", dataFiles.size, prunedDataFiles.size, tableHandle.tableName)
         return prunedDataFiles
-    }
-
-    private fun ensureExcludedNameMapsLoaded(
-            candidateFileIds: Set<Long>,
-            matchingFileIds: Set<Long>,
-            stored: DucklakeColumn,
-            primaryFileById: Map<Long, DucklakeDataFile>,
-            cachedNameMaps: MutableMap<Long, Map<Long, String>>) {
-        val missingMappingIds = linkedSetOf<Long>()
-        for (fileId in candidateFileIds) {
-            if (fileId in matchingFileIds) {
-                continue
-            }
-            val file = primaryFileById.getValue(fileId)
-            val mappingId = file.mappingId
-            if (mappingId != null && file.beginSnapshot >= stored.beginSnapshot && mappingId !in cachedNameMaps) {
-                missingMappingIds += mappingId
-            }
-        }
-        if (missingMappingIds.isNotEmpty()) {
-            cachedNameMaps.putAll(fetchNameMaps(missingMappingIds))
-        }
     }
 
     /** The span of each real column's domain that can prune, or null when a domain admits no value. */

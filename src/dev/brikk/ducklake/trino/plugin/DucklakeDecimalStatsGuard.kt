@@ -21,6 +21,8 @@ import io.airlift.slice.Slice
 import io.airlift.units.DataSize
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.TrinoInput
+import io.trino.filesystem.cache.CacheFileSystem
+import io.trino.filesystem.cache.CacheInputFile
 import io.trino.memory.context.AggregatedMemoryContext
 import io.trino.parquet.DiskRange
 import io.trino.parquet.ParquetDataSource
@@ -38,11 +40,28 @@ import org.apache.parquet.format.FileMetaData
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation
 import org.apache.parquet.schema.MessageType
 import org.apache.parquet.schema.PrimitiveType
+import java.io.EOFException
 import java.io.IOException
 import java.io.UncheckedIOException
 import java.math.BigDecimal
 import java.util.Locale
 import java.util.Optional
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Policy for coordinator decimal footer inspection. When filesystem caching (`fs.cache.enabled=true`)
+ * is enabled, Alluxio may expand cold tail reads to cache pages and defeat actual-byte budgets, so
+ * optional footer inspection is disabled and imported decimal exclusions are retained conservatively.
+ */
+internal data class DucklakeDecimalStatsGuardPolicy(val footerInspectionEnabled: Boolean) {
+    companion object {
+        fun fromCatalogConfig(catalogConfig: Map<String, String>): DucklakeDecimalStatsGuardPolicy {
+            val fsCacheEnabled = catalogConfig["fs.cache.enabled"]?.trim().equals("true", ignoreCase = true)
+            return DucklakeDecimalStatsGuardPolicy(footerInspectionEnabled = !fsCacheEnabled)
+        }
+    }
+}
 
 /**
  * Compatibility guard for coordinator catalog-stats pruning on `DECIMAL` columns of `add_files`
@@ -52,10 +71,14 @@ import java.util.Optional
  * scale instead of the physical Parquet `DecimalLogicalTypeAnnotation.scale`, which can persist
  * shifted bounds (e.g. `1.2345` for physical `DECIMAL(10, 2)` value `123.45` imported into
  * `DECIMAL(12, 4)`). Before trusting a catalog exclusion of an imported file on a `DECIMAL`
- * predicate, this guard performs a bounded, footer-only tail read:
+ * predicate, this guard performs a bounded, uncached, footer-only tail read:
+ *  - skips footer inspection (zero I/O, conservative retain) whenever filesystem caching is enabled
+ *    ([footerInspectionEnabled] is false, or [CacheFileSystem]/[CacheInputFile] is detected), because
+ *    page-based caches can expand cold tail reads beyond byte caps;
  *  - uses a streaming [BoundedFooterParquetDataSource] over [TrinoInput] (never whole-file
- *    buffering) that enforces both per-file (4 MiB) and per-query cumulative (16 MiB) byte caps
- *    BEFORE every actual read and retry;
+ *    buffering) that enforces both per-file (4 MiB) and query-shared cumulative (16 MiB / 64 files)
+ *    caps atomically BEFORE every actual read and retry, throwing [EOFException] on short/truncated
+ *    tails before slicing;
  *  - validates row-group statistics through [DucklakeStatsExtractor.extractStats] using the
  *    physical decimal scale and required-leaf contradiction checks, so matching rows are never
  *    excluded while genuinely disjoint files still prune;
@@ -68,26 +91,86 @@ internal class DucklakeDecimalStatsGuard(
         private val pathResolver: DucklakePathResolver,
         private val parquetReaderOptions: ParquetReaderOptions,
         private val fileFormatDataSourceStats: FileFormatDataSourceStats,
-        private val maxInspectedFiles: Int = DEFAULT_MAX_INSPECTED_FILES,
-        private val maxInspectedFooterBytes: Long = DEFAULT_MAX_INSPECTED_FOOTER_BYTES,
-        private val maxSingleFooterBytes: Long = MAX_SINGLE_FOOTER_BYTES) {
+        internal val maxInspectedFiles: Int = DEFAULT_MAX_INSPECTED_FILES,
+        internal val maxInspectedFooterBytes: Long = DEFAULT_MAX_INSPECTED_FOOTER_BYTES,
+        private val maxSingleFooterBytes: Long = MAX_SINGLE_FOOTER_BYTES,
+        private val footerInspectionEnabled: Boolean = true) {
+
+    fun newBudget(): SharedBudget = SharedBudget(maxInspectedFiles, maxInspectedFooterBytes)
+
+    fun newSessionForTransaction(
+            transactionManager: DucklakeTransactionManager?,
+            transaction: io.trino.spi.connector.ConnectorTransactionHandle?,
+            connectorSession: ConnectorSession?,
+            tableDataPath: String,
+            decimalColumns: List<DucklakeColumnHandle>,
+            nameMapsByMappingId: Map<Long, Map<Long, String>>): Session {
+        val sharedBudget = transactionManager?.decimalStatsGuardBudget(
+                transaction,
+                connectorSession?.queryId,
+                maxInspectedFiles,
+                maxInspectedFooterBytes)
+                ?: newBudget()
+        return newSession(connectorSession, tableDataPath, decimalColumns, nameMapsByMappingId, sharedBudget)
+    }
 
     fun newSession(
             connectorSession: ConnectorSession?,
             tableDataPath: String,
             decimalColumns: List<DucklakeColumnHandle>,
-            nameMapsByMappingId: Map<Long, Map<Long, String>>): Session =
-        Session(connectorSession, tableDataPath, decimalColumns, nameMapsByMappingId)
+            nameMapsByMappingId: Map<Long, Map<Long, String>>,
+            sharedBudget: SharedBudget = newBudget()): Session =
+        Session(connectorSession, tableDataPath, decimalColumns, nameMapsByMappingId, sharedBudget)
+
+    /**
+     * Thread-safe query/transaction-scoped footer inspection budget shared across all scans in the
+     * same query. Owned by [DucklakeTransactionManager] for the lifetime of the transaction.
+     */
+    internal class SharedBudget(
+            private val maxFiles: Int,
+            private val maxBytes: Long) {
+        private val filesReserved = AtomicInteger(0)
+        private val bytesReserved = AtomicLong(0L)
+
+        fun tryReserveFile(): Boolean {
+            while (true) {
+                val current = filesReserved.get()
+                if (current >= maxFiles) {
+                    return false
+                }
+                if (filesReserved.compareAndSet(current, current + 1)) {
+                    return true
+                }
+            }
+        }
+
+        fun remainingBytes(): Long = (maxBytes - bytesReserved.get()).coerceAtLeast(0L)
+
+        fun reserveBytes(bytes: Long) {
+            if (bytes < 0L) {
+                throw FooterBudgetExceededException("Invalid footer read size: $bytes")
+            }
+            while (true) {
+                val current = bytesReserved.get()
+                if (bytes > maxBytes - current) {
+                    throw FooterBudgetExceededException(
+                            "Cumulative footer read budget exceeded: $current + $bytes > $maxBytes")
+                }
+                if (bytesReserved.compareAndSet(current, current + bytes)) {
+                    return
+                }
+            }
+        }
+    }
 
     internal inner class Session(
             private val connectorSession: ConnectorSession?,
             private val tableDataPath: String,
             private val decimalColumns: List<DucklakeColumnHandle>,
-            private val nameMapsByMappingId: Map<Long, Map<Long, String>>) {
+            private val nameMapsByMappingId: Map<Long, Map<Long, String>>,
+            private val budget: SharedBudget) {
         private var fileSystem: TrinoFileSystem? = null
         private var fileSystemUnavailable = false
-        private var inspectedFiles = 0
-        private val budget = FooterReadBudget(maxInspectedFooterBytes)
         private val verdictsByFileId: MutableMap<Long, Map<Long, Verdict>> = hashMapOf()
 
         fun canSafelyExclude(
@@ -105,19 +188,19 @@ internal class DucklakeDecimalStatsGuard(
         }
 
         private fun inspectFile(file: DucklakeDataFile): Map<Long, Verdict>? {
-            val fsFactory = fileSystemFactory ?: return null
-            val session = connectorSession ?: return null
-            if (fileSystemUnavailable) {
+            if (!footerInspectionEnabled || fileSystemUnavailable) {
                 return null
             }
+            val fsFactory = fileSystemFactory ?: return null
+            val session = connectorSession ?: return null
             if (!DucklakeSessionProperties.FORMAT_PARQUET.equals(file.fileFormat, ignoreCase = true)) {
                 return null
             }
-            if (Thread.currentThread().isInterrupted || inspectedFiles >= maxInspectedFiles) {
+            if (Thread.currentThread().isInterrupted) {
                 return null
             }
             val perFileMaxBytes = minOf(parquetReaderOptions.maxFooterReadSize.toBytes(), maxSingleFooterBytes)
-            val maxAllowedForFile = minOf(perFileMaxBytes, budget.remaining())
+            val maxAllowedForFile = minOf(perFileMaxBytes, budget.remainingBytes())
             if (maxAllowedForFile < POST_SCRIPT_SIZE) {
                 return null
             }
@@ -126,14 +209,20 @@ internal class DucklakeDecimalStatsGuard(
             }
             val mappingId = file.mappingId ?: return null
             val nameMap = nameMapsByMappingId[mappingId] ?: return null
+            if (!budget.tryReserveFile()) {
+                return null
+            }
 
-            inspectedFiles++
             var dataSource: BoundedFooterParquetDataSource? = null
             var resolvedPath = file.path
             try {
                 resolvedPath = pathResolver.resolveFilePath(file.path, file.pathIsRelative, tableDataPath)
                 val fs = fileSystem ?: openFileSystem(fsFactory, session) ?: return null
                 val inputFile = fs.newInputFile(DucklakeReadSupport.toLocation(resolvedPath))
+                if (inputFile is CacheInputFile) {
+                    verdictsByFileId[file.dataFileId] = emptyMap()
+                    return null
+                }
                 val fileSize = if (file.fileSizeBytes > 0L) file.fileSizeBytes else inputFile.length()
                 if (fileSize < MIN_PARQUET_FILE_SIZE) {
                     verdictsByFileId[file.dataFileId] = emptyMap()
@@ -210,7 +299,15 @@ internal class DucklakeDecimalStatsGuard(
 
         private fun openFileSystem(fsFactory: DucklakeFileSystemFactory, session: ConnectorSession): TrinoFileSystem? =
             try {
-                fsFactory.create(session.identity).also { fileSystem = it }
+                val created = fsFactory.create(session.identity)
+                if (created is CacheFileSystem) {
+                    log.debug("Skipping optional decimal footer guard on CacheFileSystem to prevent cache page expansion")
+                    fileSystemUnavailable = true
+                    null
+                }
+                else {
+                    created.also { fileSystem = it }
+                }
             }
             catch (e: AccessDeniedException) {
                 log.debug(e, "Retaining imported decimal files after file system access denied during stats guard")
@@ -264,30 +361,17 @@ internal class DucklakeDecimalStatsGuard(
         }
     }
 
-    private class FooterReadBudget(private val maxBytes: Long) {
-        private var bytesReserved = 0L
-
-        fun remaining(): Long = (maxBytes - bytesReserved).coerceAtLeast(0L)
-
-        fun reserve(bytes: Long) {
-            if (bytes < 0L || bytes > remaining()) {
-                throw FooterBudgetExceededException(
-                        "Cumulative footer read budget exceeded: $bytesReserved + $bytes > $maxBytes")
-            }
-            bytesReserved += bytes
-        }
-    }
-
     /**
-     * Footer-only streaming [ParquetDataSource] over [TrinoInput]. Never buffers the whole file
-     * and enforces both per-file and cumulative read budgets BEFORE every actual read or retry.
+     * Footer-only streaming [ParquetDataSource] over [TrinoInput]. Never buffers the whole file,
+     * enforces both per-file and query-shared cumulative read budgets BEFORE every actual read or
+     * retry, and throws [EOFException] on short/truncated reads before any caller slices the buffer.
      */
-    private class BoundedFooterParquetDataSource(
+    internal class BoundedFooterParquetDataSource(
             private val id: ParquetDataSourceId,
             private val input: TrinoInput,
             private val fileSize: Long,
             private val perFileMaxBytes: Long,
-            private val budget: FooterReadBudget,
+            private val budget: SharedBudget,
             private val stats: FileFormatDataSourceStats) : ParquetDataSource {
         private var fileBytesRead = 0L
         private var readTimeNanos = 0L
@@ -302,13 +386,17 @@ internal class DucklakeDecimalStatsGuard(
             if (length <= 0 || fileSize <= 0L) {
                 throw FooterBudgetExceededException("Invalid tail read length $length for file size $fileSize")
             }
-            val actualLength = minOf(length.toLong(), fileSize)
-            reserveBytes(actualLength)
+            val actualLength = minOf(length.toLong(), fileSize).toInt()
+            reserveBytes(actualLength.toLong())
             val start = System.nanoTime()
-            val slice = input.readTail(actualLength.toInt())
+            val slice = input.readTail(actualLength)
             val elapsed = System.nanoTime() - start
             readTimeNanos += elapsed
             stats.readDataBytesPerSecond(slice.length().toLong(), elapsed)
+            if (slice.length() < actualLength) {
+                throw EOFException(
+                        "Truncated tail read for $id: expected $actualLength bytes, got ${slice.length()}")
+            }
             return slice
         }
 
@@ -323,6 +411,10 @@ internal class DucklakeDecimalStatsGuard(
             val elapsed = System.nanoTime() - start
             readTimeNanos += elapsed
             stats.readDataBytesPerSecond(slice.length().toLong(), elapsed)
+            if (slice.length() < length) {
+                throw EOFException(
+                        "Truncated read for $id at $position: expected $length bytes, got ${slice.length()}")
+            }
             return slice
         }
 
@@ -341,7 +433,7 @@ internal class DucklakeDecimalStatsGuard(
                 throw FooterBudgetExceededException(
                         "Per-file footer read budget exceeded: $fileBytesRead + $bytes > $perFileMaxBytes")
             }
-            budget.reserve(bytes)
+            budget.reserveBytes(bytes)
             fileBytesRead += bytes
         }
     }
@@ -362,6 +454,19 @@ internal class DucklakeDecimalStatsGuard(
         private const val POST_SCRIPT_SIZE: Long = 8L
         private const val MIN_PARQUET_FILE_SIZE: Long = 12L
         private val log: Logger = Logger.get(DucklakeDecimalStatsGuard::class.java)
+
+        fun missingExcludedNameMapIds(
+                candidateFileIds: Set<Long>,
+                matchingFileIds: Set<Long>,
+                minBeginSnapshot: Long,
+                primaryFileById: Map<Long, DucklakeDataFile>,
+                cachedNameMaps: Map<Long, Map<Long, String>>): Set<Long> =
+            candidateFileIds.asSequence()
+                    .filter { it !in matchingFileIds }
+                    .map { primaryFileById.getValue(it) }
+                    .filter { it.beginSnapshot >= minBeginSnapshot }
+                    .mapNotNull { it.mappingId }
+                    .filterTo(linkedSetOf()) { it !in cachedNameMaps }
 
         private fun evaluateLeaf(
                 thriftMetadata: FileMetaData,

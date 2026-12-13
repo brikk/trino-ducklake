@@ -28,25 +28,39 @@ import java.util.concurrent.ConcurrentHashMap
  */
 open class DucklakeTransactionManager @Inject constructor(private val metadataFactory: DucklakeMetadataFactory)
 {
-    private val transactions: MutableMap<DucklakeTransactionHandle, DucklakeMetadata> = ConcurrentHashMap()
+    private val transactions: MutableMap<DucklakeTransactionHandle, TransactionState> = ConcurrentHashMap()
 
     open fun begin(transaction: DucklakeTransactionHandle)
     {
-        transactions[transaction] = metadataFactory.create()
+        transactions[transaction] = TransactionState(metadataFactory.create())
     }
 
     open fun getMetadata(transaction: io.trino.spi.connector.ConnectorTransactionHandle): DucklakeMetadata
     {
         @Suppress("UNCHECKED_CAST")
-        val metadata = (transactions as Map<Any, DucklakeMetadata>)[transaction]
+        val state = (transactions as Map<Any, TransactionState>)[transaction]
             ?: throw IllegalArgumentException("Unknown transaction: $transaction")
-        return metadata
+        return state.metadata
     }
 
     internal fun resolveSnapshotId(
             transaction: io.trino.spi.connector.ConnectorTransactionHandle,
             session: io.trino.spi.connector.ConnectorSession): Long =
         getMetadata(transaction).resolveSnapshotId(session)
+
+    internal fun decimalStatsGuardBudget(
+            transaction: io.trino.spi.connector.ConnectorTransactionHandle?,
+            queryId: String?,
+            maxFiles: Int,
+            maxBytes: Long): DucklakeDecimalStatsGuard.SharedBudget
+    {
+        @Suppress("UNCHECKED_CAST")
+        val state = transaction?.let { (transactions as Map<Any, TransactionState>)[it] }
+                ?: return DucklakeDecimalStatsGuard.SharedBudget(maxFiles, maxBytes)
+        return state.decimalStatsGuardBudget(queryId, maxFiles, maxBytes)
+    }
+
+    internal fun activeTransactionCount(): Int = transactions.size
 
     open fun commit(transaction: DucklakeTransactionHandle)
     {
@@ -59,5 +73,21 @@ open class DucklakeTransactionManager @Inject constructor(private val metadataFa
     }
 
     private fun release(transaction: DucklakeTransactionHandle): DucklakeMetadata =
-        transactions.remove(transaction) ?: throw IllegalArgumentException("Unknown transaction: $transaction")
+        transactions.remove(transaction)?.metadata ?: throw IllegalArgumentException("Unknown transaction: $transaction")
+
+    private class TransactionState(val metadata: DucklakeMetadata) {
+        private val decimalGuardBudgets: MutableMap<String, DucklakeDecimalStatsGuard.SharedBudget> = ConcurrentHashMap()
+
+        fun decimalStatsGuardBudget(
+                queryId: String?,
+                maxFiles: Int,
+                maxBytes: Long): DucklakeDecimalStatsGuard.SharedBudget =
+            decimalGuardBudgets.computeIfAbsent(queryId ?: TRANSACTION_SCOPE_KEY) {
+                DucklakeDecimalStatsGuard.SharedBudget(maxFiles, maxBytes)
+            }
+    }
+
+    private companion object {
+        const val TRANSACTION_SCOPE_KEY: String = ""
+    }
 }

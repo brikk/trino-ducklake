@@ -60,11 +60,14 @@ class DucklakeModule(catalogConfig: Map<String, String>) : Module {
         binder.bind(DucklakePathResolver::class.java).`in`(Scopes.SINGLETON)
         binder.bind(DucklakeFilePathIdentity::class.java).`in`(Scopes.SINGLETON)
 
+        val decimalStatsGuardPolicy = DucklakeDecimalStatsGuardPolicy.fromCatalogConfig(catalogConfig)
+        binder.bind(DucklakeDecimalStatsGuardPolicy::class.java).toInstance(decimalStatsGuardPolicy)
+
         // Always-on split affinity. FileSystemModule's setDefault() binds Noop; when
         // fs.cache.enabled=true the Alluxio module's setBinding() supersedes both. We
         // only install our setBinding() when caching is off — same key shape, so
         // behavior is identical either way.
-        if (!java.lang.Boolean.parseBoolean(catalogConfig.getOrDefault("fs.cache.enabled", "false"))) {
+        if (decimalStatsGuardPolicy.footerInspectionEnabled) {
             newOptionalBinder(binder, SplitAffinityProvider::class.java)
                     .setBinding()
                     .to(DucklakeAlwaysOnSplitAffinityProvider::class.java)

@@ -22,7 +22,10 @@ import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.TrinoInput
 import io.trino.filesystem.TrinoInputFile
 import io.trino.filesystem.TrinoInputStream
+import io.trino.filesystem.cache.CacheFileSystem
+import io.trino.filesystem.cache.DefaultCacheKeyProvider
 import io.trino.filesystem.local.LocalFileSystemFactory
+import io.trino.parquet.ParquetDataSourceId
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.security.AccessDeniedException
@@ -37,6 +40,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.UncheckedIOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -290,6 +294,178 @@ internal class TestDucklakeDecimalStatsGuard {
                 .hasMessageContaining("unexpected connector bug")
     }
 
+    @Test
+    fun truncatedAndShortTailRetainsConservatively(@TempDir tempDir: Path) {
+        val column = DucklakeColumnHandle(1L, "v", createDecimalType(12, 4), true)
+        val predicate = ColumnRangePredicate(1L, "123.4500", "123.4500")
+        val nameMaps = mapOf(10L to mapOf(1L to "v"))
+
+        // File on disk truncated to 3 bytes (shorter than 8-byte post-script / expected tail)
+        // while catalog still reports fileSizeBytes = 1000, footerSize = 100.
+        val truncated3 = tempDir.resolve("truncated_3.parquet")
+        Files.write(truncated3, byteArrayOf('P'.code.toByte(), 'A'.code.toByte(), 'R'.code.toByte()))
+        val truncated20 = tempDir.resolve("truncated_20.parquet")
+        Files.write(truncated20, ByteArray(20))
+        val emptyFile = tempDir.resolve("empty_0.parquet")
+        Files.write(emptyFile, ByteArray(0))
+
+        val fs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val session = newGuard(fs).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+
+        // BoundedFooterParquetDataSource must throw EOFException directly before any slicing.
+        val rawFs = LocalFileSystemFactory(Path.of("/")).create(SESSION)
+        for (path in listOf(truncated3, truncated20, emptyFile)) {
+            DucklakeDecimalStatsGuard.BoundedFooterParquetDataSource(
+                    ParquetDataSourceId(path.toString()),
+                    rawFs.newInputFile(DucklakeReadSupport.toLocation(path.toString())).newInput(),
+                    1000L,
+                    FOUR_MIB,
+                    DucklakeDecimalStatsGuard.SharedBudget(64, SIXTEEN_MIB),
+                    FileFormatDataSourceStats()).use { source ->
+                assertThatThrownBy { source.readTail(108) }
+                        .isInstanceOf(EOFException::class.java)
+                        .hasMessageContaining("Truncated tail read")
+            }
+        }
+
+        // Guard catches EOFException via its existing IOException handler and retains conservatively.
+        assertThat(session.canSafelyExclude(importedDataFile(1L, truncated3, 1000L, 100L), column, predicate))
+                .isFalse()
+        assertThat(session.canSafelyExclude(importedDataFile(2L, truncated20, 1000L, 100L), column, predicate))
+                .isFalse()
+        assertThat(session.canSafelyExclude(importedDataFile(3L, emptyFile, 1000L, 0L), column, predicate))
+                .isFalse()
+    }
+
+    @Test
+    fun cacheEnabledPolicyAndCacheFileSystemSkipGuardIoAndRetainWhileUncachedPrunes(@TempDir tempDir: Path) {
+        assertThat(DucklakeDecimalStatsGuardPolicy.fromCatalogConfig(mapOf("fs.cache.enabled" to "true"))
+                .footerInspectionEnabled).isFalse()
+        assertThat(DucklakeDecimalStatsGuardPolicy.fromCatalogConfig(mapOf("fs.cache.enabled" to " TRUE "))
+                .footerInspectionEnabled).isFalse()
+        assertThat(DucklakeDecimalStatsGuardPolicy.fromCatalogConfig(mapOf("fs.cache.enabled" to "false"))
+                .footerInspectionEnabled).isTrue()
+        assertThat(DucklakeDecimalStatsGuardPolicy.fromCatalogConfig(emptyMap())
+                .footerInspectionEnabled).isTrue()
+
+        val parquetFile = writeDuckdbParquet(
+                tempDir.resolve("cached_guard_test.parquet"),
+                "SELECT CAST(5000.00 AS DECIMAL(10, 2)) AS v UNION ALL SELECT CAST(6000.00 AS DECIMAL(10, 2))")
+        val dataFile = importedDataFile(1L, parquetFile, Files.size(parquetFile), footerLength(parquetFile))
+        val column = DucklakeColumnHandle(1L, "v", createDecimalType(12, 4), true)
+        val predicate = ColumnRangePredicate(1L, "123.4500", "123.4500")
+        val nameMaps = mapOf(10L to mapOf(1L to "v"))
+
+        // 1. Cache-enabled policy: zero filesystem creation, zero I/O, conservatively retains.
+        val policyDisabledFs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val disabledSession = newGuard(policyDisabledFs, footerInspectionEnabled = false)
+                .newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        assertThat(disabledSession.canSafelyExclude(dataFile, column, predicate)).isFalse()
+        assertThat(policyDisabledFs.createCalls.get()).isZero()
+        assertThat(policyDisabledFs.totalBytesRead.get()).isZero()
+        assertThat(policyDisabledFs.newStreamCalls.get()).isZero()
+
+        // 2. Runtime CacheFileSystem defense-in-depth: zero delegate I/O, conservatively retains.
+        val underlyingFs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val cacheFsCtor = CacheFileSystem::class.java.constructors.single { it.parameterCount == 3 }
+        val cacheInterface = cacheFsCtor.parameterTypes[1]
+        val dummyCache = java.lang.reflect.Proxy.newProxyInstance(
+                cacheInterface.classLoader,
+                arrayOf(cacheInterface)) { _, method, _ ->
+            throw AssertionError("cache must never be invoked by optional decimal stats guard: ${method.name}")
+        }
+        val cachingFsFactory = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem =
+                cacheFsCtor.newInstance(
+                        underlyingFs.create(identity),
+                        dummyCache,
+                        DefaultCacheKeyProvider()) as TrinoFileSystem
+        }
+        val cachingSession = newGuard(cachingFsFactory, footerInspectionEnabled = true)
+                .newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        assertThat(cachingSession.canSafelyExclude(dataFile, column, predicate)).isFalse()
+        assertThat(underlyingFs.totalBytesRead.get()).isZero()
+        assertThat(underlyingFs.newStreamCalls.get()).isZero()
+
+        // 3. Uncached control: disjoint imported decimal file still prunes with bounded footer-only I/O.
+        val uncachedFs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val uncachedSession = newGuard(uncachedFs, footerInspectionEnabled = true)
+                .newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        assertThat(uncachedSession.canSafelyExclude(dataFile, column, predicate)).isTrue()
+        assertThat(uncachedFs.newStreamCalls.get()).isZero()
+        assertThat(uncachedFs.totalBytesRead.get()).isLessThanOrEqualTo(footerLength(parquetFile) + 64L)
+    }
+
+    @Test
+    fun sharedTransactionBudgetEnforcedAcrossScansAndCleanedUpOnCommitAndRollback(@TempDir tempDir: Path) {
+        val base = writeDuckdbParquet(
+                tempDir.resolve("tx_base.parquet"),
+                "SELECT CAST(5000.00 AS DECIMAL(10, 2)) AS v UNION ALL SELECT CAST(6000.00 AS DECIMAL(10, 2))")
+        val scan1Files = (1..3).map { idx ->
+            val path = writePaddedFooterParquet(
+                    base, tempDir.resolve("s1_$idx.parquet"), padBytes = 3 * 1024 * 1024 + 512 * 1024)
+            importedDataFile(idx.toLong(), path, Files.size(path), footerLength(path))
+        }
+        val scan2Files = (4..6).map { idx ->
+            val path = writePaddedFooterParquet(
+                    base, tempDir.resolve("s2_$idx.parquet"), padBytes = 3 * 1024 * 1024 + 512 * 1024)
+            importedDataFile(idx.toLong(), path, Files.size(path), footerLength(path))
+        }
+
+        val config = DucklakeConfig().setDataPath(tempDir.toString())
+        val catalog = stubCatalog()
+        val metadataFactory = DucklakeMetadataFactory(
+                catalog,
+                DucklakeTypeConverter(io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER),
+                DucklakeSnapshotResolver(catalog, config),
+                io.airlift.json.JsonCodec.jsonCodec(dev.brikk.ducklake.catalog.DucklakeWriteFragment::class.java),
+                io.airlift.json.JsonCodec.jsonCodec(dev.brikk.ducklake.catalog.DucklakeDeleteFragment::class.java),
+                DucklakePathResolver(catalog, config),
+                config)
+        val transactionManager = DucklakeTransactionManager(metadataFactory)
+
+        val column = DucklakeColumnHandle(1L, "v", createDecimalType(12, 4), true)
+        val predicate = ColumnRangePredicate(1L, "123.4500", "123.4500")
+        val nameMaps = mapOf(10L to mapOf(1L to "v"))
+
+        // Query 1: two scans sharing ONE transaction/query atomic 16 MiB budget.
+        val tx1 = DucklakeTransactionHandle()
+        transactionManager.begin(tx1)
+        assertThat(transactionManager.activeTransactionCount()).isEqualTo(1)
+
+        val fs1 = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val guard1 = newGuard(fs1)
+        val budget1a = transactionManager.decimalStatsGuardBudget(tx1, "query_1", 64, SIXTEEN_MIB)
+        val budget1b = transactionManager.decimalStatsGuardBudget(tx1, "query_1", 64, SIXTEEN_MIB)
+        assertThat(budget1a).isSameAs(budget1b)
+
+        val scan1Session = guard1.newSession(SESSION, tempDir.toString(), listOf(column), nameMaps, budget1a)
+        val scan1Results = scan1Files.map { scan1Session.canSafelyExclude(it, column, predicate) }
+        val scan2Session = guard1.newSession(SESSION, tempDir.toString(), listOf(column), nameMaps, budget1b)
+        val scan2Results = scan2Files.map { scan2Session.canSafelyExclude(it, column, predicate) }
+
+        assertThat(scan1Results).containsExactly(true, true, true)
+        assertThat(scan2Results).containsExactly(true, false, false)
+        assertThat(fs1.totalBytesRead.get()).isLessThanOrEqualTo(SIXTEEN_MIB)
+        assertThat(fs1.newStreamCalls.get()).isZero()
+
+        transactionManager.commit(tx1)
+        assertThat(transactionManager.activeTransactionCount()).isZero()
+
+        // Separate query control: new transaction gets a fresh 16 MiB budget and prunes all 3 scan2 files.
+        val tx2 = DucklakeTransactionHandle()
+        transactionManager.begin(tx2)
+        val fs2 = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val budget2 = transactionManager.decimalStatsGuardBudget(tx2, "query_2", 64, SIXTEEN_MIB)
+        val freshSession = newGuard(fs2).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps, budget2)
+        assertThat(scan2Files.map { freshSession.canSafelyExclude(it, column, predicate) })
+                .containsExactly(true, true, true)
+        assertThat(fs2.totalBytesRead.get()).isLessThanOrEqualTo(SIXTEEN_MIB)
+
+        transactionManager.rollback(tx2)
+        assertThat(transactionManager.activeTransactionCount()).isZero()
+    }
+
     private fun stubCatalog(): DucklakeCatalog =
         java.lang.reflect.Proxy.newProxyInstance(
                 DucklakeCatalog::class.java.classLoader,
@@ -303,13 +479,16 @@ internal class TestDucklakeDecimalStatsGuard {
             }
         } as DucklakeCatalog
 
-    private fun newGuard(fsFactory: DucklakeFileSystemFactory): DucklakeDecimalStatsGuard {
+    private fun newGuard(
+            fsFactory: DucklakeFileSystemFactory,
+            footerInspectionEnabled: Boolean = true): DucklakeDecimalStatsGuard {
         val config = DucklakeConfig().setDataPath("/tmp")
         return DucklakeDecimalStatsGuard(
                 fsFactory,
                 DucklakePathResolver(stubCatalog(), config),
                 ParquetReaderConfig().toParquetReaderOptions(),
-                FileFormatDataSourceStats())
+                FileFormatDataSourceStats(),
+                footerInspectionEnabled = footerInspectionEnabled)
     }
 
     private fun importedDataFile(id: Long, path: Path, fileSize: Long, footerSize: Long): DucklakeDataFile =
@@ -381,10 +560,12 @@ internal class TestDucklakeDecimalStatsGuard {
 
     private class InstrumentedFileSystemFactory(
             private val delegate: LocalFileSystemFactory) : DucklakeFileSystemFactory {
+        val createCalls = AtomicInteger()
         val totalBytesRead = AtomicLong()
         val newStreamCalls = AtomicInteger()
 
         override fun create(identity: ConnectorIdentity): TrinoFileSystem {
+            createCalls.incrementAndGet()
             val fs = delegate.create(identity)
             return object : TrinoFileSystem by fs {
                 override fun newInputFile(location: Location): TrinoInputFile = wrap(fs.newInputFile(location))

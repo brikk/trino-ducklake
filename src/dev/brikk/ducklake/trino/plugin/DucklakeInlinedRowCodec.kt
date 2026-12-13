@@ -33,8 +33,6 @@ internal sealed class DucklakeInlinedRowCodec {
             endSnapshot: Long,
             columnIds: List<Long>): List<DucklakeInlinedChangeRow>
 
-    abstract fun convert(value: Any?, type: Type): Any?
-
     /** Converts raw inlined rows of [split] to Trino-native values of [realColumns]. */
     abstract fun convertRows(
             split: DucklakeInlinedSplit,
@@ -49,8 +47,6 @@ internal sealed class DucklakeInlinedRowCodec {
         override fun changesBetween(tableId: Long, schemaVersion: Long, startSnapshot: Long, endSnapshot: Long, columnIds: List<Long>) =
             catalog.getInlinedChangesBetweenDecoded(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
 
-        override fun convert(value: Any?, type: Type): Any? = DucklakeDecodedValueConverter.convert(value, type)
-
         // The opt-in catalog tier already validates and projects to the TARGET stable-ID
         // schema, including initial defaults and decoded nested/temporal values. Reapplying
         // the legacy source-era name/default adapter would project the same evolution twice.
@@ -59,7 +55,9 @@ internal sealed class DucklakeInlinedRowCodec {
                 realColumns: List<DucklakeColumnHandle>,
                 realTypes: List<Type>,
                 rawRows: List<List<Any?>>): List<List<Any?>> =
-            rawRows.map { row -> row.mapIndexed { i, value -> convert(value, realTypes[i]) } }
+            rawRows.map { row ->
+                row.mapIndexed { i, value -> DucklakeDecodedValueConverter.convert(value, realTypes[i]) }
+            }
     }
 
     private class Jdbc(private val catalog: DucklakeCatalog, private val columnTrees: DucklakeColumnTreeCache) : DucklakeInlinedRowCodec() {
@@ -68,8 +66,6 @@ internal sealed class DucklakeInlinedRowCodec {
 
         override fun changesBetween(tableId: Long, schemaVersion: Long, startSnapshot: Long, endSnapshot: Long, columnIds: List<Long>) =
             catalog.getInlinedChangesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
-
-        override fun convert(value: Any?, type: Type): Any? = DucklakeInlinedValueConverter.convertJdbcValue(value, type)
 
         /**
          * Identity-mapped nested text parsing, and era-default substitution: rows inlined under an

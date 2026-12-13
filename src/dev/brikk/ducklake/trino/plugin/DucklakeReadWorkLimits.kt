@@ -16,6 +16,9 @@ import io.trino.spi.TrinoException
 
 /** Consumer work bounds, NOT a claim that the library's legacy list APIs are SQL-paged. */
 internal class DucklakeReadWorkLimits(private val config: DucklakeConfig) {
+    internal val maxFiles: Int
+        get() = config.getReadMaxFiles()
+
     fun files(files: List<DucklakeDataFile>) {
         if (!config.isEnableFinal11Reads()) return
         descriptors(files.size.toLong())

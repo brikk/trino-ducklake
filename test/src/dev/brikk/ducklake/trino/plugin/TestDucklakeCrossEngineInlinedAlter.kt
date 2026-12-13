@@ -142,4 +142,98 @@ class TestDucklakeCrossEngineInlinedAlter : AbstractDucklakeCrossEngineTest() {
             tryDropTable(trino)
         }
     }
+
+    @Test
+    @Throws(Exception::class)
+    fun changeFeedDropAndReaddInlinedStructFieldMapsByEraIdentityAndRetainsSibling() {
+        val bare = "inl_cf_struct_readd"
+        val trino = "test_schema.$bare"
+        try {
+            computeActual("CREATE TABLE $trino (id INTEGER, s ROW(x VARCHAR, y VARCHAR))")
+            val sInsert1: Long
+            val sDelete: Long
+            val sUpdate: Long
+            createDuckdbConnection().use { conn: Connection ->
+                conn.createStatement().use { stmt ->
+                    stmt.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 100, " +
+                            "schema => 'test_schema', table_name => '$bare')")
+                    stmt.execute("INSERT INTO ducklake_db.test_schema.$bare VALUES " +
+                            "(1, {'x': 'old-secret-1', 'y': 'keep-1'}), " +
+                            "(2, {'x': 'old-secret-2', 'y': 'keep-2'}), " +
+                            "(4, {'x': 'old-secret-4', 'y': 'keep-4'})")
+                    sInsert1 = currentSnapshot()
+                    stmt.execute("ALTER TABLE ducklake_db.test_schema.$bare DROP COLUMN s.x")
+                    stmt.execute("ALTER TABLE ducklake_db.test_schema.$bare ADD COLUMN s.x VARCHAR")
+                    stmt.execute("DELETE FROM ducklake_db.test_schema.$bare WHERE id = 2")
+                    sDelete = currentSnapshot()
+                    stmt.execute("UPDATE ducklake_db.test_schema.$bare SET s = {'y': 'keep-4-upd', 'x': 'new-x-4'} WHERE id = 4")
+                    sUpdate = currentSnapshot()
+                    stmt.execute("INSERT INTO ducklake_db.test_schema.$bare VALUES " +
+                            "(3, {'y': 'keep-3', 'x': 'new-x-3'})")
+                }
+            }
+            val sEnd = currentSnapshot()
+            assertRowsStayedInlined(bare, 3L)
+
+            // Ordinary scan: old inlined row 1 projects NULL for new s.x and retains sibling s.y;
+            // new-era rows 3 and 4 project their new s.x and s.y values.
+            assertThat(rows("SELECT id, s.x, s.y FROM $trino ORDER BY id").map { it.fields })
+                    .containsExactly(
+                            listOf(1, null, "keep-1"),
+                            listOf(3, "new-x-3", "keep-3"),
+                            listOf(4, "new-x-4", "keep-4-upd"))
+
+            // CDC feeds preserve each inlined row's source schemaVersion and apply era-aware identity mapping:
+            // old inlined s.x never populates re-added s.x, while retained sibling s.y survives across all 3 feeds
+            // (including same-snapshot update_preimage from the old era and update_postimage from the new era).
+            assertThat(rows(
+                    "SELECT id, s.x, s.y FROM TABLE(ducklake.system.table_insertions('test_schema', '$bare', $sInsert1, $sEnd)) ORDER BY snapshot_id, id")
+                    .map { it.fields })
+                    .containsExactly(
+                            listOf(1, null, "keep-1"),
+                            listOf(2, null, "keep-2"),
+                            listOf(4, null, "keep-4"),
+                            listOf(4, "new-x-4", "keep-4-upd"),
+                            listOf(3, "new-x-3", "keep-3"))
+
+            for (range in listOf("$sInsert1, $sEnd", "$sDelete, $sDelete")) {
+                val expected = if (range == "$sDelete, $sDelete") {
+                    listOf(listOf(2, null, "keep-2"))
+                }
+                else {
+                    listOf(
+                            listOf(2, null, "keep-2"),
+                            listOf(4, null, "keep-4"))
+                }
+                assertThat(rows(
+                        "SELECT id, s.x, s.y FROM TABLE(ducklake.system.table_deletions('test_schema', '$bare', $range)) ORDER BY id")
+                        .map { it.fields })
+                        .containsExactlyElementsOf(expected)
+            }
+
+            assertThat(rows(
+                    "SELECT change_type, id, s.x, s.y FROM TABLE(ducklake.system.table_changes('test_schema', '$bare', $sUpdate, $sUpdate)) " +
+                            "ORDER BY change_type, id")
+                    .map { it.fields })
+                    .containsExactly(
+                            listOf("update_postimage", 4, "new-x-4", "keep-4-upd"),
+                            listOf("update_preimage", 4, null, "keep-4"))
+
+            assertThat(rows(
+                    "SELECT change_type, id, s.x, s.y FROM TABLE(ducklake.system.table_changes('test_schema', '$bare', $sInsert1, $sEnd)) " +
+                            "ORDER BY change_type, id")
+                    .map { it.fields })
+                    .containsExactly(
+                            listOf("delete", 2, null, "keep-2"),
+                            listOf("insert", 1, null, "keep-1"),
+                            listOf("insert", 2, null, "keep-2"),
+                            listOf("insert", 3, "new-x-3", "keep-3"),
+                            listOf("insert", 4, null, "keep-4"),
+                            listOf("update_postimage", 4, "new-x-4", "keep-4-upd"),
+                            listOf("update_preimage", 4, null, "keep-4"))
+        }
+        finally {
+            tryDropTable(trino)
+        }
+    }
 }

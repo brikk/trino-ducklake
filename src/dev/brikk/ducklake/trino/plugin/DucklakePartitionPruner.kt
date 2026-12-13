@@ -46,7 +46,8 @@ internal class DucklakePartitionPruner(
             val files: List<DucklakeDataFile>,
             val activeSpecs: List<DucklakePartitionSpec>? = null,
             val filePartitionValues: Map<Long, List<DucklakeFilePartitionValue>>? = null,
-            val lookedUpFileIds: Set<Long> = emptySet())
+            val lookedUpFileIds: Set<Long> = emptySet(),
+            val specsById: Map<Long, DucklakePartitionSpec> = emptyMap())
 
     private data class PartitionKeyMapping(val keyIndex: Int, val transform: DucklakePartitionTransform)
 
@@ -93,6 +94,7 @@ internal class DucklakePartitionPruner(
 
         val storedColumns: Map<Long, DucklakeColumn> = storedColumnsProvider()
 
+        val specsById: Map<Long, DucklakePartitionSpec> = specs.associateBy { it.partitionId }
         val partKeysBySpecId: Map<Long, Map<Long, List<PartitionKeyMapping>>> = specs.associate { spec ->
             spec.partitionId to partitionKeysByColumn(spec)
         }
@@ -171,13 +173,13 @@ internal class DucklakePartitionPruner(
 
             if (candidateFileIds.isEmpty()) {
                 log.debug("Pruned all data files by partition values for table %s", tableHandle.tableName)
-                return PartitionPruneResult(listOf(), activeSpecs, filePartValues, candidateFileIdsForLookup)
+                return PartitionPruneResult(listOf(), activeSpecs, filePartValues, candidateFileIdsForLookup, specsById)
             }
         }
 
         val result: List<DucklakeDataFile> = dataFiles.filter { it.dataFileId in candidateFileIds }
         log.debug("Partition pruning: %d -> %d files for table %s", dataFiles.size, result.size, tableHandle.tableName)
-        return PartitionPruneResult(result, activeSpecs, filePartValues, candidateFileIdsForLookup)
+        return PartitionPruneResult(result, activeSpecs, filePartValues, candidateFileIdsForLookup, specsById)
     }
 
     /**

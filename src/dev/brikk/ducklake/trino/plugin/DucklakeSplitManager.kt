@@ -24,6 +24,7 @@ import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
+import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeTable
 import io.trino.filesystem.cache.SplitAffinityProvider
@@ -238,19 +239,35 @@ class DucklakeSplitManager private constructor(
             return listOf()
         }
 
-        // Pre-fetch partition spec + file partition values for the splits we're about
-        // to build. The page source uses these to constant-fill partition columns
-        // when the parquet body is missing them (hive-style external file imports).
-        val specsForProjection: List<DucklakePartitionSpec> = partitionPruneResult.activeSpecs
-                ?: planningReads.loadActivePartitionSpecs(tableHandle, accounting)
-        val activeSpec: Optional<DucklakePartitionSpec> = if (specsForProjection.isEmpty())
-            Optional.empty()
-        else
-            Optional.of(specsForProjection.last())
-        val partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>> = if (activeSpec.isPresent) {
-            val projectionFiles = prunedFiles.filter {
-                it.partitionId == null || it.partitionId == activeSpec.get().partitionId
+        // Pre-fetch partition specs (both active and retired specs referenced by surviving files)
+        // plus file partition values for identity-partitioned splits. The page source uses these to
+        // constant-fill partition columns when the parquet body omits them (hive-style imports or
+        // files written under retired specs).
+        val neededPartitionIds: List<Long> = prunedFiles.mapNotNull { it.partitionId }.distinct()
+        val hasNullPartitionId: Boolean = prunedFiles.any { it.partitionId == null }
+        val specsById: MutableMap<Long, DucklakePartitionSpec> = LinkedHashMap(partitionPruneResult.specsById)
+        var loadedActiveSpecs: List<DucklakePartitionSpec>? = partitionPruneResult.activeSpecs
+        if (hasNullPartitionId || (!planningReads.supportsByIdPartitionSpecs() && neededPartitionIds.any { it !in specsById })) {
+            val activeSpecs = loadedActiveSpecs ?: planningReads.loadActivePartitionSpecs(tableHandle, accounting)
+            loadedActiveSpecs = activeSpecs
+            for (spec in activeSpecs) {
+                specsById.putIfAbsent(spec.partitionId, spec)
             }
+        }
+        val missingPartitionIds: List<Long> = neededPartitionIds.filter { it !in specsById }
+        if (missingPartitionIds.isNotEmpty() && planningReads.supportsByIdPartitionSpecs()) {
+            for (spec in planningReads.loadPartitionSpecsByIds(tableHandle, missingPartitionIds, accounting)) {
+                specsById[spec.partitionId] = spec
+            }
+        }
+        val fallbackActiveSpec: Optional<DucklakePartitionSpec> =
+                if (hasNullPartitionId) Optional.ofNullable(loadedActiveSpecs?.lastOrNull())
+                else Optional.empty()
+        val projectionFiles: List<DucklakeDataFile> = prunedFiles.filter { file ->
+            val spec = file.partitionId?.let { specsById[it] } ?: fallbackActiveSpec.orElse(null)
+            spec != null && spec.fields.any { it.transform == DucklakePartitionTransform.IDENTITY }
+        }
+        val partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>> = if (projectionFiles.isNotEmpty()) {
             val neededFileIds = projectionFiles.map { it.dataFileId }.toSet()
             val alreadyLoaded = partitionPruneResult.filePartitionValues
             if (alreadyLoaded != null && partitionPruneResult.lookedUpFileIds.containsAll(neededFileIds)) {
@@ -292,7 +309,10 @@ class DucklakeSplitManager private constructor(
         val groupedFiles: Map<Long, List<DucklakeDataFile>> = prunedFiles.groupBy { it.dataFileId }
         return groupedFiles.values
                 .map { group ->
-                    createMergedSplit(group, tableDataPath, fileStatisticsDomain, activeSpec, partitionValuesByFile,
+                    val primary = group.first()
+                    val fileSpec: Optional<DucklakePartitionSpec> =
+                            primary.partitionId?.let { Optional.ofNullable(specsById[it]) } ?: fallbackActiveSpec
+                    createMergedSplit(group, tableDataPath, fileStatisticsDomain, fileSpec, partitionValuesByFile,
                             nameMapsByMappingId, partitionNameMapsByMappingId, inlinedDeletesByFileId,
                             tableHandle.snapshotId, storedColumnsForHive)
                 }

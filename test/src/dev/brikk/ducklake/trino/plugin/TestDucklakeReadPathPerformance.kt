@@ -168,7 +168,7 @@ class TestDucklakeReadPathPerformance {
             file = DucklakeDataFile(1, 1, 2, null, 0, path.toString(), false, "parquet", 1_000_000,
                     fs.newInputFile(path).length(), footer, 0, null, null, null, null, null, null, partialMax = 4)
             val deletion = DucklakeChangeFeedDeletion(5, 2, file.path, false, "parquet", footer, file.fileSizeBytes,
-                    0, file.recordCount, false, deletePath.toString(), false, "puffin", 0, null, null, null, null, null, null)
+                    0, file.recordCount, false, deletePath.toString(), false, "puffin", 0, null, null, null, null, null, null, file.dataFileId)
             val catalog = Proxy.newProxyInstance(DucklakeCatalog::class.java.classLoader, arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
                 when (method.name) {
                     "readSession" -> (args[0] as Supplier<*>).get()

@@ -16,6 +16,7 @@ package dev.brikk.ducklake.trino.plugin
 import dev.brikk.ducklake.catalog.DucklakeFileColumnStats
 import io.trino.parquet.GroupField
 import io.trino.parquet.PrimitiveField
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.spi.TrinoException
 import io.trino.spi.block.ArrayBlockBuilder
@@ -352,9 +353,13 @@ class TestDucklakeParquetPromotedCoercion {
 
         // Signed INT32 -> BIGINT needs no coercion (trino-parquet widens natively).
         assertThat(DucklakeParquetPromotedCoercion.primitiveCoercion(BIGINT, signedInt32Leaf)).isNull()
-        // Too-narrow decimal target must return null so ColumnReaderFactory fails loudly rather than overflow.
-        assertThat(DucklakeParquetPromotedCoercion.primitiveCoercion(dec20Scale2, uint64Leaf)).isNull()
-        assertThat(DucklakeParquetPromotedCoercion.primitiveCoercion(DecimalType.createDecimalType(18, 0), uint64Leaf)).isNull()
+        // Too-narrow decimal targets must fail explicitly with NOT_SUPPORTED rather than return null.
+        for (narrow in listOf(dec20Scale2, DecimalType.createDecimalType(18, 0))) {
+            assertThatThrownBy { DucklakeParquetPromotedCoercion.primitiveCoercion(narrow, uint64Leaf) }
+                    .isInstanceOfSatisfying(TrinoException::class.java) {
+                        assertThat(it.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                    }
+        }
 
         // UINT32 -> BIGINT across signed boundary and NULLs.
         val u32ToBigint = DucklakeParquetPromotedCoercion.primitiveCoercion(BIGINT, uint32Leaf)!!

@@ -61,6 +61,29 @@ class DucklakeAddFilesTypeChecker private constructor() {
                     "expected ${describe(target)}, found ${describe(source)}")
         }
 
+        /**
+         * Validates that a `DECIMAL(p, s)` [target] has enough integer digits (`p - s`) to
+         * losslessly hold every value of an unsigned Parquet integer leaf requiring
+         * [requiredIntegerDigits] digits (e.g. 20 for `UINT64`, 10 for `UINT32`).
+         *
+         * @throws DucklakeAddFilesException when [target] is too narrow for the unsigned range.
+         */
+        fun checkUnsignedDecimalCompatible(
+                target: DecimalType,
+                requiredIntegerDigits: Int,
+                columnPath: String,
+                fileName: String,
+                tableName: String) {
+            val availableIntegerDigits = target.precision - target.scale
+            if (availableIntegerDigits >= requiredIntegerDigits) {
+                return
+            }
+            throw DucklakeAddFilesException(
+                    "Failed to map column \"$columnPath\" from file \"$fileName\" to table \"$tableName\": " +
+                            "target ${describe(target)} has $availableIntegerDigits integer digits, " +
+                            "but unsigned Parquet integer requires at least $requiredIntegerDigits")
+        }
+
         private fun isCompatible(target: Type, source: Type): Boolean {
             if (target == source) {
                 return true
@@ -92,8 +115,8 @@ class DucklakeAddFilesTypeChecker private constructor() {
                 return source.precision <= target.precision
             }
             if (target is DecimalType && source is DecimalType) {
-                return source.precision <= target.precision
-                        && source.scale <= target.scale
+                return source.scale <= target.scale
+                        && (source.precision - source.scale) <= (target.precision - target.scale)
             }
             if (target is VarcharType && source is VarcharType) {
                 // Trino VARCHAR(N) — unbounded target accepts any bounded source.

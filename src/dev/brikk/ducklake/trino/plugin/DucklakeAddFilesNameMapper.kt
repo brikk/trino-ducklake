@@ -227,8 +227,16 @@ internal class DucklakeAddFilesNameMapper(
                         parquetName, fileName, targetType.displayName
                 ))
             }
-            val source: Type = parquetPrimitiveToTrino(parquetField.asPrimitiveType(), parquetName)
-            DucklakeAddFilesTypeChecker.checkCompatible(targetType, source, parquetName, fileName, tableName)
+            val primitive = parquetField.asPrimitiveType()
+            val source: Type = parquetPrimitiveToTrino(primitive, parquetName)
+            val requiredUnsignedDigits = DucklakeParquetPromotedCoercion.unsignedDecimalMinIntegerDigits(primitive)
+            if (targetType is DecimalType && requiredUnsignedDigits != null) {
+                DucklakeAddFilesTypeChecker.checkUnsignedDecimalCompatible(
+                        targetType, requiredUnsignedDigits, parquetName, fileName, tableName)
+            }
+            else {
+                DucklakeAddFilesTypeChecker.checkCompatible(targetType, source, parquetName, fileName, tableName)
+            }
             // Record one leaf stats target per matched parquet primitive. Upstream's
             // MapColumnStats keys these by the catalog field_id (target.columnId()),
             // not by parquet path; DucklakeStatsExtractor decodes min/max bytes using

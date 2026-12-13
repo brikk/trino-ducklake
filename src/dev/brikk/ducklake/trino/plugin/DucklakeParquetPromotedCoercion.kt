@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.spi.TrinoException
 import io.trino.spi.block.ArrayBlockBuilder
@@ -32,9 +33,11 @@ import io.trino.spi.type.LongTimestampWithTimeZone
 import io.trino.spi.type.MapType
 import io.trino.spi.type.RealType.REAL
 import io.trino.spi.type.RowType
+import io.trino.spi.type.SmallintType.SMALLINT
 import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
+import io.trino.spi.type.TinyintType.TINYINT
 import io.trino.spi.type.Type
 import io.trino.spi.type.TypeUtils.readNativeValue
 import io.trino.spi.type.TypeUtils.writeNativeValue
@@ -87,16 +90,42 @@ internal object DucklakeParquetPromotedCoercion {
     private const val UINT64_MAX_DIGITS = 20
 
     /**
+     * Minimum decimal integer digits (`precision - scale`) required to represent every value of an
+     * unsigned Parquet integer leaf losslessly, or `null` when [physicalType] is not a supported
+     * unsigned integer leaf (`INT32` 8/16/32-bit or `INT64` 64-bit).
+     */
+    internal fun unsignedDecimalMinIntegerDigits(physicalType: PrimitiveType): Int? {
+        val intAnnotation = physicalType.logicalTypeAnnotation as? IntLogicalTypeAnnotation ?: return null
+        if (intAnnotation.isSigned) {
+            return null
+        }
+        return when (physicalType.primitiveTypeName) {
+            PrimitiveTypeName.INT32 -> when (intAnnotation.bitWidth) {
+                8 -> UINT8_MAX_DIGITS
+                16 -> UINT16_MAX_DIGITS
+                32 -> UINT32_MAX_DIGITS
+                else -> null
+            }
+            PrimitiveTypeName.INT64 -> if (intAnnotation.bitWidth == 64) UINT64_MAX_DIGITS else null
+            else -> null
+        }
+    }
+
+    /**
      * Returns a [DucklakeBlockCoercion] when [physicalType] requires reader-side coercion to
      * materialize [targetType], or `null` when `trino-parquet` reads the pair natively (or when
      * the mismatch is not a supported conversion and should fail in `ColumnReaderFactory`).
+     *
+     * Throws `NOT_SUPPORTED` explicitly when an unsigned Parquet integer targets a signed integer
+     * or `DECIMAL` type too narrow to hold its full unsigned range, preventing silent fallback to
+     * `trino-parquet`'s signed decoders (such as `INT32 -> short DECIMAL`).
      */
     fun primitiveCoercion(targetType: Type, physicalType: PrimitiveType): DucklakeBlockCoercion? {
         val primitiveName = physicalType.primitiveTypeName
         val annotation = physicalType.logicalTypeAnnotation
         return when (targetType) {
-            BIGINT -> unsignedIntToBigintCoercion(primitiveName, annotation)
-            is DecimalType -> unsignedIntToDecimalCoercion(targetType, primitiveName, annotation)
+            TINYINT, SMALLINT, INTEGER, BIGINT -> integerTargetCoercion(targetType, physicalType)
+            is DecimalType -> unsignedIntToDecimalCoercion(targetType, physicalType)
             REAL -> integerToFloatingCoercion(REAL, primitiveName, annotation)
             DOUBLE -> integerToFloatingCoercion(DOUBLE, primitiveName, annotation)
             is TimestampType -> dateToTimestampCoercion(targetType, primitiveName, annotation)
@@ -124,52 +153,54 @@ internal object DucklakeParquetPromotedCoercion {
             valueCoercion: DucklakeBlockCoercion?): DucklakeBlockCoercion =
         MapCoercion(readType, targetType, keyCoercion, valueCoercion)
 
-    private fun unsignedIntToBigintCoercion(
-            primitiveName: PrimitiveTypeName,
-            annotation: org.apache.parquet.schema.LogicalTypeAnnotation?): DucklakeBlockCoercion? {
-        if (primitiveName != PrimitiveTypeName.INT32) {
-            return null
-        }
-        val intAnnotation = annotation as? IntLogicalTypeAnnotation ?: return null
+    private fun integerTargetCoercion(targetType: Type, physicalType: PrimitiveType): DucklakeBlockCoercion? {
+        val intAnnotation = physicalType.logicalTypeAnnotation as? IntLogicalTypeAnnotation ?: return null
         if (intAnnotation.isSigned) {
             return null
         }
-        return UnsignedInt32ToBigint(intAnnotation.bitWidth)
+        val bitWidth = intAnnotation.bitWidth
+        if (physicalType.primitiveTypeName == PrimitiveTypeName.INT32) {
+            return when {
+                targetType == BIGINT && bitWidth in setOf(8, 16, 32) -> UnsignedInt32ToBigint(bitWidth)
+                targetType == INTEGER && bitWidth in setOf(8, 16) -> null
+                targetType == SMALLINT && bitWidth == 8 -> null
+                else -> throw unsupportedUnsignedTarget(physicalType, targetType, null)
+            }
+        }
+        throw unsupportedUnsignedTarget(physicalType, targetType, null)
     }
 
     private fun unsignedIntToDecimalCoercion(
             targetType: DecimalType,
-            primitiveName: PrimitiveTypeName,
-            annotation: org.apache.parquet.schema.LogicalTypeAnnotation?): DucklakeBlockCoercion? {
-        val intAnnotation = annotation as? IntLogicalTypeAnnotation ?: return null
+            physicalType: PrimitiveType): DucklakeBlockCoercion? {
+        val intAnnotation = physicalType.logicalTypeAnnotation as? IntLogicalTypeAnnotation ?: return null
         if (intAnnotation.isSigned) {
             return null
         }
+        val requiredDigits = unsignedDecimalMinIntegerDigits(physicalType)
         val integerDigits = targetType.precision - targetType.scale
-        return when (primitiveName) {
-            PrimitiveTypeName.INT32 ->
-                if (integerDigits >= maxUnsignedDigits(intAnnotation.bitWidth)) {
-                    UnsignedInt32ToDecimal(intAnnotation.bitWidth, targetType)
-                }
-                else {
-                    null
-                }
-            PrimitiveTypeName.INT64 ->
-                if (intAnnotation.bitWidth == 64 && integerDigits >= UINT64_MAX_DIGITS) {
-                    UnsignedInt64ToDecimal(targetType)
-                }
-                else {
-                    null
-                }
-            else -> null
+        if (requiredDigits == null || integerDigits < requiredDigits) {
+            throw unsupportedUnsignedTarget(physicalType, targetType, requiredDigits)
+        }
+        return when (physicalType.primitiveTypeName) {
+            PrimitiveTypeName.INT32 -> UnsignedInt32ToDecimal(intAnnotation.bitWidth, targetType)
+            else -> UnsignedInt64ToDecimal(targetType)
         }
     }
 
-    private fun maxUnsignedDigits(bitWidth: Int): Int = when (bitWidth) {
-        8 -> UINT8_MAX_DIGITS
-        16 -> UINT16_MAX_DIGITS
-        32 -> UINT32_MAX_DIGITS
-        else -> UINT64_MAX_DIGITS
+    private fun unsupportedUnsignedTarget(
+            physicalType: PrimitiveType,
+            targetType: Type,
+            requiredDigits: Int?): TrinoException {
+        val detail = if (requiredDigits != null && targetType is DecimalType) {
+            "target has ${targetType.precision - targetType.scale} integer digits, requires at least $requiredDigits"
+        }
+        else {
+            "target type cannot represent full unsigned range"
+        }
+        return TrinoException(
+                NOT_SUPPORTED,
+                "Cannot read unsigned Parquet column '${physicalType.name}' ($physicalType) as $targetType: $detail")
     }
 
     private fun integerToFloatingCoercion(

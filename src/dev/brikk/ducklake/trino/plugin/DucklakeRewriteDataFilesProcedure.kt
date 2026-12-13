@@ -23,6 +23,8 @@ import dev.brikk.ducklake.catalog.DucklakePartitionField
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.PartialMergedFile
+import dev.brikk.ducklake.trino.plugin.DucklakeRewritePartitionMetadataResolver.CoarsePartitionGroup
+import dev.brikk.ducklake.trino.plugin.DucklakeRewritePartitionMetadataResolver.PartitionGroup
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireArg
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveTable
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.systemProcedure
@@ -206,6 +208,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                     partitionValuesByFile,
                     activeSpecsById,
                     topLevelColumns,
+                    columnHandles,
                     maxCompactedFiles)
             val groups: Map<PartitionGroup, List<DucklakeSplit>> = selection.groups
             if (groups.isEmpty()) {
@@ -235,6 +238,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                     tableDataPath,
                     candidatesByPath,
                     allCatalogColumns,
+                    topLevelColumns.associateBy { it.columnId },
+                    activeSpecsById,
                     columnHandles,
                     columnTypes,
                     selection)
@@ -246,7 +251,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         val sourceIds = mutableSetOf<Long>()
         for ((group, splits) in plan.selection.groups) {
             outputs += GroupWriter(fileSystem, plan.tableDataPath, plan.tableHandle, plan.columnHandles,
-                    plan.allCatalogColumns, plan.columnTypes, reclaimSourcesImmediately, targetSize, group)
+                    plan.allCatalogColumns, plan.topLevelById, plan.activeSpecsById, plan.columnTypes,
+                    reclaimSourcesImmediately, targetSize, group)
                     .write(session, pageSourceProvider, splits)
             sourceIds += splits.mapNotNull { plan.candidatesByPath[it.dataFilePath]?.dataFileId }
         }
@@ -277,6 +283,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             val tableDataPath: String,
             val candidatesByPath: Map<String, DucklakeDataFile>,
             val allCatalogColumns: List<DucklakeColumn>,
+            val topLevelById: Map<Long, DucklakeColumn>,
+            val activeSpecsById: Map<Long, DucklakePartitionSpec>,
             val columnHandles: List<DucklakeColumnHandle>,
             val columnTypes: List<Type>,
             val selection: SelectionResult)
@@ -307,13 +315,16 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>>,
             activeSpecsById: Map<Long, DucklakePartitionSpec>,
             topLevelColumns: List<DucklakeColumn>,
+            columnHandles: List<DucklakeColumnHandle>,
             maxFiles: Long): SelectionResult {
         val discoveryBudget = eraDiscoveryBudgetFor(maxFiles)
         val topLevelById: Map<Long, DucklakeColumn> = topLevelColumns.associateBy { it.columnId }
+        val columnHandlesById: Map<Long, DucklakeColumnHandle> = columnHandles.associateBy { it.columnId }
         val coarseGroups: Map<CoarsePartitionGroup, List<DucklakeSplit>> = matchedSplits
-                .groupBy {
-                    coarsePartitionGroupOf(
-                            candidatesByPath[it.dataFilePath], partitionValuesByFile, activeSpecsById, topLevelById)
+                .groupBy { split ->
+                    DucklakeRewritePartitionMetadataResolver.coarsePartitionGroupOf(
+                            split, candidatesByPath[split.dataFilePath], partitionValuesByFile,
+                            activeSpecsById, topLevelById, columnHandlesById)
                 }
                 .filterValues { it.size >= 2 }
         val hasUntrustedCoarse = coarseGroups.keys.any { !it.preservePartitionMetadata && it.sourcePartitionId != null }
@@ -655,22 +666,6 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 (!partial || (f.partialMax == null && f.deleteFilePath == null && f.dataFileId !in filesWithInlinedDeletes))
         }
 
-    /** Coarse partition group computed purely from already-loaded current catalog metadata. */
-    private fun coarsePartitionGroupOf(
-            file: DucklakeDataFile?,
-            partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>>,
-            activeSpecsById: Map<Long, DucklakePartitionSpec>,
-            topLevelById: Map<Long, DucklakeColumn>): CoarsePartitionGroup {
-        if (file == null) {
-            return CoarsePartitionGroup(null, emptyMap(), preservePartitionMetadata = false)
-        }
-        val values: Map<Int, String?> = partitionValuesByFile[file.dataFileId]
-                ?.associate { it.partitionKeyIndex to it.partitionValue }
-                ?: emptyMap()
-        val preserve = canPreservePartitionMetadata(file, values, activeSpecsById, topLevelById)
-        return CoarsePartitionGroup(file.partitionId, values, preserve)
-    }
-
     private data class ResolvedEra(
             val eraKey: DucklakeRewriteDiscoveryCursors.SourceEraKey,
             val endSnapshot: Long?)
@@ -846,36 +841,6 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         throw TrinoException(NOT_SUPPORTED, message)
     }
 
-    /**
-     * True iff [file]'s stored `(partitionId, values)` remain exact for the active spec under every
-     * referenced column's current catalog version. A file written before any partition column's
-     * current version began (type promotion, rename, etc.) or under a retired spec must not copy
-     * its old partition strings onto a freshly committed output file whose `begin_snapshot` is
-     * newer than the column version — doing so would let pruning trust stale text (such as FLOAT
-     * `"0.1"`) under the current type (DOUBLE `0.10000000149011612`). [ParquetFileWriter] writes
-     * every table column into the Parquet body with fresh stats, so omitting partition metadata on
-     * those outputs preserves all values and stats pruning without weakening residuals.
-     */
-    private fun canPreservePartitionMetadata(
-            file: DucklakeDataFile,
-            values: Map<Int, String?>,
-            activeSpecsById: Map<Long, DucklakePartitionSpec>,
-            topLevelById: Map<Long, DucklakeColumn>): Boolean {
-        val partitionId = file.partitionId ?: return false
-        val spec = activeSpecsById[partitionId] ?: return false
-        if (spec.fields.isEmpty()) {
-            return false
-        }
-        val expectedKeys = spec.fields.mapTo(mutableSetOf()) { it.partitionKeyIndex }
-        if (values.keys != expectedKeys) {
-            return false
-        }
-        return spec.fields.all { field ->
-            val column = topLevelById[field.columnId] ?: return@all false
-            file.beginSnapshot >= column.beginSnapshot
-        }
-    }
-
     private fun commitRewrite(
             tableId: Long,
             sourceIds: Set<Long>,
@@ -930,27 +895,6 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         pageSourceProvider.createPageSource(
                 null, session, split, tableHandle, Optional.empty(), columns, DynamicFilter.EMPTY)
 
-    private data class CoarsePartitionGroup(
-            val sourcePartitionId: Long?,
-            val sourcePartitionValues: Map<Int, String?>,
-            val preservePartitionMetadata: Boolean)
-
-    /**
-     * Identity of a compaction group: the source files' `partition_id` + stored partition values,
-     * whether those values remain valid to preserve on the output file, and (for untrusted
-     * partitioned groups) the source partition-column era key. Separating stale and current-era
-     * files — and separating distinct untrusted eras — prevents merging rows that share identical
-     * text across a type change (e.g. FLOAT `"0.1"` and DOUBLE `"0.1"` even after a later rename).
-     */
-    private data class PartitionGroup(
-            val sourcePartitionId: Long?,
-            val sourcePartitionValues: Map<Int, String?>,
-            val preservePartitionMetadata: Boolean,
-            val untrustedEraKey: DucklakeRewriteDiscoveryCursors.SourceEraKey?) {
-        val outputPartitionId: Long? get() = if (preservePartitionMetadata) sourcePartitionId else null
-        val outputPartitionValues: Map<Int, String?> get() = if (preservePartitionMetadata) sourcePartitionValues else emptyMap()
-    }
-
     /** One output file: the registration fragment + (for partial) the back-date bounds of its rows. */
     private class MergedOutput(val fragment: DucklakeWriteFragment, val beginSnapshot: Long, val partialMax: Long)
 
@@ -969,6 +913,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             private val tableHandle: DucklakeTableHandle,
             private val columnHandles: List<DucklakeColumnHandle>,
             private val allCatalogColumns: List<DucklakeColumn>,
+            private val topLevelById: Map<Long, DucklakeColumn>,
+            private val activeSpecsById: Map<Long, DucklakePartitionSpec>,
             private val columnTypes: List<Type>,
             private val partial: Boolean,
             private val targetSize: Long,
@@ -1028,6 +974,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             // Incoming/output order: data…, native row snapshot, logical rowid.
             val rowIdBlock = page.getBlock(page.channelCount - 1)
             val dataBlocks = Array(page.channelCount - 2) { page.getBlock(it) }
+            current.rowVerifier.verifyPage(dataBlocks, page.positionCount)
             val outPage = Page(page.positionCount, *dataBlocks).appendColumn(snapshots)
             if (partial) {
                 minBegin = minOf(minBegin, sourceBegin)
@@ -1062,7 +1009,13 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 parquetWriter = rawWriter
                 val fileWriter = ParquetFileWriter(rawWriter, stream, fileSystem, location, fileName,
                         group.outputPartitionValues, group.outputPartitionId, columnHandles, allCatalogColumns, messageType)
-                opened = ActiveWriter(fileWriter, rawWriter, stream, location)
+                val rowVerifier = DucklakeRewritePartitionMetadataResolver.IdentityPartitionRowVerifier.create(
+                        group.preservePartitionMetadata,
+                        group.outputPartitionId?.let { activeSpecsById[it] },
+                        group.outputPartitionValues,
+                        columnHandles,
+                        topLevelById)
+                opened = ActiveWriter(fileWriter, rawWriter, stream, location, rowVerifier)
             }
             finally {
                 if (opened == null) {
@@ -1077,6 +1030,9 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
         private fun finishCurrent() {
             val active = activeWriter ?: return
+            if (group.preservePartitionMetadata && !active.rowVerifier.isVerified) {
+                active.fileWriter.clearPartitionMetadata()
+            }
             val fragment = active.fileWriter.finishAndBuildFragment()
             // begin/partial_max are only meaningful for partial files; for a 0-row file the bounds
             // stay at their sentinels but the caller drops empty fragments before committing.
@@ -1090,7 +1046,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             val fileWriter: ParquetFileWriter,
             val parquetWriter: ParquetWriter,
             val outputStream: java.io.OutputStream,
-            val location: Location)
+            val location: Location,
+            val rowVerifier: DucklakeRewritePartitionMetadataResolver.IdentityPartitionRowVerifier)
 
     private fun parseDataSize(value: String?, argName: String, default: String): Long {
         val raw = if (value.isNullOrBlank()) default else value

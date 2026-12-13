@@ -87,12 +87,19 @@ class ParquetFileWriter(
     private val location: Location,
     private val relativePath: String,
     partitionValues: Map<Int, String?>,
-    private val partitionId: Long?,
+    partitionId: Long?,
     columns: List<DucklakeColumnHandle>,
     allCatalogColumns: List<DucklakeColumn>,
     private val parquetSchema: MessageType)
         : DucklakeFileWriter {
     private val partitionValues: MutableMap<Int, String?> = partitionValues.toMutableMap()
+    private var partitionId: Long? = partitionId
+
+    /** Clears preserved partition metadata when row-level verification detects a mismatch. */
+    internal fun clearPartitionMetadata() {
+        partitionValues.clear()
+        partitionId = null
+    }
     private val columnTypes = columns.map { it.columnType }
     private val leafStatsTargets: List<LeafStatsTarget> =
         DucklakeStatsLeafProjector.projectFromCatalogTree(columns, allCatalogColumns)

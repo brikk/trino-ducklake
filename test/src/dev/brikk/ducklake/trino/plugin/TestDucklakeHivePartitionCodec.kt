@@ -443,4 +443,106 @@ internal class TestDucklakeHivePartitionCodec {
                 .isInstanceOf(IllegalArgumentException::class.java)
         }
     }
+
+    @Test
+    fun parsePathSkipsRawQuestionMarkAndLfSegmentsWhilePreservingCrAndEscapedForms() {
+        // Raw '?' and LF ('\n', including CRLF '\r\n') are skipped before precedence/claims (matching DuckDB).
+        for (path in listOf(
+            "/root/p=bad?x/p=good/f.parquet",
+            "/root/p=good/p=bad?x/f.parquet",
+            "/root/p=bad\nx/p=good/f.parquet",
+            "/root/p=bad\r\nx/p=good/f.parquet",
+            "/root/p?q=1/p\nq=2/p=good/f.parquet",
+        )) {
+            val parsed = DucklakeHivePartitionCodec.parsePath(path)
+            assertThat(parsed.entries).`as`("entries for %s", path).containsExactly(
+                DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "good", "good"),
+            )
+        }
+
+        // Raw CR ('\r') alone is accepted by DuckDB HivePartitioning::Parse.
+        val crParsed = DucklakeHivePartitionCodec.parsePath("/root/p=bad\rx/p=good/f.parquet")
+        assertThat(crParsed.lookup("p")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "bad\rx", "bad\rx"),
+            ),
+        )
+
+        // Malformed '?' and LF segments must NOT claim raw key "p" before decoded fallback.
+        for (path in listOf("/root/p=bad?x/%70=decoded/f.parquet", "/root/p=bad\nx/%70=decoded/f.parquet")) {
+            val parsed = DucklakeHivePartitionCodec.parsePath(path)
+            assertThat(parsed.claimedRawKeys(listOf("p"))).isEmpty()
+            assertThat(parsed.lookup("p", parsed.claimedRawKeys(listOf("p")))).isEqualTo(
+                DucklakeHivePartitionCodec.LookupResult.Matched(
+                    DucklakeHivePartitionCodec.HivePartitionEntry("%70", "p", "decoded", "decoded"),
+                ),
+            )
+        }
+
+        // Percent-escaped %3F ('?'), %0A ('\n'), and %0D ('\r') remain valid decoded values.
+        assertThat(DucklakeHivePartitionCodec.parsePath("/root/p=bad%3Fx/f.parquet").lookup("p")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "bad%3Fx", "bad?x"),
+            ),
+        )
+        assertThat(DucklakeHivePartitionCodec.parsePath("/root/p=bad%0Ax/f.parquet").lookup("p")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "bad%0Ax", "bad\nx"),
+            ),
+        )
+        assertThat(DucklakeHivePartitionCodec.parsePath("/root/p=bad%0Dx/f.parquet").lookup("p")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "bad%0Dx", "bad\rx"),
+            ),
+        )
+    }
+
+    @Test
+    fun resolveValueForTypeEnforcesSharedUnsignedBoundsForUint8ThroughUint128() {
+        fun entryOf(rawVal: String) =
+            (DucklakeHivePartitionCodec.parsePath("/root/p=$rawVal/f.parquet").lookup("p")
+                as DucklakeHivePartitionCodec.LookupResult.Matched).entry
+
+        val validUnsigned = listOf(
+            Triple("uint8", "00255", "255"),
+            Triple("uint8", "000", "0"),
+            Triple("uint16", "0065535", "65535"),
+            Triple("uint32", "004294967295", "4294967295"),
+            Triple("uint64", "009223372036854775808", "9223372036854775808"),
+            Triple("uint64", "0018446744073709551615", "18446744073709551615"),
+            Triple("uint128", "00340282366920938463463374607431768211455", "340282366920938463463374607431768211455"),
+        )
+        for ((type, raw, canonical) in validUnsigned) {
+            assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf(raw), type))
+                .`as`("%s %s -> %s", type, raw, canonical)
+                .isEqualTo(canonical)
+        }
+
+        val invalidUnsigned = listOf(
+            "uint8" to "-1",
+            "uint8" to "256",
+            "uint16" to "-1",
+            "uint16" to "65536",
+            "uint32" to "-1",
+            "uint32" to "4294967296",
+            "uint64" to "-1",
+            "uint64" to "18446744073709551616",
+            "uint128" to "-1",
+            "uint128" to "340282366920938463463374607431768211456",
+        )
+        for ((type, bad) in invalidUnsigned) {
+            org.assertj.core.api.Assertions.assertThatThrownBy {
+                DucklakeHivePartitionCodec.resolveValueForType(entryOf(bad), type)
+            }.`as`("%s must reject %s", type, bad)
+                .isInstanceOf(IllegalArgumentException::class.java)
+        }
+
+        // Valid signed controls remain accepted.
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("256"), "int16")).isEqualTo("256")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("-1"), "int16")).isEqualTo("-1")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("65536"), "int32")).isEqualTo("65536")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("4294967296"), "int64")).isEqualTo("4294967296")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("18446744073709551616"), "decimal(20,0)"))
+            .isEqualTo("18446744073709551616")
+    }
 }

@@ -377,21 +377,36 @@ object DucklakePartitionComputer {
     private fun canonicalizeUint128(raw: String): String =
         tryCanonicalizeUint128(raw) ?: throw unsignedOutOfRange(raw, "uint128", UINT128_MAX_LITERAL)
 
+    internal fun tryCanonicalizeUint128(raw: String): String? =
+        tryCanonicalizeUnsignedDecimal(raw, UINT128_MAX_LITERAL)
+
+    /** Maximum decimal literal for a DuckLake unsigned integer catalog type, or `null` for signed/other types. */
+    internal fun unsignedMaxLiteral(catalogColumnType: String?): String? =
+        when (catalogColumnType?.trim()?.lowercase(Locale.ROOT)) {
+            "uint8" -> UINT8_MAX_LITERAL
+            "uint16" -> UINT16_MAX_LITERAL
+            "uint32" -> UINT32_MAX_LITERAL
+            "uint64" -> UINT64_MAX_LITERAL
+            "uint128" -> UINT128_MAX_LITERAL
+            else -> null
+        }
+
     /**
-     * Strict DuckLake `uint128` (`UHUGEINT`) decimal validation and leading-zero canonicalization:
-     * accepts non-empty ASCII digit strings in `0..2^128-1` (e.g. `"000042"` -> `"42"`,
-     * `"0000"` -> `"0"`) and returns `null` for negative values, signs, whitespace, non-digits,
-     * underscores, or values `>= 2^128`. Shared by bucket hashing, bucket matching, `add_files`
-     * registration, and Hive partition resolution.
+     * Strict DuckLake unsigned integer (`uint8`/`uint16`/`uint32`/`uint64`/`uint128`) decimal
+     * validation and leading-zero canonicalization: accepts non-empty ASCII digit strings in
+     * `0..maxLiteral` (e.g. `"00255"` -> `"255"`, `"000"` -> `"0"`, `"0018446744073709551615"` ->
+     * `"18446744073709551615"`) and returns `null` for negative values, signs, whitespace,
+     * non-digits, underscores, or values exceeding [maxLiteral]. Shared by bucket hashing,
+     * `add_files` registration, Hive partition pruning, and split projection.
      */
-    internal fun tryCanonicalizeUint128(raw: String): String? {
+    internal fun tryCanonicalizeUnsignedDecimal(raw: String, maxLiteral: String): String? {
         if (raw.isEmpty() || !raw.all { it in '0'..'9' }) {
             return null
         }
         val firstNonZero = raw.indexOfFirst { it != '0' }
         val canonical = if (firstNonZero < 0) "0" else raw.substring(firstNonZero)
-        if (canonical.length > UINT128_MAX_LITERAL.length
-                || (canonical.length == UINT128_MAX_LITERAL.length && canonical > UINT128_MAX_LITERAL)) {
+        if (canonical.length > maxLiteral.length
+                || (canonical.length == maxLiteral.length && canonical > maxLiteral)) {
             return null
         }
         return canonical
@@ -507,6 +522,9 @@ object DucklakePartitionComputer {
     private const val UINT8_MAX = (1L shl 8) - 1
     private const val UINT16_MAX = (1L shl 16) - 1
     private const val UINT32_MAX = (1L shl 32) - 1
-    private const val UINT64_MAX_LITERAL = "18446744073709551615"
+    internal const val UINT8_MAX_LITERAL = "255"
+    internal const val UINT16_MAX_LITERAL = "65535"
+    internal const val UINT32_MAX_LITERAL = "4294967295"
+    internal const val UINT64_MAX_LITERAL = "18446744073709551615"
     internal const val UINT128_MAX_LITERAL = "340282366920938463463374607431768211455"
 }

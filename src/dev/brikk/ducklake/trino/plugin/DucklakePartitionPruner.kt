@@ -436,8 +436,9 @@ internal class DucklakePartitionPruner(
             if (catalogValue == null || resolvedValue == null) {
                 return false
             }
-            if (DucklakeHivePartitionCodec.isCatalogUint128Type(catalogColumnType)) {
-                return DucklakePartitionComputer.tryCanonicalizeUint128(catalogValue) == resolvedValue
+            val unsignedMax = DucklakePartitionComputer.unsignedMaxLiteral(catalogColumnType)
+            if (unsignedMax != null) {
+                return DucklakePartitionComputer.tryCanonicalizeUnsignedDecimal(catalogValue, unsignedMax) == resolvedValue
             }
             if (columnType is VarcharType) {
                 return false

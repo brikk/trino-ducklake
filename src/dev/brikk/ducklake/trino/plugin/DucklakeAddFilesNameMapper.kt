@@ -23,7 +23,6 @@ import io.trino.spi.type.BooleanType
 import io.trino.spi.type.DateType
 import io.trino.spi.type.DecimalType
 import io.trino.spi.type.DoubleType
-import io.trino.spi.type.Int128
 import io.trino.spi.type.IntegerType
 import io.trino.spi.type.MapType
 import io.trino.spi.type.RealType
@@ -232,8 +231,8 @@ internal class DucklakeAddFilesNameMapper(
     }
 
     private fun validateHivePartitionValue(column: DucklakeColumn, targetType: Type, value: String) {
-        val parsed = parseHivePartitionValue(column, targetType, value)
-        validateUnsignedHiveRange(column, targetType, parsed, value)
+        parseHivePartitionValue(column, targetType, value)
+        validateUnsignedHiveRange(column, targetType, value)
     }
 
     private fun parseHivePartitionValue(column: DucklakeColumn, targetType: Type, value: String): Any {
@@ -252,16 +251,9 @@ internal class DucklakeAddFilesNameMapper(
         throw invalidHivePartitionValue(column, targetType, value, failure)
     }
 
-    private fun validateUnsignedHiveRange(column: DucklakeColumn, targetType: Type, parsed: Any, value: String) {
-        val outOfRange = when (column.columnType.trim().lowercase(Locale.ROOT)) {
-            "uint8" -> (parsed as Long) !in 0L..UINT8_MAX
-            "uint16" -> (parsed as Long) !in 0L..UINT16_MAX
-            "uint32" -> (parsed as Long) !in 0L..UINT32_MAX
-            "uint64" -> (parsed as Int128).high != 0L
-            "uint128" -> DucklakePartitionComputer.tryCanonicalizeUint128(value) == null
-            else -> false
-        }
-        if (outOfRange) {
+    private fun validateUnsignedHiveRange(column: DucklakeColumn, targetType: Type, value: String) {
+        val maxLiteral = DucklakePartitionComputer.unsignedMaxLiteral(column.columnType) ?: return
+        if (DucklakePartitionComputer.tryCanonicalizeUnsignedDecimal(value, maxLiteral) == null) {
             throw DucklakeAddFilesException(String.format(
                     "Invalid hive partition value \"%s\" for column \"%s\" (%s) in file \"%s\": out of range for %s",
                     value, column.columnName, targetType.displayName, fileName, column.columnType))
@@ -517,10 +509,6 @@ internal class DucklakeAddFilesNameMapper(
     }
 
     companion object {
-        private const val UINT8_MAX: Long = (1L shl 8) - 1
-        private const val UINT16_MAX: Long = (1L shl 16) - 1
-        private const val UINT32_MAX: Long = (1L shl 32) - 1
-
         /**
          * Number of primitive leaves in a parquet schema subtree — i.e., the number
          * of `RowGroup.columns` entries this subtree contributes. Used to

@@ -158,9 +158,10 @@ internal object DucklakeHivePartitionCodec {
      *    `p=%5F_HIVE_DEFAULT_PARTITION__`) are NOT markers and decode literally.
      *  - For string catalog types (`varchar`): raw `p=` -> `""`, raw `p=NULL` -> `"NULL"`,
      *    `p=%5F_HIVE_DEFAULT_PARTITION__` -> `"__HIVE_DEFAULT_PARTITION__"`.
-     *  - For `uint128`: validates strict ASCII digits in `0..2^128-1` via
-     *    [DucklakePartitionComputer.tryCanonicalizeUint128] and returns canonical decimal text.
-     *  - Throws [IllegalArgumentException] on invalid UTF-8 or invalid `uint128` literals.
+     *  - For unsigned integer types (`uint8`/`uint16`/`uint32`/`uint64`/`uint128`): validates
+     *    strict ASCII digits in `0..max` via [DucklakePartitionComputer.tryCanonicalizeUnsignedDecimal]
+     *    and returns canonical leading-zero-stripped decimal text.
+     *  - Throws [IllegalArgumentException] on invalid UTF-8 or invalid/out-of-range unsigned literals.
      */
     fun resolveValueForType(entry: HivePartitionEntry, catalogColumnType: String?): String? {
         if (entry.rawValue == HIVE_DEFAULT_PARTITION) {
@@ -171,11 +172,12 @@ internal object DucklakeHivePartitionCodec {
             return null
         }
         val decoded = entry.requireDecodedValue() ?: return null
-        if (isCatalogUint128Type(catalogColumnType)) {
-            return DucklakePartitionComputer.tryCanonicalizeUint128(decoded)
+        val unsignedMax = DucklakePartitionComputer.unsignedMaxLiteral(catalogColumnType)
+        if (unsignedMax != null) {
+            return DucklakePartitionComputer.tryCanonicalizeUnsignedDecimal(decoded, unsignedMax)
                 ?: throw IllegalArgumentException(
-                    "Invalid uint128 Hive partition value '$decoded' " +
-                        "(allowed: ASCII digits 0..${DucklakePartitionComputer.UINT128_MAX_LITERAL})",
+                    "Invalid $catalogColumnType Hive partition value '$decoded' " +
+                        "(allowed: ASCII digits 0..$unsignedMax)",
                 )
         }
         return decoded
@@ -273,13 +275,13 @@ internal object DucklakeHivePartitionCodec {
     /**
      * Parse Hive-style `key=value/` directory segments from [path] in path order (outermost to
      * innermost), stripping the basename so a stray `=` in the filename is ignored. Malformed
-     * segments containing multiple unescaped `=` characters (e.g. `p=a=b`, `p==`) or empty keys
-     * (`=val`) are skipped before precedence and raw-key claiming (matching DuckDB's
-     * `HivePartitioning::Parse`), while percent-encoded `=` (`p=a%3Db`, `p%3D1=x`) remains valid.
-     * Preserves all valid raw segments without collapsing distinct raw keys that decode to the
-     * same logical name. [HIVE_DEFAULT_PARTITION] decodes to SQL `null`, empty `key=` segments are
-     * preserved as `""`, and invalid UTF-8 value escapes are recorded on the entry so only matched
-     * entries fail loudly.
+     * segments containing raw `?`, raw LF (`\n`, including CRLF `\r\n`), multiple unescaped `=`
+     * characters (e.g. `p=a=b`, `p==`), or empty keys (`=val`) are skipped before precedence and
+     * raw-key claiming (matching DuckDB's `HivePartitioning::Parse`), while raw CR (`\r`) alone
+     * and percent-encoded `%3F` / `%0A` / `%0D` / `%3D` remain valid. Preserves all valid raw
+     * segments without collapsing distinct raw keys that decode to the same logical name.
+     * [HIVE_DEFAULT_PARTITION] decodes to SQL `null`, empty `key=` segments are preserved as `""`,
+     * and invalid UTF-8 value escapes are recorded on the entry so only matched entries fail loudly.
      */
     fun parsePath(path: String): ParsedHivePath {
         val normalized = path.replace('\\', '/')
@@ -287,6 +289,9 @@ internal object DucklakeHivePartitionCodec {
         val dirs = if (lastSlash < 0) "" else normalized.substring(0, lastSlash)
         val out: MutableList<HivePartitionEntry> = mutableListOf()
         for (segment in dirs.split('/')) {
+            if ('?' in segment || '\n' in segment) {
+                continue
+            }
             val eq = segment.indexOf('=')
             if (eq > 0 && segment.indexOf('=', eq + 1) < 0) {
                 val rawKey = segment.substring(0, eq)

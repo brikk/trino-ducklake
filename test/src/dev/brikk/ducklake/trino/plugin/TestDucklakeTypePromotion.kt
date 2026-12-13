@@ -15,6 +15,7 @@ package dev.brikk.ducklake.trino.plugin
 
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.BooleanType.BOOLEAN
+import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.spi.type.RealType.REAL
@@ -64,6 +65,15 @@ class TestDucklakeTypePromotion {
     fun realToDoubleAllowedButNotReverse() {
         assertThat(DucklakeTypePromotion.isWidening(REAL, DOUBLE)).isTrue()
         assertThat(DucklakeTypePromotion.isWidening(DOUBLE, REAL)).isFalse()
+    }
+
+    @Test
+    fun dateToTimestampAllowedButNotReverse() {
+        for (precision in listOf(0, 3, 6, 9)) {
+            val ts = TimestampType.createTimestampType(precision)
+            assertThat(DucklakeTypePromotion.isWidening(DATE, ts)).isTrue()
+            assertThat(DucklakeTypePromotion.isWidening(ts, DATE)).isFalse()
+        }
     }
 
     @Test

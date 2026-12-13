@@ -21,11 +21,11 @@ import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS
 import io.trino.spi.StandardErrorCode.INVALID_SESSION_PROPERTY
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ConnectorSession
 import java.time.Instant
-import java.util.Optional
-import java.util.OptionalLong
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Resolves the effective snapshot for a read using precedence:
@@ -37,7 +37,12 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
         private val catalogDefaultSnapshotTimestamp: Instant?,
         private val pinCurrentSnapshot: Boolean = false) {
     private val catalog: DucklakeCatalog = catalog
-    private val pinnedCurrentSnapshot by lazy { notInitializedAware { catalog.currentSnapshotId } }
+    private val pinLock = Any()
+    @Volatile
+    private var pinnedCurrentSnapshotId: Long? = null
+    @Volatile
+    private var pinnedCatalogDefaultTimestampSnapshotId: Long? = null
+    private val pinnedSessionTimestampSnapshots = ConcurrentHashMap<Instant, Long>()
 
     init {
         if (this.catalogDefaultSnapshotId != null && this.catalogDefaultSnapshotTimestamp != null) {
@@ -52,9 +57,17 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
                     config.getDefaultSnapshotTimestamp().orElse(null))
 
     /**
+     * Returns a transaction-scoped resolver that lazily pins default snapshot resolution (and
+     * timestamp-based session/catalog pins) on the first metadata read, keeping `beginTransaction`
+     * free of catalog JDBC I/O while preserving explicit query time-travel and user pins.
+     */
+    fun forTransaction(): DucklakeSnapshotResolver =
+            DucklakeSnapshotResolver(catalog, catalogDefaultSnapshotId, catalogDefaultSnapshotTimestamp, pinCurrentSnapshot = true)
+
+    /**
      * Describes the active user-configured read snapshot pin (catalog default or session
-     * property), or `null` when mutations are allowed. The internal format-1.1 transaction
-     * snapshot pin ([pinCurrentSnapshot]) is deliberately distinct and is never reported here.
+     * property), or `null` when mutations are allowed. The internal per-transaction snapshot
+     * pin ([pinCurrentSnapshot]) is deliberately distinct and is never reported here.
      */
     fun activeUserReadPin(session: ConnectorSession): String? =
             activeUserReadPin(catalogDefaultSnapshotId, catalogDefaultSnapshotTimestamp, session)
@@ -93,19 +106,70 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
             return resolveSnapshotIdById(sessionSnapshotId.asLong)
         }
         if (sessionSnapshotTimestamp.isPresent) {
-            return resolveSnapshotIdAtOrBefore(sessionSnapshotTimestamp.get())
+            val timestamp = sessionSnapshotTimestamp.get()
+            return if (pinCurrentSnapshot) {
+                resolvePinnedSessionTimestampSnapshot(timestamp)
+            } else {
+                resolveSnapshotIdAtOrBefore(timestamp)
+            }
         }
 
         if (catalogDefaultSnapshotId != null) {
             return resolveSnapshotIdById(catalogDefaultSnapshotId)
         }
         if (catalogDefaultSnapshotTimestamp != null) {
-            return resolveSnapshotIdAtOrBefore(catalogDefaultSnapshotTimestamp)
+            return if (pinCurrentSnapshot) {
+                resolvePinnedCatalogDefaultTimestampSnapshot(catalogDefaultSnapshotTimestamp)
+            } else {
+                resolveSnapshotIdAtOrBefore(catalogDefaultSnapshotTimestamp)
+            }
         }
 
         // Resolve lazily, outside Connector.beginTransaction's engine-side monitor. JDBC I/O
         // there would prevent Trino's cancellation path from acquiring that monitor.
-        return if (pinCurrentSnapshot) pinnedCurrentSnapshot else notInitializedAware { catalog.currentSnapshotId }
+        return if (pinCurrentSnapshot) resolvePinnedCurrentSnapshot() else notInitializedAware { catalog.currentSnapshotId }
+    }
+
+    private fun resolvePinnedCurrentSnapshot(): Long {
+        val cached = pinnedCurrentSnapshotId
+        if (cached != null) {
+            return requireActiveSnapshot(catalog, cached).snapshotId
+        }
+        synchronized(pinLock) {
+            val existing = pinnedCurrentSnapshotId
+            if (existing != null) {
+                return requireActiveSnapshot(catalog, existing).snapshotId
+            }
+            val current = notInitializedAware { catalog.currentSnapshotId }
+            pinnedCurrentSnapshotId = current
+            return current
+        }
+    }
+
+    private fun resolvePinnedCatalogDefaultTimestampSnapshot(timestamp: Instant): Long {
+        val cached = pinnedCatalogDefaultTimestampSnapshotId
+        if (cached != null) {
+            return requireActiveSnapshot(catalog, cached).snapshotId
+        }
+        synchronized(pinLock) {
+            val existing = pinnedCatalogDefaultTimestampSnapshotId
+            if (existing != null) {
+                return requireActiveSnapshot(catalog, existing).snapshotId
+            }
+            val resolved = resolveSnapshotIdAtOrBefore(timestamp)
+            pinnedCatalogDefaultTimestampSnapshotId = resolved
+            return resolved
+        }
+    }
+
+    private fun resolvePinnedSessionTimestampSnapshot(timestamp: Instant): Long {
+        val cached = pinnedSessionTimestampSnapshots[timestamp]
+        if (cached != null) {
+            return requireActiveSnapshot(catalog, cached).snapshotId
+        }
+        val resolved = resolveSnapshotIdAtOrBefore(timestamp)
+        val prior = pinnedSessionTimestampSnapshots.putIfAbsent(timestamp, resolved)
+        return if (prior != null) requireActiveSnapshot(catalog, prior).snapshotId else resolved
     }
 
     fun resolveSnapshotIdById(snapshotId: Long): Long {
@@ -123,21 +187,32 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
         return snapshot.snapshotId
     }
 
-    /**
-     * Translates the catalog-lib [DucklakeCatalogNotInitializedException] (reachable DB, but the
-     * `ducklake_*` schema was never bootstrapped) into a user-facing [TrinoException] with the
-     * actionable message, instead of letting it surface as an opaque internal error.
-     */
-    private inline fun <T> notInitializedAware(block: () -> T): T {
-        try {
-            return block()
-        }
-        catch (e: DucklakeCatalogNotInitializedException) {
-            throw TrinoException(GENERIC_USER_ERROR, e.message, e)
-        }
-    }
-
     companion object {
+        /**
+         * Verifies [snapshotId] still exists in the active catalog read scope before consuming
+         * cached/bound handles or planning splits. Prevents an expired snapshot from silently
+         * yielding empty metadata or zero splits after concurrent expiry.
+         */
+        internal fun requireActiveSnapshot(catalog: DucklakeCatalog, snapshotId: Long): DucklakeSnapshot =
+                notInitializedAware { catalog.getSnapshot(snapshotId) }
+                        ?: throw TrinoException(
+                                TRANSACTION_CONFLICT,
+                                "DuckLake snapshot $snapshotId no longer exists (it may have been expired); " +
+                                        "retry in a new transaction")
+
+        /**
+         * Translates the catalog-lib [DucklakeCatalogNotInitializedException] (reachable DB, but the
+         * `ducklake_*` schema was never bootstrapped) into a user-facing [TrinoException] with the
+         * actionable message, instead of letting it surface as an opaque internal error.
+         */
+        private inline fun <T> notInitializedAware(block: () -> T): T {
+            try {
+                return block()
+            }
+            catch (e: DucklakeCatalogNotInitializedException) {
+                throw TrinoException(GENERIC_USER_ERROR, e.message, e)
+            }
+        }
         fun activeUserReadPin(
                 catalogDefaultSnapshotId: Long?,
                 catalogDefaultSnapshotTimestamp: Instant?,

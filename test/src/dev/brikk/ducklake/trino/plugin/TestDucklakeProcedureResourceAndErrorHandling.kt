@@ -412,6 +412,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
             when (method) {
                 "readSession" -> (args!![0] as java.util.function.Supplier<*>).get()
                 "getCurrentSnapshotId" -> 2L
+                "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(args!![0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
                 "getSchema" -> schema
                 "getSchemaById" -> schema
                 "getTable" -> table

@@ -85,6 +85,7 @@ class DucklakeSplitManager internal constructor(
         specialSplitSource(table)?.let { return@queryReadSession it }
 
         val tableHandle: DucklakeTableHandle = table as DucklakeTableHandle
+        DucklakeSnapshotResolver.requireActiveSnapshot(catalog, tableHandle.snapshotId)
 
         log.debug("Getting splits for table %s at snapshot %d", tableHandle.tableName, tableHandle.snapshotId)
 
@@ -157,12 +158,18 @@ class DucklakeSplitManager internal constructor(
 
         val fileStatisticsDomain: TupleDomain<DucklakeColumnHandle> = buildFileStatisticsDomain(constraint)
                 .intersect(tableHandle.unenforcedPredicate)
-        val statsPruned: List<DucklakeDataFile> = pruneDataFiles(dataFiles, tableHandle, fileStatisticsDomain)
+        var cachedStoredColumns: Map<Long, DucklakeColumn>? = null
+        val storedColumnsProvider: () -> Map<Long, DucklakeColumn> = {
+            cachedStoredColumns ?: catalog.getTableColumns(tableHandle.tableId, tableHandle.snapshotId)
+                    .associateBy { it.columnId }
+                    .also { cachedStoredColumns = it }
+        }
+        val statsPruned = pruneDataFiles(dataFiles, tableHandle, fileStatisticsDomain, storedColumnsProvider)
         val pathPruned: List<DucklakeDataFile> = pruneByPath(statsPruned, tableHandle, tableDataPath)
         if (pathPruned.isEmpty()) {
             return listOf()
         }
-        val partitionPruneResult: PartitionPruneResult = pruneByPartitionValues(pathPruned, tableHandle, accounting)
+        val partitionPruneResult = pruneByPartitionValues(pathPruned, tableHandle, storedColumnsProvider, accounting)
         val prunedFiles: List<DucklakeDataFile> = partitionPruneResult.files
         if (prunedFiles.isEmpty()) {
             return listOf()
@@ -236,11 +243,20 @@ class DucklakeSplitManager internal constructor(
      * change-feed PTF scan. Null for ordinary tables.
      */
     private fun specialSplitSource(table: ConnectorTableHandle): ConnectorSplitSource? = when (table) {
-        is DucklakeMetadataTableHandle -> FixedSplitSource(listOf(DucklakeMetadataSplit(
-                table.baseTableId,
-                table.snapshotId,
-                table.metadataTableType)))
-        is ChangeFeedTableHandle -> FixedSplitSource(listOf(ChangeFeedSplit(table.tableId)))
+        is DucklakeMetadataTableHandle -> {
+            DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.snapshotId)
+            FixedSplitSource(listOf(DucklakeMetadataSplit(
+                    table.baseTableId,
+                    table.snapshotId,
+                    table.metadataTableType)))
+        }
+        is ChangeFeedTableHandle -> {
+            DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.startSnapshot)
+            if (table.endSnapshot != table.startSnapshot) {
+                DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.endSnapshot)
+            }
+            FixedSplitSource(listOf(ChangeFeedSplit(table.tableId)))
+        }
         else -> null
     }
 
@@ -272,7 +288,8 @@ class DucklakeSplitManager internal constructor(
     private fun pruneDataFiles(
             dataFiles: List<DucklakeDataFile>,
             tableHandle: DucklakeTableHandle,
-            predicate: TupleDomain<DucklakeColumnHandle>): List<DucklakeDataFile> {
+            predicate: TupleDomain<DucklakeColumnHandle>,
+            storedColumnsProvider: () -> Map<Long, DucklakeColumn>): List<DucklakeDataFile> {
         if (dataFiles.isEmpty() || predicate.isAll) {
             return dataFiles
         }
@@ -287,8 +304,7 @@ class DucklakeSplitManager internal constructor(
             return dataFiles
         }
 
-        val storedColumns: Map<Long, DucklakeColumn> = catalog.getTableColumns(tableHandle.tableId, tableHandle.snapshotId)
-                .associateBy { it.columnId }
+        val storedColumns: Map<Long, DucklakeColumn> = storedColumnsProvider()
         val beginSnapshotByFileId: Map<Long, Long> = dataFiles.associate { it.dataFileId to it.beginSnapshot }
         val candidateFileIds: MutableSet<Long> = beginSnapshotByFileId.keys.toMutableSet()
         var pruningApplied = false
@@ -432,6 +448,7 @@ class DucklakeSplitManager internal constructor(
     private fun pruneByPartitionValues(
             dataFiles: List<DucklakeDataFile>,
             tableHandle: DucklakeTableHandle,
+            storedColumnsProvider: () -> Map<Long, DucklakeColumn>,
             accounting: SplitPlanningAccounting?): PartitionPruneResult {
         val enforced: TupleDomain<DucklakeColumnHandle> = tableHandle.enforcedPredicate
         if (enforced.isAll) {
@@ -461,6 +478,7 @@ class DucklakeSplitManager internal constructor(
             return PartitionPruneResult(dataFiles, activeSpecs)
         }
 
+        val storedColumns: Map<Long, DucklakeColumn> = storedColumnsProvider()
         val partKeysBySpecId: Map<Long, Map<Long, List<PartitionKeyMapping>>> = specs.associate { spec ->
             spec.partitionId to partitionKeysByColumn(spec)
         }
@@ -479,14 +497,22 @@ class DucklakeSplitManager internal constructor(
         // values are keyed by the key indices of the spec it was written under, and specs
         // number keys from 0. Match each file strictly against its own spec's mappings.
         val partitionIdByFileId: Map<Long, Long?> = dataFiles.associate { it.dataFileId to it.partitionId }
+        val beginSnapshotByFileId: Map<Long, Long> = dataFiles.associate { it.dataFileId to it.beginSnapshot }
 
         val candidateFileIds: MutableSet<Long> = dataFiles.mapTo(linkedSetOf()) { it.dataFileId }
 
         for (entry in enforced.getDomains().orElse(mapOf<DucklakeColumnHandle, Domain>()).entries) {
             val column: DucklakeColumnHandle = entry.key
             val domain: Domain = entry.value
+            // A file written before the partition column's current catalog version may carry
+            // partition text formatted under an earlier type (e.g. FLOAT "0.1" kept verbatim
+            // across REAL -> DOUBLE); keep it conservatively just as catalog-stats pruning does.
+            val columnBeginSnapshot: Long = storedColumns[column.columnId]?.beginSnapshot ?: Long.MAX_VALUE
 
             candidateFileIds.removeIf { fileId ->
+                if (beginSnapshotByFileId.getValue(fileId) < columnBeginSnapshot) {
+                    return@removeIf false
+                }
                 val filePartitionId: Long? = partitionIdByFileId[fileId]
                 val specPartKeys: Map<Long, List<PartitionKeyMapping>> = when {
                     filePartitionId != null -> partKeysBySpecId[filePartitionId] ?: return@removeIf false

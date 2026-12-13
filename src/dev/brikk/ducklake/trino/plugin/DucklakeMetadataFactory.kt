@@ -26,16 +26,19 @@ open class DucklakeMetadataFactory @Inject constructor(
     private val fragmentCodec: JsonCodec<DucklakeWriteFragment>,
     private val deleteFragmentCodec: JsonCodec<DucklakeDeleteFragment>,
     private val pathResolver: DucklakePathResolver,
-    private val config: DucklakeConfig)
+    config: DucklakeConfig)
 {
     private val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding = config.getTemporalPartitionEncoding()
 
     open fun create(): DucklakeMetadata
     {
-        val resolver = if (config.isEnableFinal11Reads() && config.getDefaultSnapshotId().isEmpty &&
-                config.getDefaultSnapshotTimestamp().isEmpty) {
-            DucklakeSnapshotResolver(catalog, null, null, true)
-        } else snapshotResolver
-        return DucklakeMetadata(catalog, typeConverter, resolver, fragmentCodec, deleteFragmentCodec, pathResolver, temporalPartitionEncoding)
+        return DucklakeMetadata(
+                catalog,
+                typeConverter,
+                snapshotResolver.forTransaction(),
+                fragmentCodec,
+                deleteFragmentCodec,
+                pathResolver,
+                temporalPartitionEncoding)
     }
 }

@@ -138,7 +138,8 @@ class DucklakePageSink(
                     pageIndexerFactory,
                     handle.partitionSpec.get(),
                     handle.columns,
-                    handle.temporalPartitionEncoding)
+                    handle.temporalPartitionEncoding,
+                    handle.allCatalogColumns.associate { it.columnId to it.columnType })
         }
         else {
             this.partitioner = null

@@ -34,7 +34,8 @@ object DucklakeBucketPartitionMatcher {
             columnType: Type,
             partitionValue: String,
             domain: Domain,
-            arity: Int): Boolean {
+            arity: Int,
+            ducklakeType: String? = null): Boolean {
         try {
             if (domain.isNone) {
                 return false
@@ -55,7 +56,7 @@ object DucklakeBucketPartitionMatcher {
                         var matched = false
                         for (range in ranges.orderedRanges) {
                             if (range.isSingleValue) {
-                                if (hashesToBucket(columnType, range.singleValue, arity, targetBucket)) {
+                                if (hashesToBucket(columnType, range.singleValue, arity, targetBucket, ducklakeType)) {
                                     matched = true
                                     break
                                 }
@@ -79,7 +80,7 @@ object DucklakeBucketPartitionMatcher {
                         }
                         else {
                             discreteValues.values.any { value ->
-                                hashesToBucket(columnType, value, arity, targetBucket)
+                                hashesToBucket(columnType, value, arity, targetBucket, ducklakeType)
                             }
                         }
                     },
@@ -90,13 +91,18 @@ object DucklakeBucketPartitionMatcher {
         }
     }
 
-    private fun hashesToBucket(columnType: Type, value: Any?, arity: Int, targetBucket: Int): Boolean {
+    private fun hashesToBucket(
+            columnType: Type,
+            value: Any?,
+            arity: Int,
+            targetBucket: Int,
+            ducklakeType: String?): Boolean {
         // Build a single-position block carrying this value so we can reuse the
         // exact hash function used at write time. Going through a block keeps the
         // serialization of strings, varbinary, timestamps, etc. byte-identical to
         // the write path; otherwise we'd duplicate that adapter logic here.
         val block: ValueBlock = nativeValueBlock(columnType, value)
-        val bucket = DucklakePartitionComputer.computeBucket(columnType, block, 0, arity)
+        val bucket = DucklakePartitionComputer.computeBucket(columnType, block, 0, arity, ducklakeType)
         return bucket == targetBucket
     }
 

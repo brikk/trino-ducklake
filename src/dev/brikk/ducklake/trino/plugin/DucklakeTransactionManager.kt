@@ -43,6 +43,11 @@ open class DucklakeTransactionManager @Inject constructor(private val metadataFa
         return metadata
     }
 
+    internal fun resolveSnapshotId(
+            transaction: io.trino.spi.connector.ConnectorTransactionHandle,
+            session: io.trino.spi.connector.ConnectorSession): Long =
+        getMetadata(transaction).resolveSnapshotId(session)
+
     open fun commit(transaction: DucklakeTransactionHandle)
     {
         release(transaction)

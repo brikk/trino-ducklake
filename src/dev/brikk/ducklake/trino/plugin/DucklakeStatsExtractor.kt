@@ -150,6 +150,10 @@ object DucklakeStatsExtractor {
             if (valueCount == 0L) {
                 return
             }
+            if (target.omitBounds) {
+                boundsKnown = false
+                return
+            }
             if (!hasMinMax(columnMeta)) {
                 boundsKnown = false
                 return
@@ -184,6 +188,10 @@ object DucklakeStatsExtractor {
             val physicalType = leafType ?: chunkType
             val timeUnit = temporalUnit(physicalLeaf, target.leafType)
             val unsignedInt = isUnsignedIntLeaf(physicalLeaf)
+            if (unsignedInt) {
+                boundsKnown = false
+                return
+            }
             val groupMin = convertStatValue(minBytes, target.leafType, physicalType, timeUnit, unsignedInt)
             val groupMax = convertStatValue(maxBytes, target.leafType, physicalType, timeUnit, unsignedInt)
             if (groupMin == null || groupMax == null) {
@@ -257,8 +265,10 @@ object DucklakeStatsExtractor {
     /**
      * Whether Trino's `TupleDomainParquetPredicate` can safely evaluate [targetType] predicates
      * against the Parquet row-group statistics of [leaf] at [leafIndex]. Returns `false` for:
-     *  - unsafe physical-to-target widenings (`FLOAT -> DOUBLE`, where `TupleDomainParquetPredicate`
-     *    casts `Float` bounds to `Double`, and unsigned integer leaves under signed domains),
+     *  - unsafe physical-to-target widenings (`FLOAT`/`INT32`/`INT64` -> `DOUBLE`, `INT32`/`INT64`
+     *    -> `REAL`, `INT32 (DATE)` -> `TIMESTAMP`/`TIMESTAMPTZ`, and unsigned integer leaves under
+     *    signed domains), where `TupleDomainParquetPredicate` casts row-group or dictionary values
+     *    directly to the target Java type or cannot compare physical values safely,
      *  - physical-width mismatches on chunks carrying a Parquet Bloom filter (e.g. `INT32 -> BIGINT`,
      *    where `checkInBloomFilter` hashes 8-byte `BIGINT` values against a 4-byte `INT32` filter),
      *  - contradictory positive `null_count` on a fully required leaf (`maxDefinitionLevel == 0`),
@@ -274,10 +284,7 @@ object DucklakeStatsExtractor {
             leafIndex: Int,
             targetType: Type,
             fullyRequired: Boolean = false): Boolean {
-        if (targetType is DoubleType && leaf.primitiveTypeName == PrimitiveType.PrimitiveTypeName.FLOAT) {
-            return false
-        }
-        if (isUnsignedIntLeaf(leaf)) {
+        if (hasUnsafePhysicalPromotion(leaf, targetType) || isUnsignedIntLeaf(leaf)) {
             return false
         }
         val bloomWidthMismatch = hasBloomFilterPhysicalMismatch(leaf, targetType)
@@ -296,6 +303,15 @@ object DucklakeStatsExtractor {
             }
         }
         return true
+    }
+
+    private fun hasUnsafePhysicalPromotion(leaf: PrimitiveType, targetType: Type): Boolean = when (targetType) {
+        is DoubleType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.DOUBLE
+        is RealType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.FLOAT
+        is TimestampType, is TimestampWithTimeZoneType ->
+            leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT64 &&
+                    leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT96
+        else -> false
     }
 
     private fun hasPositiveNullCount(columnMeta: org.apache.parquet.format.ColumnMetaData): Boolean =
@@ -629,6 +645,21 @@ object DucklakeStatsExtractor {
         }
         return "$base.${value.nano.toString().padStart(9, '0').trimEnd('0')}"
     }
+
+    /**
+     * Non-string DuckLake catalog types degraded to Trino `VARCHAR` (`uint128`, `interval`,
+     * `variant`) produce lexicographic UTF-8 Parquet min/max bounds whose ordering disagrees with
+     * the DuckLake catalog type (e.g., `'001'..'1'` cast to `UHUGEINT` becomes `[1, 1]` and drops
+     * `'019'`). Omit catalog min/max bounds for these leaves while preserving value/null/size counts.
+     */
+    internal fun hasUnsafeCatalogBounds(leafType: Type, ducklakeType: String?): Boolean {
+        if (leafType !is VarcharType || ducklakeType == null) {
+            return false
+        }
+        return ducklakeType.trim().lowercase(Locale.ROOT) in UNSAFE_VARCHAR_CATALOG_STATS_TYPES
+    }
+
+    private val UNSAFE_VARCHAR_CATALOG_STATS_TYPES = setOf("uint128", "interval", "variant")
 
     private const val UUID_BYTES = 16
 

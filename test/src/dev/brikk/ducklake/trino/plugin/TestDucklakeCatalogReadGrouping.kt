@@ -364,7 +364,16 @@ class TestDucklakeCatalogReadGrouping {
     @Test
     fun changeFeedAnalyzeReadsColumnTreeOnceInOneReadSession() {
         val harness = CountingCatalogHarness()
-        val function = TableChangesTableFunction(harness.catalog, typeConverter)
+        val config = DucklakeConfig()
+        val transactions = DucklakeTransactionManager(DucklakeMetadataFactory(
+                harness.catalog,
+                typeConverter,
+                DucklakeSnapshotResolver(harness.catalog, config),
+                io.airlift.json.JsonCodec.jsonCodec(DucklakeWriteFragment::class.java),
+                io.airlift.json.JsonCodec.jsonCodec(dev.brikk.ducklake.catalog.DucklakeDeleteFragment::class.java),
+                DucklakePathResolver(harness.catalog, config),
+                config))
+        val function = TableChangesTableFunction(harness.catalog, typeConverter, transactions)
         val allowAll = Proxy.newProxyInstance(
                 ConnectorAccessControl::class.java.classLoader,
                 arrayOf(ConnectorAccessControl::class.java)) { _, _, _ -> null } as ConnectorAccessControl

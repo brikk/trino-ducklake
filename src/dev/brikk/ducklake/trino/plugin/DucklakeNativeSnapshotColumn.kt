@@ -29,6 +29,7 @@ internal object DucklakeNativeSnapshotColumn {
             .filter { it.type.id?.intValue() == DucklakeDeleteFileReader.SNAPSHOT_ID_PARQUET_FIELD_ID }
         if (matches.size > 1) throw TrinoException(GENERIC_INTERNAL_ERROR, "Ambiguous native snapshot_id field ID in Parquet footer")
         val column = matches.singleOrNull() ?: return null
+        DucklakeDeleteFileSchema.requireUniqueNormalizedPath(message, column, "native snapshot_id")
         requireSnapshotType(column)
         return column
     }

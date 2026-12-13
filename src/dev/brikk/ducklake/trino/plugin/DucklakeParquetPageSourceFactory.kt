@@ -91,6 +91,9 @@ internal class DucklakeParquetPageSourceFactory(
                     "Data file '${ducklakeSplit.dataFilePath}' has format '$format', but this connector reads only " +
                             "parquet data files.")
         }
+        if (table is DucklakeTableHandle) {
+            DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.snapshotId)
+        }
         val inputFile: TrinoInputFile = fileSystem.newInputFile(DucklakeReadSupport.toLocation(ducklakeSplit.dataFilePath))
         val currentTree = if (table is DucklakeTableHandle)
             readStrategy.fileColumnTree(catalog, columnTrees, table.tableId, table.snapshotId)
@@ -330,7 +333,7 @@ internal class DucklakeParquetPageSourceFactory(
                 return
             }
 
-            val field = DucklakeParquetTypeUtils.constructField(
+            val fieldPlan = DucklakeParquetTypeUtils.constructFieldPlan(
                     column.columnType,
                     columnIO,
                     column.columnId,
@@ -338,17 +341,27 @@ internal class DucklakeParquetPageSourceFactory(
                     target.eraTree,
                     split.fieldIdToParquetSourceName,
                     hasNameMap,
-                    defaults?.let { it::missing })
-            if (field.isEmpty) {
+                    defaults?.let { it::missing },
+                    typeConverter::mapType)
+            if (fieldPlan.isEmpty) {
                 readStrategy.rejectUnsupportedPhysicalField(column.columnName)
                 transforms.constantValue(readStrategy.missingColumnBlock(column, split))
                 return
             }
 
-            parquetColumns.add(Column(column.columnName, field.get()))
-            if (defaults != null && defaults.needsRewrite(column.columnId))
-                transforms.transform(parquetColumnOrdinal) { block -> defaults.rewrite(column, block) }
-            else transforms.column(parquetColumnOrdinal)
+            val plan = fieldPlan.get()
+            parquetColumns.add(Column(column.columnName, plan.field))
+            val coercion = plan.coercion
+            val needsDefaultRewrite = defaults != null && defaults.needsRewrite(column.columnId)
+            when {
+                coercion != null && needsDefaultRewrite ->
+                    transforms.transform(parquetColumnOrdinal) { block -> defaults.rewrite(column, coercion.coerce(block)) }
+                coercion != null ->
+                    transforms.transform(parquetColumnOrdinal, coercion::coerce)
+                needsDefaultRewrite ->
+                    transforms.transform(parquetColumnOrdinal) { block -> defaults.rewrite(column, block) }
+                else -> transforms.column(parquetColumnOrdinal)
+            }
             parquetColumnOrdinal++
         }
 

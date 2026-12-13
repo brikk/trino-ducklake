@@ -17,6 +17,7 @@ import com.google.common.hash.Hashing.murmur3_32_fixed
 import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 import io.airlift.slice.Slice
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.spi.TrinoException
 import io.trino.spi.block.Block
 import io.trino.spi.type.BigintType.BIGINT
@@ -66,7 +67,7 @@ object DucklakePartitionComputer {
             position: Int,
             transform: DucklakePartitionTransform,
             encoding: DucklakeTemporalPartitionEncoding): String? =
-            computePartitionValue(columnType, block, position, transform, null, encoding)
+            computePartitionValue(columnType, block, position, transform, null, encoding, null)
 
     fun computePartitionValue(
             columnType: Type,
@@ -74,7 +75,8 @@ object DucklakePartitionComputer {
             position: Int,
             transform: DucklakePartitionTransform,
             arity: Int?,
-            encoding: DucklakeTemporalPartitionEncoding): String? {
+            encoding: DucklakeTemporalPartitionEncoding,
+            ducklakeType: String? = null): String? {
         if (block.isNull(position)) {
             return null
         }
@@ -85,7 +87,7 @@ object DucklakePartitionComputer {
 
         if (transform.isBucket()) {
             val n = arity ?: throw IllegalArgumentException("BUCKET transform requires an arity")
-            return computeBucket(columnType, block, position, n).toString()
+            return computeBucket(columnType, block, position, n, ducklakeType).toString()
         }
 
         return computeTemporalValue(columnType, block, position, transform, encoding)
@@ -262,26 +264,41 @@ object DucklakePartitionComputer {
     }
 
     /**
-     * Iceberg-compatible bucket hash: `(murmur3_32(serialized_v) & INT_MAX) % N`.
-     * Iceberg widens int/date to long before hashing; UTF-8 bytes for VARCHAR; raw bytes
-     * for VARBINARY. DuckLake's `murmur3_32` (`ducklake_murmur3.cpp`) hashes 64-bit physical
-     * values as longs (TIME as its microseconds) and any other type as its VARCHAR cast, so a
-     * UUID hashes its lowercase hyphenated text, not Iceberg's 16 bytes.
+     * DuckLake-compatible bucket hash: `(murmur3_32(v) & INT_MAX) % N`, matching upstream
+     * `ducklake_murmur3.cpp`:
+     * - Signed integers (`int8`..`int64`), `date` (epoch days), `time` (micros), `timestamp_s`
+     *   (epoch seconds), `timestamp_ms` (epoch millis), `timestamp` / `timestamptz` (epoch micros),
+     *   `timestamp_ns` (epoch nanos), and short `decimal(p, s)` (`p <= 18`, unscaled integer) hash
+     *   their stored signed 64-bit integer representation.
+     * - Unsigned integers (`uint8`, `uint16`, `uint32`, `uint64`, `uint128`), `int128`, long
+     *   `decimal(p, s)` (`p > 18`), and `uuid` have non-INT8..64 physical types in DuckDB and fall
+     *   through to `DefaultCast(..., VARCHAR)` before hashing UTF-8 bytes; [ducklakeType]
+     *   distinguishes widened unsigned columns (`uint8 -> SMALLINT`, `uint16 -> INTEGER`,
+     *   `uint32 -> BIGINT`, `uint64 -> DECIMAL(20,0)`, `uint128 -> VARCHAR`) from signed/text
+     *   columns and canonicalizes/range-checks `uint128` text before hashing.
+     * - `varchar` / `json` hash UTF-8 bytes; `blob` hashes raw bytes.
      *
      * FLOAT / DOUBLE / BOOLEAN are intentionally unsupported, matching Iceberg's spec.
      * Caller should reject these at table-property validation time; this is a defensive
      * runtime guard.
      */
-    fun computeBucket(type: Type, block: Block, position: Int, arity: Int): Int {
-        val hash = murmur3Hash(type, block, position)
+    fun computeBucket(
+            type: Type,
+            block: Block,
+            position: Int,
+            arity: Int,
+            ducklakeType: String? = null): Int {
+        val hash = murmur3Hash(type, block, position, ducklakeType)
         return (hash and Integer.MAX_VALUE) % arity
     }
 
-    private fun murmur3Hash(type: Type, block: Block, position: Int): Int {
-        hashedLong(type, block, position)?.let { return murmur3_32_fixed().hashLong(it).asInt() }
-        if (type is VarcharType) {
+    private fun murmur3Hash(type: Type, block: Block, position: Int, ducklakeType: String?): Int {
+        val normalizedDucklakeType = ducklakeType?.trim()?.lowercase(Locale.ROOT)
+        ducklakeTextFallbackHash(type, block, position, normalizedDucklakeType)?.let { return it }
+        hashedLong(type, block, position, normalizedDucklakeType)?.let { return murmur3_32_fixed().hashLong(it).asInt() }
+        if (type is VarcharType || DucklakeJsonSupport.isJson(type)) {
             val slice: Slice = type.getSlice(block, position)
-            return murmur3_32_fixed().hashString(slice.toStringUtf8(), StandardCharsets.UTF_8).asInt()
+            return hashUtf8(slice.toStringUtf8())
         }
         if (type is VarbinaryType) {
             val slice: Slice = type.getSlice(block, position)
@@ -289,7 +306,10 @@ object DucklakePartitionComputer {
         }
         if (type is UuidType) {
             val text = UuidType.trinoUuidToJavaUuid(UuidType.UUID.getSlice(block, position)).toString()
-            return murmur3_32_fixed().hashString(text, StandardCharsets.UTF_8).asInt()
+            return hashUtf8(text)
+        }
+        if (type is DecimalType && !type.isShort) {
+            return hashUtf8(encodeDecimal(type, block, position))
         }
         if (type == REAL || type == DOUBLE || type == BOOLEAN) {
             throw IllegalArgumentException("bucket(N) is not defined for type $type (Iceberg spec)")
@@ -297,20 +317,170 @@ object DucklakePartitionComputer {
         throw IllegalArgumentException("bucket(N) does not yet support type: $type")
     }
 
-    /** The long a bucket hashes for an integral, date, time or timestamp value; null for other types. */
-    private fun hashedLong(type: Type, block: Block, position: Int): Long? = when {
-        type == TINYINT || type == SMALLINT || type == BIGINT -> type.getLong(block, position)
-        type == INTEGER -> INTEGER.getInt(block, position).toLong()
-        type == DATE -> DATE.getInt(block, position).toLong()
-        type == TIME_MICROS -> TIME_MICROS.getLong(block, position) / PICOS_PER_MICRO
-        type is TimestampType -> timestampEpochMicros(type, block, position)
-        type is TimestampWithTimeZoneType -> timestampTzEpochMicros(type, block, position)
+    /**
+     * DuckDB physical types outside INT8..64/VARCHAR (unsigned integers `UINT8..64` and `INT128`)
+     * hit the `default:` branch in `ducklake_murmur3.cpp` and hash their `VARCHAR` cast.
+     */
+    private fun ducklakeTextFallbackHash(
+            type: Type,
+            block: Block,
+            position: Int,
+            normalizedDucklakeType: String?): Int? = when (normalizedDucklakeType) {
+        "uint8" -> {
+            require(type == SMALLINT) { "Expected SMALLINT for DuckLake uint8 column, got $type" }
+            val value = SMALLINT.getLong(block, position)
+            if (value !in 0L..UINT8_MAX) {
+                throw unsignedOutOfRange(value, "uint8", UINT8_MAX.toString())
+            }
+            hashUtf8(value.toString())
+        }
+        "uint16" -> {
+            require(type == INTEGER) { "Expected INTEGER for DuckLake uint16 column, got $type" }
+            val value = INTEGER.getInt(block, position).toLong()
+            if (value !in 0L..UINT16_MAX) {
+                throw unsignedOutOfRange(value, "uint16", UINT16_MAX.toString())
+            }
+            hashUtf8(value.toString())
+        }
+        "uint32" -> {
+            require(type == BIGINT) { "Expected BIGINT for DuckLake uint32 column, got $type" }
+            val value = BIGINT.getLong(block, position)
+            if (value !in 0L..UINT32_MAX) {
+                throw unsignedOutOfRange(value, "uint32", UINT32_MAX.toString())
+            }
+            hashUtf8(value.toString())
+        }
+        "uint64" -> {
+            require(type is DecimalType && !type.isShort && type.scale == 0) {
+                "Expected long DECIMAL(p,0) for DuckLake uint64 column, got $type"
+            }
+            val value = type.getObject(block, position) as Int128
+            if (value.high != 0L) {
+                throw unsignedOutOfRange(value.toBigInteger(), "uint64", UINT64_MAX_LITERAL)
+            }
+            hashUtf8(java.lang.Long.toUnsignedString(value.low))
+        }
+        "int128" -> {
+            require(type is DecimalType && !type.isShort && type.scale == 0) {
+                "Expected long DECIMAL(p,0) for DuckLake int128 column, got $type"
+            }
+            val value = type.getObject(block, position) as Int128
+            hashUtf8(value.toBigInteger().toString())
+        }
+        "uint128" -> {
+            require(type is VarcharType) { "Expected VARCHAR for DuckLake uint128 column, got $type" }
+            hashUtf8(canonicalizeUint128(type.getSlice(block, position).toStringUtf8()))
+        }
         else -> null
     }
+
+    private fun canonicalizeUint128(raw: String): String {
+        if (raw.isEmpty() || !raw.all { it in '0'..'9' }) {
+            throw unsignedOutOfRange(raw, "uint128", UINT128_MAX_LITERAL)
+        }
+        val firstNonZero = raw.indexOfFirst { it != '0' }
+        val canonical = if (firstNonZero < 0) "0" else raw.substring(firstNonZero)
+        if (canonical.length > UINT128_MAX_LITERAL.length
+                || (canonical.length == UINT128_MAX_LITERAL.length && canonical > UINT128_MAX_LITERAL)) {
+            throw unsignedOutOfRange(raw, "uint128", UINT128_MAX_LITERAL)
+        }
+        return canonical
+    }
+
+    private fun unsignedOutOfRange(value: Any, ducklakeType: String, maxLiteral: String): TrinoException =
+        TrinoException(
+                NUMERIC_VALUE_OUT_OF_RANGE,
+                "Value $value is out of range for DuckLake $ducklakeType bucket hash (allowed: 0..$maxLiteral)")
+
+    private fun hashUtf8(text: String): Int =
+        murmur3_32_fixed().hashString(text, StandardCharsets.UTF_8).asInt()
+
+    /** The long a bucket hashes for an integral, short decimal, date, time or timestamp value; null for other types. */
+    private fun hashedLong(
+            type: Type,
+            block: Block,
+            position: Int,
+            normalizedDucklakeType: String?): Long? = when {
+        type == TINYINT || type == SMALLINT || type == BIGINT -> type.getLong(block, position)
+        type == INTEGER -> INTEGER.getInt(block, position).toLong()
+        type is DecimalType && type.isShort -> type.getLong(block, position)
+        type == DATE -> DATE.getInt(block, position).toLong()
+        type == TIME_MICROS -> TIME_MICROS.getLong(block, position) / PICOS_PER_MICRO
+        type is TimestampType -> timestampBucketUnits(type, block, position, normalizedDucklakeType)
+        type is TimestampWithTimeZoneType -> timestampTzBucketUnits(type, block, position, normalizedDucklakeType)
+        else -> null
+    }
+
+    private fun timestampBucketUnits(
+            type: TimestampType,
+            block: Block,
+            position: Int,
+            normalizedDucklakeType: String?): Long = when (normalizedDucklakeType) {
+        "timestamp_s" -> timestampEpochSeconds(type, block, position)
+        "timestamp_ms" -> timestampEpochMillis(type, block, position)
+        "timestamp", "timestamp_us" -> timestampEpochMicros(type, block, position)
+        "timestamp_ns" -> timestampEpochNanos(type, block, position)
+        null -> when (type.precision) {
+            0 -> timestampEpochSeconds(type, block, position)
+            3 -> timestampEpochMillis(type, block, position)
+            6 -> timestampEpochMicros(type, block, position)
+            9 -> timestampEpochNanos(type, block, position)
+            else -> throw IllegalArgumentException(
+                    "bucket(N) does not support timestamp precision ${type.precision} (DuckLake supports 0, 3, 6, 9)")
+        }
+        else -> throw IllegalArgumentException(
+                "bucket(N) does not support DuckLake type '$normalizedDucklakeType' for Trino $type")
+    }
+
+    private fun timestampTzBucketUnits(
+            type: TimestampWithTimeZoneType,
+            block: Block,
+            position: Int,
+            normalizedDucklakeType: String?): Long {
+        if (normalizedDucklakeType != null && normalizedDucklakeType != "timestamptz") {
+            throw IllegalArgumentException(
+                    "bucket(N) does not support DuckLake type '$normalizedDucklakeType' for Trino $type")
+        }
+        return timestampTzEpochMicros(type, block, position)
+    }
+
+    private fun timestampEpochSeconds(type: TimestampType, block: Block, position: Int): Long =
+        floorDiv(timestampEpochMicros(type, block, position), MICROSECONDS_PER_SECOND)
+
+    private fun timestampEpochMillis(type: TimestampType, block: Block, position: Int): Long =
+        floorDiv(timestampEpochMicros(type, block, position), MICROSECONDS_PER_MILLISECOND)
 
     private fun timestampEpochMicros(type: TimestampType, block: Block, position: Int): Long =
         if (type.isShort) type.getLong(block, position)
         else (type.getObject(block, position) as LongTimestamp).epochMicros
+
+    private fun timestampEpochNanos(type: TimestampType, block: Block, position: Int): Long {
+        val epochMicros: Long
+        val nanosOfMicro: Long
+        if (type.isShort) {
+            epochMicros = type.getLong(block, position)
+            nanosOfMicro = 0L
+        }
+        else {
+            val longTs = type.getObject(block, position) as LongTimestamp
+            epochMicros = longTs.epochMicros
+            nanosOfMicro = longTs.picosOfMicro / PICOS_PER_NANO
+        }
+        return try {
+            if (epochMicros < 0L && nanosOfMicro > 0L) {
+                Math.addExact(Math.multiplyExact(epochMicros + 1L, NANOS_PER_MICRO), nanosOfMicro - NANOS_PER_MICRO)
+            }
+            else {
+                Math.addExact(Math.multiplyExact(epochMicros, NANOS_PER_MICRO), nanosOfMicro)
+            }
+        }
+        catch (e: ArithmeticException) {
+            throw TrinoException(
+                    NUMERIC_VALUE_OUT_OF_RANGE,
+                    "Timestamp value is out of INT64 nanosecond range for DuckLake timestamp_ns bucket hash",
+                    e)
+        }
+    }
 
     private fun timestampTzEpochMicros(type: TimestampWithTimeZoneType, block: Block, position: Int): Long {
         if (type.isShort) {
@@ -322,4 +492,11 @@ object DucklakePartitionComputer {
 
     private const val PICOS_PER_NANO = 1_000L
     private const val PICOS_PER_MICRO = 1_000_000L
+    private const val MICROSECONDS_PER_MILLISECOND = 1_000L
+    private const val NANOS_PER_MICRO = 1_000L
+    private const val UINT8_MAX = (1L shl 8) - 1
+    private const val UINT16_MAX = (1L shl 16) - 1
+    private const val UINT32_MAX = (1L shl 32) - 1
+    private const val UINT64_MAX_LITERAL = "18446744073709551615"
+    private const val UINT128_MAX_LITERAL = "340282366920938463463374607431768211455"
 }

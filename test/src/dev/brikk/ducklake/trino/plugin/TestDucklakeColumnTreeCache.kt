@@ -521,6 +521,7 @@ class TestDucklakeColumnTreeCache {
             when (method.name) {
                 "readSession" -> (args[0] as Supplier<*>).get()
                 "getCurrentSnapshotId" -> 2L
+                "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(args[0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
                 "getSpecVersion" -> "1.0"
                 "getDataPath" -> "memory:///"
                 "getSchema" -> DucklakeSchema(1L, UUID(0L, 1L), 1L, null, "main", "main", true)
@@ -603,6 +604,7 @@ class TestDucklakeColumnTreeCache {
                 arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
             when (method.name) {
                 "readSession" -> (args[0] as Supplier<*>).get()
+                "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(args[0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
                 "getAllColumnsWithParentage" -> {
                     val tableId = args[0] as Long
                     val snapshotId = args[1] as Long

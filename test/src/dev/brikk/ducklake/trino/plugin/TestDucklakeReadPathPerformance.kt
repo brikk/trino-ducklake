@@ -172,6 +172,7 @@ class TestDucklakeReadPathPerformance {
             val catalog = Proxy.newProxyInstance(DucklakeCatalog::class.java.classLoader, arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
                 when (method.name) {
                     "readSession" -> (args[0] as Supplier<*>).get()
+                    "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(args[0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
                     "getSpecVersion" -> "1.0"
                     "getDataPath" -> "memory:///"
                     "getSchema" -> DucklakeSchema(1, UUID(0, 1), 1, null, "main", "memory:///", false)

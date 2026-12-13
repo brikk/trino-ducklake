@@ -179,7 +179,7 @@ internal class DucklakeAddFilesNameMapper(
                             targetType.displayName, column.columnName))
                 }
                 val hiveValue: String? = try {
-                    hiveEntry.requireDecodedValue()
+                    DucklakeHivePartitionCodec.resolveValueForType(hiveEntry, column.columnType)
                 }
                 catch (e: IllegalArgumentException) {
                     throw invalidHivePartitionValue(column, targetType, hiveEntry.rawValue, e)
@@ -258,6 +258,7 @@ internal class DucklakeAddFilesNameMapper(
             "uint16" -> (parsed as Long) !in 0L..UINT16_MAX
             "uint32" -> (parsed as Long) !in 0L..UINT32_MAX
             "uint64" -> (parsed as Int128).high != 0L
+            "uint128" -> DucklakePartitionComputer.tryCanonicalizeUint128(value) == null
             else -> false
         }
         if (outOfRange) {

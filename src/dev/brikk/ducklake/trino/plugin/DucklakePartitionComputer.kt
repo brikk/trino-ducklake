@@ -374,15 +374,25 @@ object DucklakePartitionComputer {
         else -> null
     }
 
-    private fun canonicalizeUint128(raw: String): String {
+    private fun canonicalizeUint128(raw: String): String =
+        tryCanonicalizeUint128(raw) ?: throw unsignedOutOfRange(raw, "uint128", UINT128_MAX_LITERAL)
+
+    /**
+     * Strict DuckLake `uint128` (`UHUGEINT`) decimal validation and leading-zero canonicalization:
+     * accepts non-empty ASCII digit strings in `0..2^128-1` (e.g. `"000042"` -> `"42"`,
+     * `"0000"` -> `"0"`) and returns `null` for negative values, signs, whitespace, non-digits,
+     * underscores, or values `>= 2^128`. Shared by bucket hashing, bucket matching, `add_files`
+     * registration, and Hive partition resolution.
+     */
+    internal fun tryCanonicalizeUint128(raw: String): String? {
         if (raw.isEmpty() || !raw.all { it in '0'..'9' }) {
-            throw unsignedOutOfRange(raw, "uint128", UINT128_MAX_LITERAL)
+            return null
         }
         val firstNonZero = raw.indexOfFirst { it != '0' }
         val canonical = if (firstNonZero < 0) "0" else raw.substring(firstNonZero)
         if (canonical.length > UINT128_MAX_LITERAL.length
                 || (canonical.length == UINT128_MAX_LITERAL.length && canonical > UINT128_MAX_LITERAL)) {
-            throw unsignedOutOfRange(raw, "uint128", UINT128_MAX_LITERAL)
+            return null
         }
         return canonical
     }
@@ -498,5 +508,5 @@ object DucklakePartitionComputer {
     private const val UINT16_MAX = (1L shl 16) - 1
     private const val UINT32_MAX = (1L shl 32) - 1
     private const val UINT64_MAX_LITERAL = "18446744073709551615"
-    private const val UINT128_MAX_LITERAL = "340282366920938463463374607431768211455"
+    internal const val UINT128_MAX_LITERAL = "340282366920938463463374607431768211455"
 }

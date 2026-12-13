@@ -131,6 +131,56 @@ internal object DucklakeHivePartitionCodec {
     /** DuckDB's sentinel directory value for a NULL hive partition (`col=__HIVE_DEFAULT_PARTITION__/`). */
     const val HIVE_DEFAULT_PARTITION: String = "__HIVE_DEFAULT_PARTITION__"
 
+    /**
+     * True when [catalogColumnType] is a string-family DuckLake catalog type (`varchar`).
+     * Non-string types — including `uint128` (mapped to Trino `VARCHAR` but stored as `UHUGEINT`),
+     * numeric, boolean, and temporal types — treat raw `p=` and raw case-insensitive `p=NULL` as
+     * SQL NULL, matching DuckDB 2.0.1's `HivePartitioning::GetValue`.
+     */
+    fun isCatalogStringType(catalogColumnType: String?): Boolean {
+        if (catalogColumnType == null) {
+            return true
+        }
+        val normalized = catalogColumnType.trim().lowercase(Locale.ROOT)
+        return normalized == "varchar" || normalized.startsWith("varchar(")
+    }
+
+    /** True when [catalogColumnType] is DuckLake's 128-bit unsigned integer type (`uint128`). */
+    fun isCatalogUint128Type(catalogColumnType: String?): Boolean =
+        catalogColumnType?.trim()?.lowercase(Locale.ROOT) == "uint128"
+
+    /**
+     * Resolve a parsed Hive [entry] against [catalogColumnType], matching DuckDB 2.0.1's
+     * `HivePartitioning::GetValue`:
+     *  - Raw unescaped `__HIVE_DEFAULT_PARTITION__` (exact case) -> SQL NULL for all types.
+     *  - For non-string catalog types: raw empty (`p=`) and raw case-insensitive `NULL`
+     *    (`p=NULL`, `p=null`) -> SQL NULL; percent-escaped forms (`p=%4EULL`,
+     *    `p=%5F_HIVE_DEFAULT_PARTITION__`) are NOT markers and decode literally.
+     *  - For string catalog types (`varchar`): raw `p=` -> `""`, raw `p=NULL` -> `"NULL"`,
+     *    `p=%5F_HIVE_DEFAULT_PARTITION__` -> `"__HIVE_DEFAULT_PARTITION__"`.
+     *  - For `uint128`: validates strict ASCII digits in `0..2^128-1` via
+     *    [DucklakePartitionComputer.tryCanonicalizeUint128] and returns canonical decimal text.
+     *  - Throws [IllegalArgumentException] on invalid UTF-8 or invalid `uint128` literals.
+     */
+    fun resolveValueForType(entry: HivePartitionEntry, catalogColumnType: String?): String? {
+        if (entry.rawValue == HIVE_DEFAULT_PARTITION) {
+            return null
+        }
+        if (!isCatalogStringType(catalogColumnType) &&
+                (entry.rawValue.isEmpty() || entry.rawValue.equals("null", ignoreCase = true))) {
+            return null
+        }
+        val decoded = entry.requireDecodedValue() ?: return null
+        if (isCatalogUint128Type(catalogColumnType)) {
+            return DucklakePartitionComputer.tryCanonicalizeUint128(decoded)
+                ?: throw IllegalArgumentException(
+                    "Invalid uint128 Hive partition value '$decoded' " +
+                        "(allowed: ASCII digits 0..${DucklakePartitionComputer.UINT128_MAX_LITERAL})",
+                )
+        }
+        return decoded
+    }
+
     private val HEX = "0123456789ABCDEF".toCharArray()
 
     /** Percent-encode a single path segment (a partition key or value) per the rule above. */

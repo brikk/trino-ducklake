@@ -401,4 +401,46 @@ internal class TestDucklakeHivePartitionCodec {
         val nonHiveBlock = DucklakeReadStrategy.Format10.missingColumnBlock(nonHiveColWithDefault, unresolvedHiveSplit)
         assertThat(io.trino.spi.type.VarcharType.VARCHAR.getSlice(nonHiveBlock, 0).toStringUtf8()).isEqualTo("initial_fallback")
     }
+
+    @Test
+    fun resolveValueForTypeMatchesDuckdbMarkersAndUint128Validation() {
+        fun entryOf(rawVal: String) =
+            (DucklakeHivePartitionCodec.parsePath("/root/p=$rawVal/f.parquet").lookup("p")
+                as DucklakeHivePartitionCodec.LookupResult.Matched).entry
+
+        // VARCHAR preserves raw '' / 'NULL' / 'null' and percent-escaped markers literally; only raw default sentinel -> null.
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf(""), "varchar")).isEqualTo("")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("NULL"), "varchar")).isEqualTo("NULL")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("null"), "varchar")).isEqualTo("null")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("%4EULL"), "varchar")).isEqualTo("NULL")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("%5F_HIVE_DEFAULT_PARTITION__"), "varchar"))
+            .isEqualTo("__HIVE_DEFAULT_PARTITION__")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("__HIVE_DEFAULT_PARTITION__"), "varchar")).isNull()
+
+        // Non-string types (numeric, boolean, temporal, uint128) map raw '', NULL/null/Null, and default sentinel -> null,
+        // while percent-escaped markers remain literal strings (which then fail typed validation).
+        for (nonStringType in listOf("int32", "int64", "float64", "decimal(10,2)", "boolean", "date", "timestamp", "timestamptz", "uint128")) {
+            assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf(""), nonStringType)).isNull()
+            assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("NULL"), nonStringType)).isNull()
+            assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("null"), nonStringType)).isNull()
+            assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("Null"), nonStringType)).isNull()
+            assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("__HIVE_DEFAULT_PARTITION__"), nonStringType)).isNull()
+        }
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("%4EULL"), "int32")).isEqualTo("NULL")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("%5F_HIVE_DEFAULT_PARTITION__"), "int32"))
+            .isEqualTo("__HIVE_DEFAULT_PARTITION__")
+
+        // uint128 canonicalizes leading zeros and accepts max 2^128-1, rejecting negative/overflow/non-digits/escaped NULL.
+        val maxU128 = DucklakePartitionComputer.UINT128_MAX_LITERAL
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("0"), "uint128")).isEqualTo("0")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("0000"), "uint128")).isEqualTo("0")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("000042"), "uint128")).isEqualTo("42")
+        assertThat(DucklakeHivePartitionCodec.resolveValueForType(entryOf("00$maxU128"), "uint128")).isEqualTo(maxU128)
+        for (bad in listOf("-1", "-0", "+1", "340282366920938463463374607431768211456", "12a", "12.0", "1_000", "%4EULL")) {
+            org.assertj.core.api.Assertions.assertThatThrownBy {
+                DucklakeHivePartitionCodec.resolveValueForType(entryOf(bad), "uint128")
+            }.`as`("uint128 must reject %s", bad)
+                .isInstanceOf(IllegalArgumentException::class.java)
+        }
+    }
 }

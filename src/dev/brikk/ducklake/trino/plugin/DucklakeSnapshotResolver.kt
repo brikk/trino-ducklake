@@ -24,8 +24,7 @@ import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ConnectorSession
 import java.time.Instant
-import java.util.Optional
-import java.util.OptionalLong
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Resolves the effective snapshot for a read using precedence:
@@ -38,6 +37,10 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
         private val pinCurrentSnapshot: Boolean = false) {
     private val catalog: DucklakeCatalog = catalog
     private val pinnedCurrentSnapshot by lazy { notInitializedAware { catalog.currentSnapshotId } }
+    private val pinnedCatalogDefaultTimestampSnapshot by lazy {
+        resolveSnapshotIdAtOrBefore(checkNotNull(catalogDefaultSnapshotTimestamp))
+    }
+    private val pinnedSessionTimestampSnapshots = ConcurrentHashMap<Instant, Long>()
 
     init {
         if (this.catalogDefaultSnapshotId != null && this.catalogDefaultSnapshotTimestamp != null) {
@@ -52,9 +55,17 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
                     config.getDefaultSnapshotTimestamp().orElse(null))
 
     /**
+     * Returns a transaction-scoped resolver that lazily pins default snapshot resolution (and
+     * timestamp-based session/catalog pins) on the first metadata read, keeping `beginTransaction`
+     * free of catalog JDBC I/O while preserving explicit query time-travel and user pins.
+     */
+    fun forTransaction(): DucklakeSnapshotResolver =
+            DucklakeSnapshotResolver(catalog, catalogDefaultSnapshotId, catalogDefaultSnapshotTimestamp, pinCurrentSnapshot = true)
+
+    /**
      * Describes the active user-configured read snapshot pin (catalog default or session
-     * property), or `null` when mutations are allowed. The internal format-1.1 transaction
-     * snapshot pin ([pinCurrentSnapshot]) is deliberately distinct and is never reported here.
+     * property), or `null` when mutations are allowed. The internal per-transaction snapshot
+     * pin ([pinCurrentSnapshot]) is deliberately distinct and is never reported here.
      */
     fun activeUserReadPin(session: ConnectorSession): String? =
             activeUserReadPin(catalogDefaultSnapshotId, catalogDefaultSnapshotTimestamp, session)
@@ -93,14 +104,23 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
             return resolveSnapshotIdById(sessionSnapshotId.asLong)
         }
         if (sessionSnapshotTimestamp.isPresent) {
-            return resolveSnapshotIdAtOrBefore(sessionSnapshotTimestamp.get())
+            val timestamp = sessionSnapshotTimestamp.get()
+            return if (pinCurrentSnapshot) {
+                pinnedSessionTimestampSnapshots.computeIfAbsent(timestamp, ::resolveSnapshotIdAtOrBefore)
+            } else {
+                resolveSnapshotIdAtOrBefore(timestamp)
+            }
         }
 
         if (catalogDefaultSnapshotId != null) {
             return resolveSnapshotIdById(catalogDefaultSnapshotId)
         }
         if (catalogDefaultSnapshotTimestamp != null) {
-            return resolveSnapshotIdAtOrBefore(catalogDefaultSnapshotTimestamp)
+            return if (pinCurrentSnapshot) {
+                pinnedCatalogDefaultTimestampSnapshot
+            } else {
+                resolveSnapshotIdAtOrBefore(catalogDefaultSnapshotTimestamp)
+            }
         }
 
         // Resolve lazily, outside Connector.beginTransaction's engine-side monitor. JDBC I/O

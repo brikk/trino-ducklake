@@ -35,11 +35,13 @@ internal class DucklakeMetadataTablePageSource(private val catalog: DucklakeCata
         val projectedTypes: List<Type> = projectedColumns.map { it.columnType }
         val rows: List<Map<String, Any?>> = when (metadataSplit.metadataTableType) {
             DucklakeMetadataTableType.FILES -> buildFilesRows(metadataSplit)
-            DucklakeMetadataTableType.SNAPSHOTS -> buildSnapshotRows(catalog.listSnapshots())
+            DucklakeMetadataTableType.SNAPSHOTS -> buildSnapshotRows(
+                    catalog.listSnapshots().filter { it.snapshotId <= metadataSplit.snapshotId })
             DucklakeMetadataTableType.CURRENT_SNAPSHOT -> catalog.getSnapshot(metadataSplit.snapshotId)
                     ?.let { snapshot -> buildSnapshotRows(listOf(snapshot)) }
                     ?: emptyList()
-            DucklakeMetadataTableType.SNAPSHOT_CHANGES -> buildSnapshotChangeRows(catalog.listSnapshotChanges())
+            DucklakeMetadataTableType.SNAPSHOT_CHANGES -> buildSnapshotChangeRows(
+                    catalog.listSnapshotChanges().filter { it.snapshotId <= metadataSplit.snapshotId })
         }
         val projectedRows: List<List<Any?>> = rows.map { row -> projectMetadataRow(row, projectedColumns, projectedTypes) }
         return RecordPageSource(InMemoryRecordSet(projectedTypes, projectedRows))

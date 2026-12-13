@@ -97,6 +97,8 @@ class DucklakeMetadata(
     private val writes = DucklakeWriteMetadata(
             catalog, typeConverter, fragmentCodec, deleteFragmentCodec, pathResolver, temporalPartitionEncoding)
 
+    internal fun resolveSnapshotId(session: ConnectorSession): Long = snapshotResolver.resolveSnapshotId(session)
+
     override fun listSchemaNames(session: ConnectorSession): List<String>
     = catalog.queryReadSession(session.queryId) {
         val snapshotId = snapshotResolver.resolveSnapshotId(session)

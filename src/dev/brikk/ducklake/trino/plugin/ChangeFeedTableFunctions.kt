@@ -23,7 +23,8 @@ import dev.brikk.ducklake.catalog.DucklakeCatalog
 class TableInsertionsTableFunction @Inject constructor(
         catalog: DucklakeCatalog,
         typeConverter: DucklakeTypeConverter,
-) : AbstractChangeFeedTableFunction(catalog, typeConverter, ChangeFeedType.INSERTIONS)
+        transactionManager: DucklakeTransactionManager,
+) : AbstractChangeFeedTableFunction(catalog, typeConverter, transactionManager, ChangeFeedType.INSERTIONS)
 
 /**
  * `TABLE(<catalog>.system.table_deletions(schema, table, ...))` — rows deleted in the snapshot
@@ -32,7 +33,8 @@ class TableInsertionsTableFunction @Inject constructor(
 class TableDeletionsTableFunction @Inject constructor(
         catalog: DucklakeCatalog,
         typeConverter: DucklakeTypeConverter,
-) : AbstractChangeFeedTableFunction(catalog, typeConverter, ChangeFeedType.DELETIONS)
+        transactionManager: DucklakeTransactionManager,
+) : AbstractChangeFeedTableFunction(catalog, typeConverter, transactionManager, ChangeFeedType.DELETIONS)
 
 /**
  * `TABLE(<catalog>.system.table_changes(schema, table, ...))` — inserts and deletes in the
@@ -44,4 +46,5 @@ class TableDeletionsTableFunction @Inject constructor(
 class TableChangesTableFunction @Inject constructor(
         catalog: DucklakeCatalog,
         typeConverter: DucklakeTypeConverter,
-) : AbstractChangeFeedTableFunction(catalog, typeConverter, ChangeFeedType.CHANGES)
+        transactionManager: DucklakeTransactionManager,
+) : AbstractChangeFeedTableFunction(catalog, typeConverter, transactionManager, ChangeFeedType.CHANGES)

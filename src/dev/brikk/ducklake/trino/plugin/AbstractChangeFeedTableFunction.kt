@@ -56,6 +56,7 @@ import java.util.Optional
 abstract class AbstractChangeFeedTableFunction(
         private val catalog: DucklakeCatalog,
         private val typeConverter: DucklakeTypeConverter,
+        private val transactionManager: DucklakeTransactionManager,
         private val feedType: ChangeFeedType,
 ) : AbstractConnectorTableFunction(
         SYSTEM_SCHEMA,
@@ -80,7 +81,7 @@ abstract class AbstractChangeFeedTableFunction(
         val startSnapshot: Long = resolveBound(arguments, ARG_START_SNAPSHOT, ARG_START_TIMESTAMP)
                 ?: invalidArgument("A start bound is required: pass $ARG_START_SNAPSHOT or $ARG_START_TIMESTAMP")
         val endSnapshot: Long = resolveBound(arguments, ARG_END_SNAPSHOT, ARG_END_TIMESTAMP)
-                ?: catalog.currentSnapshotId
+                ?: transactionManager.resolveSnapshotId(transaction, session)
         if (startSnapshot > endSnapshot) {
             invalidArgument("Start snapshot $startSnapshot is after end snapshot $endSnapshot")
         }

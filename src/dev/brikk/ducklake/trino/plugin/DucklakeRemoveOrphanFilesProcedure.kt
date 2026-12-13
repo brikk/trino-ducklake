@@ -37,7 +37,9 @@ import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.procedure.Procedure
 import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.VarcharType.VARCHAR
+import java.io.FileNotFoundException
 import java.io.IOException
+import java.nio.file.NoSuchFileException
 import java.time.Instant
 
 /**
@@ -147,7 +149,7 @@ class DucklakeRemoveOrphanFilesProcedure @Inject constructor(
             dryRun: Boolean,
             scopeLabel: String,
     ) {
-        val orphans = findOrphans(fileSystem, scanRoot, knownPaths, cutoff)
+        val orphans = findOrphans(fileSystem, scanRoot, knownPaths, cutoff, scopeLabel)
         val more = if (orphans.size == MAX_ORPHANS_PER_CALL) "; limit reached, repeat the call to continue" else ""
         if (orphans.isEmpty()) {
             log.info("remove_orphan_files: no orphans for %s", scopeLabel)
@@ -169,19 +171,25 @@ class DucklakeRemoveOrphanFilesProcedure @Inject constructor(
 
     /**
      * Lists [scanRoot] and keeps up to [MAX_ORPHANS_PER_CALL] deletable orphans. Every listed
-     * entry examined is namespace-checked before any deletion happens.
+     * entry examined is namespace-checked before any deletion happens. Only a proven missing root
+     * (no entries yielded, not-found error, and `directoryExists` proves absence) returns empty;
+     * any other listing I/O error fails without returning partial results.
      */
     private fun findOrphans(
             fileSystem: TrinoFileSystem,
             scanRoot: String,
             knownPaths: Set<Key>,
             cutoff: Instant,
+            scopeLabel: String,
     ): List<Location> {
+        val rootLocation = Location.of(scanRoot)
         val rootKey = pathIdentity.key(scanRoot)
         val orphans = mutableListOf<Location>()
+        var entriesSeen = false
         try {
-            val files = fileSystem.listFiles(Location.of(scanRoot))
-            while (files.hasNext() && orphans.size < MAX_ORPHANS_PER_CALL) {
+            val files = fileSystem.listFiles(rootLocation)
+            while (orphans.size < MAX_ORPHANS_PER_CALL && files.hasNext()) {
+                entriesSeen = true
                 val entry = files.next()
                 val key = pathIdentity.key(entry.location().toString())
                 pathIdentity.validateListing(rootKey, key)
@@ -191,11 +199,38 @@ class DucklakeRemoveOrphanFilesProcedure @Inject constructor(
             }
         }
         catch (e: IOException) {
-            // A missing data path (table never written, or already cleaned) means no orphans.
-            log.info("remove_orphan_files: could not list %s (%s) — treating as no orphans", scanRoot, e.message)
+            if (isProvenMissingRoot(fileSystem, rootLocation, e, entriesSeen)) {
+                log.info("remove_orphan_files: %s does not exist (%s) — treating as no orphans", scanRoot, e.message)
+                return emptyList()
+            }
+            throw TrinoException(
+                    GENERIC_INTERNAL_ERROR,
+                    "Failed to list files for $scopeLabel at $scanRoot; no files were deleted: ${e.message}",
+                    e)
         }
         return orphans
     }
+
+    private fun isProvenMissingRoot(
+            fileSystem: TrinoFileSystem,
+            rootLocation: Location,
+            error: IOException,
+            entriesSeen: Boolean,
+    ): Boolean {
+        if (entriesSeen || !isNotFoundException(error)) {
+            return false
+        }
+        return try {
+            fileSystem.directoryExists(rootLocation).map { exists -> !exists }.orElse(false)
+        }
+        catch (probeError: IOException) {
+            error.addSuppressed(probeError)
+            false
+        }
+    }
+
+    private fun isNotFoundException(error: IOException): Boolean =
+            error is FileNotFoundException || error is NoSuchFileException
 
     /**
      * An entry is a deletable orphan iff it is (a) not a known catalog path, (b) not inside a

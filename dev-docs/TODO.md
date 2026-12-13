@@ -25,11 +25,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] RV-14a-d adoption: shared per-file mappings, partition constants, inline era-aware
   decoding and exact deletion IDs are verified in the CDC candidate stack through c038ec9.
   Adopt with the catalog release containing those APIs; no local snapshot pin on main.
-- [ ] RV-16a-e: `add_files` stores raw Hive path text (no unescaping), registers
-  `__HIVE_DEFAULT_PARTITION__` as text, skips empty `key=` values and does not validate typed
-  values; split planning drops explicit NULL partition values, which then fall back to
-  `initialDefault`. Use one decode rule for registration, projection and pruning, with distinct
-  absent / NULL / empty-string states.
 - [ ] RV-17a: current column defaults are not exposed through `ColumnMetadata`, so Trino INSERT
   writes NULL for an omitted column that has a DuckDB `DEFAULT`. Expose supported current
   defaults (distinct from initial defaults).

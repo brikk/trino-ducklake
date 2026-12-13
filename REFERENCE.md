@@ -287,7 +287,10 @@ outcomes rather than returning structured result tables.
   is written.
 - Imported files are registered in place, not copied. Hive partition imports support
   identity partitions; transformed hive partition imports are rejected. Missing
-  nested fields and physical type mismatches have additional limits.
+  nested fields and physical type mismatches have additional limits. Hive TIMESTAMPTZ
+  paths must carry a fixed numeric offset or a rule-independent UTC/GMT offset: zone-less
+  values and named/region zones are rejected because DuckDB's session/ICU interpretation
+  cannot be reproduced safely. Use an explicit fixed offset for those imports.
 - Snapshot expiration destroys selected history but only schedules newly unowned
   files. `cleanup_old_files` performs the later physical deletion. The latest
   snapshot cannot be expired. Explicit snapshot IDs bypass the age floor.

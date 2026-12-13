@@ -132,6 +132,21 @@ window, and Trino 483/484 `CallTask` does not propagate `KILL QUERY` into runnin
   is not enough.
 - **Owner:** `DucklakeTemporalPartitionMatcher.kt`.
 
+## Hive TIMESTAMPTZ paths require a fixed offset
+
+- **Shortcut:** Hive TIMESTAMPTZ imports and projections accept explicit numeric offsets and
+  rule-independent UTC/GMT offsets only. Zone-less values depend on DuckDB's query-session zone,
+  and named-zone rules can differ between DuckDB's pinned ICU data and the runtime JDK, so both
+  forms are rejected instead of being converted to a potentially wrong instant. Pruning retains
+  legacy files with unresolved zones and projection fails explicitly.
+- **Cost:** zone-less and named-zone Hive TIMESTAMPTZ imports require their paths to be rewritten
+  with an explicit fixed offset before Trino can register or read them.
+- **Real fix:** carry a catalog-attested instant or DuckDB-compatible pinned ICU rules and session
+  semantics through registration, projection and pruning.
+- **Removal criterion:** that attestation or pinned rule contract exists and has cross-engine
+  coverage; runtime JDK zone rules alone are not sufficient.
+- **Owner:** `DucklakeDuckdbTimeZoneResolver.kt`, `DucklakeDuckdbTemporalParser.kt`.
+
 ## Row-identity reads are whole-file
 
 - **Shortcut:** mutation locators are `ROW(data_file_id, physical_position)`. Lineage is read

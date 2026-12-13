@@ -34,7 +34,6 @@ import io.trino.filesystem.FileEntry
 import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.local.LocalFileSystem
-import io.trino.filesystem.local.LocalFileSystemConfig
 import io.trino.filesystem.manager.FileSystemConfig
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
@@ -88,11 +87,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    after reaching [MAX_ORPHANS_PER_CALL] so budget exhaustion or late invalid entries abort with
  *    zero deletions (no partial prefix).
  *  - Native Trino `LocalFileIterator` (Trino 483/484) eagerly walks and sorts the entire directory
- *    tree before returning. For standard native-local roots (`fs.local.enabled=true` with
- *    [LocalFileSystemConfig] on [DefaultDucklakeFileSystemFactory], or a direct [LocalFileSystem]),
- *    enumeration checks [TrinoFileSystem.directoryExists] and streams lazily via
- *    [Files.newDirectoryStream] while enforcing Trino's exact local-root containment and refusing
- *    symlinks; non-standard local wrappers without a bounded route fail closed.
+ *    tree before returning. For positively identified built-in native-local filesystems (an exact
+ *    [LocalFileSystem], or [DefaultDucklakeFileSystemFactory] verified against Trino's built-in
+ *    `FileSystemModule` factory stack), enumeration derives the root from [LocalFileSystem.toFilePath],
+ *    checks [TrinoFileSystem.directoryExists], and streams lazily via [Files.newDirectoryStream]
+ *    while charging every entry and path (including directories and vanished entries) before stat,
+ *    rejecting literal backslashes and any symbolic links under the root (even pointing within
+ *    root). Unknown local wrappers fail closed without invoking eager `LocalFileIterator`.
  *  - Before live deletion, rechecks a fresh catalog head snapshot and aborts with
  *    [TRANSACTION_CONFLICT] if the head advanced during enumeration (closing the window where an
  *    already-aged file was committed via `add_files` while listing). This is not a cross-engine
@@ -123,15 +124,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             config: DucklakeConfig,
             pathIdentity: DucklakeFilePathIdentity,
             fileSystemConfig: FileSystemConfig,
-            localFileSystemConfig: Optional<LocalFileSystemConfig>,
-    ) : this(
-            catalog = catalog,
-            fileSystemFactory = fileSystemFactory,
-            config = config,
-            pathIdentity = pathIdentity,
-            fileSystemConfig = fileSystemConfig,
-            options = EnumerationOptions(localRoot = localFileSystemConfig.map { it.location }.orElse(null)),
-    )
+    ) : this(catalog, fileSystemFactory, config, pathIdentity, fileSystemConfig, EnumerationOptions())
 
     private val minRetention: Duration = config.getRemoveOrphanFilesMinRetention()
     private val configuredDataPath: String? = config.getDataPath()
@@ -185,7 +178,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         val cutoff: Instant = Instant.now().minusMillis(retention.toMillis())
 
         val plan = planKnownOwnership(schemaName, tableName)
-        val batch = findOrphans(fileSystem, plan, cutoff)
+        val batch = findOrphans(session, fileSystem, plan, cutoff)
         applyBatch(fileSystem, plan, batch, dryRun)
     }
 
@@ -349,6 +342,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
      * abort with zero deletions.
      */
     private fun findOrphans(
+            session: ConnectorSession,
             fileSystem: TrinoFileSystem,
             plan: OwnershipPlan,
             cutoff: Instant,
@@ -360,9 +354,9 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         if (!isNativeLocal) {
             return enumerateViaFileIterator(fileSystem, scanLocation, plan, cutoff)
         }
-        val boundedLocalRoot = resolveBoundedLocalRoot(fileSystem)
-        if (boundedLocalRoot != null) {
-            return enumerateLocalDirectoryBounded(fileSystem, boundedLocalRoot, scanLocation, plan, cutoff)
+        val nativeLocal = resolveVerifiedNativeLocal(session, fileSystem, scheme)
+        if (nativeLocal != null) {
+            return enumerateLocalDirectoryBounded(fileSystem, localRootFrom(nativeLocal), scanLocation, plan, cutoff)
         }
         if (options.allowCustomLocalIterator) {
             return enumerateViaFileIterator(fileSystem, scanLocation, plan, cutoff)
@@ -372,12 +366,16 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                         "no files were deleted")
     }
 
-    private fun resolveBoundedLocalRoot(fileSystem: TrinoFileSystem): Path? {
-        if (fileSystem is LocalFileSystem) {
-            return options.localRoot ?: localRootFrom(fileSystem)
+    private fun resolveVerifiedNativeLocal(
+            session: ConnectorSession,
+            fileSystem: TrinoFileSystem,
+            scheme: String,
+    ): LocalFileSystem? {
+        if (fileSystem.javaClass == LocalFileSystem::class.java) {
+            return fileSystem as LocalFileSystem
         }
-        if (fileSystemFactory is DefaultDucklakeFileSystemFactory && options.localRoot != null) {
-            return options.localRoot
+        if (fileSystemFactory is DefaultDucklakeFileSystemFactory) {
+            return fileSystemFactory.verifiedNativeLocalFileSystem(session.identity, scheme)
         }
         return null
     }
@@ -414,17 +412,17 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                         plan.scanRoot, e.message)
                 return OrphanBatch(emptyList(), false)
             }
-            throw TrinoException(GENERIC_INTERNAL_ERROR,
-                    "Failed to list files for ${plan.scopeLabel}; no files were deleted: ${e.message}", e)
+            throw listFailure(plan.scopeLabel, e)
         }
         return collector.toBatch()
     }
 
     /**
-     * Lazy, streaming directory enumeration for Trino's native-local filesystem roots, avoiding
-     * Trino 483/484 `LocalFileIterator`'s eager full-tree walk and sort. Honors Trino's exact
-     * `LocalFileSystem` path mapping, root containment, and `directoryExists` wrapper path, and
-     * refuses symlinks to prevent root escapes or cycles.
+     * Lazy, streaming directory enumeration for positively identified Trino [LocalFileSystem]
+     * roots, avoiding Trino 483/484 `LocalFileIterator`'s eager full-tree walk and sort. Honors
+     * Trino's exact path mapping and `directoryExists` wrapper path, charges every enumerated entry
+     * and path (including directories and vanished entries) before stat I/O, and fails closed on
+     * literal backslashes or any symbolic link under the root (even pointing inside the root).
      */
     private fun enumerateLocalDirectoryBounded(
             fileSystem: TrinoFileSystem,
@@ -436,13 +434,16 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         val collector = OrphanCollector(plan, cutoff)
         val stack = ArrayDeque<LocalDirFrame>()
         try {
+            val normalizedRoot = localRoot.toAbsolutePath().normalize()
+            val target = resolveLocalDirectoryPath(normalizedRoot, scanLocation)
+            // Fail closed on any intermediate/leaf symlink before trusting directoryExists or walking.
+            rejectSymlinksUnderRoot(normalizedRoot, target, scanLocation)
             val exists = fileSystem.directoryExists(scanLocation)
             if (exists.isPresent && !exists.get()) {
                 return OrphanBatch(emptyList(), false)
             }
-            val normalizedRoot = localRoot.toAbsolutePath().normalize()
-            val target = resolveLocalDirectoryPath(normalizedRoot, scanLocation)
-            val realRoot = validateLocalTarget(normalizedRoot, target, scanLocation) ?: return OrphanBatch(emptyList(), false)
+            val realRoot = validateLocalTarget(normalizedRoot, target, scanLocation)
+                ?: return OrphanBatch(emptyList(), false)
             val context = LocalWalkContext(normalizedRoot, realRoot, plan, collector, stack)
             val rootStream = Files.newDirectoryStream(target)
             stack.addLast(LocalDirFrame(rootStream, rootStream.iterator(), 0))
@@ -470,6 +471,21 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         return collector.toBatch()
     }
 
+    private fun rejectSymlinksUnderRoot(normalizedRoot: Path, target: Path, scanLocation: Location) {
+        val relative = normalizedRoot.relativize(target)
+        var current = normalizedRoot
+        for (segment in relative) {
+            if (segment.toString().isEmpty()) continue
+            current = current.resolve(segment)
+            if (!Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
+                return
+            }
+            if (Files.isSymbolicLink(current)) {
+                throw symlinkUnsupported(scanLocation.toString())
+            }
+        }
+    }
+
     private fun validateLocalTarget(normalizedRoot: Path, target: Path, scanLocation: Location): Path? {
         if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
             return null
@@ -478,8 +494,9 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             throw IOException("Location is not a directory: $scanLocation")
         }
         val realRoot = normalizedRoot.toRealPath()
-        if (!target.toRealPath().startsWith(realRoot)) {
-            throw IOException("Location resolves outside of local filesystem root: $scanLocation")
+        val expectedRealTarget = realRoot.resolve(normalizedRoot.relativize(target)).normalize()
+        if (target.toRealPath() != expectedRealTarget) {
+            throw symlinkUnsupported(scanLocation.toString())
         }
         return realRoot
     }
@@ -488,43 +505,63 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         if (!child.startsWith(context.normalizedRoot)) {
             throw IOException("Entry is not inside of filesystem root")
         }
-        val attrs = try {
-            Files.readAttributes(child, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        }
-        catch (_: NoSuchFileException) {
-            return
-        }
-        if (!context.plan.budget.tryConsumeItem()) {
-            throw budgetExceeded()
-        }
+        // Charge every enumerated entry and its path (including directories and entries that vanish
+        // before stat) before performing attribute I/O.
+        context.plan.budget.consumeItem()
+        val rawRelative = context.normalizedRoot.relativize(child).toString()
+        val entryPath = validateAndChargeLocalEntryPath(rawRelative, context.plan.budget)
+        val attrs = readAttributesOrVanished(child) ?: return
         if (attrs.isSymbolicLink) {
-            // Never traverse or delete symlinks: avoids cycles and escapes outside the Trino local root.
-            return
+            throw symlinkUnsupported(entryPath)
         }
         if (attrs.isDirectory) {
-            pushLocalDirectory(child, parentDepth + 1, context)
+            pushLocalDirectory(child, rawRelative, parentDepth + 1, context)
             return
         }
         if (attrs.isRegularFile) {
-            val relative = context.normalizedRoot.relativize(child).toString().replace('\\', '/')
-            val location = Location.of("local:///$relative")
+            val location = Location.of(entryPath)
             val entry = FileEntry(location, attrs.size(), attrs.lastModifiedTime().toInstant(), Optional.empty())
-            context.collector.inspect(entry)
+            context.collector.inspectPrecharged(entry, entryPath)
         }
     }
 
-    private fun pushLocalDirectory(directory: Path, depth: Int, context: LocalWalkContext) {
+    private fun validateAndChargeLocalEntryPath(rawRelative: String, budget: TraversalBudget): String {
+        if (rawRelative.contains('\\')) {
+            throw TrinoException(NOT_SUPPORTED,
+                    "DuckLake maintenance cannot safely compare local paths containing backslashes; " +
+                            "no files were deleted")
+        }
+        val entryPath = requireBoundedPath("local:///$rawRelative")
+        budget.chargePath(entryPath)
+        return entryPath
+    }
+
+    private fun readAttributesOrVanished(child: Path): BasicFileAttributes? =
+        try {
+            Files.readAttributes(child, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        }
+        catch (_: NoSuchFileException) {
+            null
+        }
+
+    private fun pushLocalDirectory(directory: Path, rawRelative: String, depth: Int, context: LocalWalkContext) {
         if (depth > MAX_LOCAL_DIRECTORY_DEPTH) {
             throw TrinoException(GENERIC_USER_ERROR,
                     "remove_orphan_files exceeded local directory depth limit ($MAX_LOCAL_DIRECTORY_DEPTH); " +
                             "no files were deleted")
         }
-        if (!directory.toRealPath().startsWith(context.realRoot)) {
-            throw IOException("Directory resolves outside of local filesystem root")
+        val expectedRealDir = context.realRoot.resolve(rawRelative).normalize()
+        if (directory.toRealPath() != expectedRealDir) {
+            throw symlinkUnsupported("local:///$rawRelative")
         }
         val childStream = Files.newDirectoryStream(directory)
         context.stack.addLast(LocalDirFrame(childStream, childStream.iterator(), depth))
     }
+
+    private fun symlinkUnsupported(path: String): TrinoException =
+        TrinoException(NOT_SUPPORTED,
+                "DuckLake maintenance cannot safely traverse symbolic links under the local root ($path); " +
+                        "no files were deleted")
 
     private fun listFailure(scopeLabel: String, cause: Exception): TrinoException =
         TrinoException(GENERIC_INTERNAL_ERROR,
@@ -551,8 +588,13 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
 
         fun inspect(entry: FileEntry) {
             val entryPath = entry.location().toString()
-            val key = cleanupKey(entryPath)
-            plan.budget.chargePath(entryPath)
+            val boundedPath = requireBoundedPath(entryPath)
+            plan.budget.chargePath(boundedPath)
+            inspectPrecharged(entry, boundedPath)
+        }
+
+        fun inspectPrecharged(entry: FileEntry, boundedPath: String) {
+            val key = pathIdentity.key(boundedPath)
             pathIdentity.validateListing(plan.rootKey, key)
             if (isDeletableOrphan(entry, key, plan.knownPaths, cutoff)) {
                 if (orphans.size < MAX_ORPHANS_PER_CALL) {
@@ -651,7 +693,6 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                 "remove_orphan_files exceeded ducklake.cleanup.max-reference-files=$maxReferenceFiles; no files were deleted")
 
     internal data class EnumerationOptions(
-            val localRoot: Path? = null,
             val maxResolvedPathChars: Long = DEFAULT_MAX_RESOLVED_PATH_CHARS,
             val allowCustomLocalIterator: Boolean = false,
     )
@@ -681,6 +722,15 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
 
         fun chargeItems(count: Int) {
             traversedItems += count
+        }
+
+        fun consumeItem() {
+            if (traversedItems >= maxItems) {
+                throw TrinoException(GENERIC_USER_ERROR,
+                        "remove_orphan_files exceeded ducklake.cleanup.max-reference-files=$maxItems; " +
+                                "no files were deleted")
+            }
+            traversedItems++
         }
 
         fun tryConsumeItem(): Boolean {

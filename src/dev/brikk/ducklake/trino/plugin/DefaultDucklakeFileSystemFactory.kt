@@ -16,13 +16,54 @@ package dev.brikk.ducklake.trino.plugin
 import com.google.inject.Inject
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.TrinoFileSystemFactory
+import io.trino.filesystem.cache.CacheFileSystemFactory
+import io.trino.filesystem.local.LocalFileSystem
+import io.trino.filesystem.local.LocalFileSystemFactory
+import io.trino.filesystem.switching.SwitchingFileSystemFactory
+import io.trino.filesystem.tracing.TracingFileSystemFactory
+import io.trino.filesystem.tracking.TrackingFileSystemFactory
 import io.trino.spi.security.ConnectorIdentity
 
 class DefaultDucklakeFileSystemFactory @Inject constructor(
     private val fileSystemFactory: TrinoFileSystemFactory,
+    private val schemeFactories: Map<String, @JvmSuppressWildcards TrinoFileSystemFactory>,
 ) : DucklakeFileSystemFactory {
 
     override fun create(identity: ConnectorIdentity): TrinoFileSystem {
         return fileSystemFactory.create(identity)
+    }
+
+    /**
+     * Returns the positively identified built-in [LocalFileSystem] backing `"local"`/`"file"` when
+     * wired through Trino's [io.trino.filesystem.manager.FileSystemModule] factory stack, or `null`
+     * for any custom/unknown delegate so callers fail closed rather than enumerating one local tree
+     * and deleting through a different wrapper.
+     */
+    internal fun verifiedNativeLocalFileSystem(identity: ConnectorIdentity, scheme: String): LocalFileSystem? {
+        if (scheme != "local" && scheme != "file") {
+            return null
+        }
+        if (fileSystemFactory.javaClass == LocalFileSystemFactory::class.java) {
+            return exactLocalFileSystem(fileSystemFactory.create(identity))
+        }
+        if (!isBuiltInFileSystemModuleFactory(fileSystemFactory)) {
+            return null
+        }
+        val schemeFactory = schemeFactories[scheme] ?: return null
+        if (schemeFactory.javaClass != LocalFileSystemFactory::class.java) {
+            return null
+        }
+        return exactLocalFileSystem(schemeFactory.create(identity))
+    }
+
+    private fun exactLocalFileSystem(fileSystem: TrinoFileSystem): LocalFileSystem? =
+        if (fileSystem.javaClass == LocalFileSystem::class.java) fileSystem as LocalFileSystem else null
+
+    private fun isBuiltInFileSystemModuleFactory(factory: TrinoFileSystemFactory): Boolean {
+        val factoryClass = factory.javaClass
+        return factoryClass == TracingFileSystemFactory::class.java ||
+                factoryClass == TrackingFileSystemFactory::class.java ||
+                factoryClass == CacheFileSystemFactory::class.java ||
+                factoryClass == SwitchingFileSystemFactory::class.java
     }
 }

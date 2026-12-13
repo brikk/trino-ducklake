@@ -299,9 +299,10 @@ outcomes rather than returning structured result tables.
   and pages retained data/delete references plus all scheduled-deletion queue entries
   (including young and undated rows) under `ducklake.cleanup.batch-size`, then bounds
   aggregate catalog-reference and filesystem traversal (`ducklake.cleanup.max-reference-files`)
-  plus resolved path sizes before any deletion. Standard native-local roots stream
-  lazily under Trino's local-root mapping (ignoring symlinks) instead of using Trino's
-  eager `LocalFileIterator`; non-standard local wrappers fail closed. Enumeration
+  plus resolved path sizes before any deletion. Positively identified native-local roots
+  stream lazily from `LocalFileSystem.toFilePath` (failing closed on symlinks under root
+  and literal backslashes) instead of using Trino's eager `LocalFileIterator`; unknown
+  local wrappers fail closed. Enumeration
   continues through bounds past the 10,000-file deletion cap so budget exhaustion or
   late invalid entries abort with zero deletions. Before live deletion, a fresh head
   snapshot check aborts on concurrent catalog commits (`TRANSACTION_CONFLICT`); this

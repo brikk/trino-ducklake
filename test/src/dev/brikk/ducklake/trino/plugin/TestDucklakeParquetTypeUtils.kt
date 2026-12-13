@@ -167,6 +167,49 @@ class TestDucklakeParquetTypeUtils {
         }
     }
 
+    @Test
+    fun testMappedStructDropAndReaddSameNameMissTreatsChildAbsentAndRunsWitnessDefault() {
+        val columnIO = columnIO("message m { optional group s { optional int32 x; } }")
+        val targetType = RowType.from(listOf(RowType.field("x", IntegerType.INTEGER)))
+        val parentCol = DucklakeColumn(1L, 1L, null, 1L, 0L, "s", "struct", true, null, null)
+        val newChildX = DucklakeColumn(3L, 2L, null, 1L, 0L, "x", "int32", true, 1L, "42")
+        val oldChildX = DucklakeColumn(2L, 1L, 2L, 1L, 0L, "x", "int32", true, 1L, null)
+        val currentTree = listOf(parentCol, newChildX)
+        val defaults = DucklakeFileDefaults.forFormat10(currentTree)
+
+        val fieldPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                targetType,
+                columnIO.getChild(0),
+                1L,
+                currentTree,
+                listOf(parentCol, oldChildX),
+                mapOf(1L to "s", 2L to "x"),
+                hasNameMap = true,
+                missingField = defaults::missing,
+                authoritativeIds = false)
+
+        assertThat(fieldPlan).isPresent
+        val plan = fieldPlan.get()
+        assertThat(plan.coercion).isNotNull
+        assertThat(defaults.needsRewrite(1L)).isTrue()
+
+        val validBits = LongArray(Bitmap.wordsForBits(2))
+        Bitmap.set(validBits, 0, 0)
+        val witnessFieldBuilder = IntegerType.INTEGER.createBlockBuilder(null, 2)
+        IntegerType.INTEGER.writeInt(witnessFieldBuilder, 999)
+        witnessFieldBuilder.appendNull()
+        val rawWitness = RowBlock.fromNotNullSuppressedFieldBlocks(
+                2,
+                Optional.of(validBits),
+                arrayOf(witnessFieldBuilder.build()))
+        val handle = DucklakeColumnHandle(1L, "s", targetType, true)
+        val rewritten = defaults.rewrite(handle, plan.coercion!!.coerce(rawWitness)) as RowBlock
+
+        assertThat(rewritten.isNull(0)).isFalse()
+        assertThat(rewritten.isNull(1)).isTrue()
+        assertThat(IntegerType.INTEGER.getInt(rewritten.getFieldBlock(0), 0)).isEqualTo(42)
+    }
+
     private fun assertErrorCode(expected: ErrorCodeSupplier, action: () -> Unit) {
         assertThatThrownBy(action)
                 .isInstanceOfSatisfying(TrinoException::class.java) {

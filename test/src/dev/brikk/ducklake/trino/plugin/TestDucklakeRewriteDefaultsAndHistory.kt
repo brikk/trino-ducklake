@@ -364,6 +364,98 @@ class TestDucklakeRewriteDefaultsAndHistory : AbstractDucklakeCrossEngineTest() 
     }
 
     @Test
+    fun ordinaryRewriteOnMappedFileDropAndReaddNestedDefaultDoesNotResurrectOldBytes() {
+        val tableName = "rewrite_mapped_drop_readd_default"
+        val table = "test_schema.$tableName"
+        val externalDir = getIsolatedCatalog().dataDir.parent.resolve("rewrite_mapped_drop_readd")
+        java.nio.file.Files.createDirectories(externalDir)
+        val parquetPath = externalDir.resolve("mapped_struct_source.parquet").toAbsolutePath()
+        try {
+            var preDropSnapshot = 0L
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    // External Parquet file without Parquet field IDs; registered via add_files so
+                    // DuckLake tracks field identity via an authoritative ducklake_name_mapping.
+                    statement.execute(
+                            "COPY (" +
+                                    "SELECT 1 AS id, {'x': 100} AS s, {'x': 101, 'keep': 'k1'} AS s2 " +
+                                    "UNION ALL " +
+                                    "SELECT 2 AS id, NULL::STRUCT(x INT) AS s, NULL::STRUCT(x INT, keep VARCHAR) AS s2 " +
+                                    "UNION ALL " +
+                                    "SELECT 3 AS id, {'x': NULL::INT} AS s, {'x': NULL::INT, 'keep': 'k3'} AS s2" +
+                                    ") TO '$parquetPath' (FORMAT PARQUET)")
+                    statement.execute("CREATE TABLE ducklake_db.$table (" +
+                            "id INT, s STRUCT(x INT), s2 STRUCT(x INT, keep VARCHAR))")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => '$tableName')")
+                }
+            }
+            computeActual("CALL ducklake.system.add_files(" +
+                    "schema_name => 'test_schema', table_name => '$tableName', files => ARRAY['$parquetPath'])")
+            preDropSnapshot = currentSnapshotId()
+
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    // Drop and re-add s.x with a new column_id and DEFAULT 42 (leaving all target
+                    // children of s absent in the mapped file), and drop/re-add s2.x DEFAULT 77
+                    // alongside surviving mapped sibling s2.keep.
+                    statement.execute("ALTER TABLE ducklake_db.$table ADD COLUMN s.tmp INT")
+                    statement.execute("ALTER TABLE ducklake_db.$table DROP COLUMN s.x")
+                    statement.execute("ALTER TABLE ducklake_db.$table ADD COLUMN s.x INTEGER DEFAULT 42")
+                    statement.execute("ALTER TABLE ducklake_db.$table DROP COLUMN s.tmp")
+
+                    statement.execute("ALTER TABLE ducklake_db.$table DROP COLUMN s2.x")
+                    statement.execute("ALTER TABLE ducklake_db.$table ADD COLUMN s2.x INTEGER DEFAULT 77")
+
+                    // Post-evolution file with explicit NULLs, explicit values, and SQL NULL parents.
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES " +
+                            "(4, {'x': NULL}, {'keep': 'k4', 'x': NULL}), " +
+                            "(5, {'x': 555}, {'keep': 'k5', 'x': 777}), " +
+                            "(6, NULL, NULL)")
+                }
+            }
+            assertFileCount(table, 2)
+
+            val query = "SELECT id, s IS NULL, s.x, s2 IS NULL, s2.keep, s2.x FROM $table ORDER BY id"
+            val duckdbQuery = "SELECT id, s IS NULL, s.x, s2 IS NULL, s2.keep, s2.x FROM ducklake_db.$table ORDER BY id"
+            val expected = listOf(
+                    listOf<Any?>(1, false, 42, false, "k1", 77),
+                    listOf<Any?>(2, true, null, true, null, null),
+                    listOf<Any?>(3, false, 42, false, "k3", 77),
+                    listOf<Any?>(4, false, null, false, "k4", null),
+                    listOf<Any?>(5, false, 555, false, "k5", 777),
+                    listOf<Any?>(6, true, null, true, null, null))
+
+            assertThat(computeActual(query).materializedRows.map { it.fields })
+                    .`as`("Trino read before rewrite must treat name-map miss as absent and project defaults")
+                    .isEqualTo(expected)
+            assertThat(duckdbRows(duckdbQuery))
+                    .`as`("DuckDB read before rewrite")
+                    .isEqualTo(expected)
+
+            computeActual("CALL system.rewrite_data_files(schema_name => 'test_schema', table_name => '$tableName')")
+            assertFileCount(table, 1)
+
+            assertThat(computeActual(query).materializedRows.map { it.fields })
+                    .`as`("Trino read after rewrite must not resurrect dropped s.x/s2.x bytes")
+                    .isEqualTo(expected)
+            assertThat(duckdbRows(duckdbQuery))
+                    .`as`("DuckDB read after rewrite must match Trino")
+                    .isEqualTo(expected)
+
+            val historical = computeActual("SELECT id, s IS NULL, s.x, s2.x FROM $table " +
+                    "FOR VERSION AS OF $preDropSnapshot ORDER BY id").materializedRows.map { it.fields }
+            assertThat(historical).containsExactly(
+                    listOf<Any?>(1, false, 100, 101),
+                    listOf<Any?>(2, true, null, null),
+                    listOf<Any?>(3, false, null, null))
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
     fun partialRewriteRefusesDroppedColumnsAndNestedFieldsWhileControlsSucceed() {
         val topDropName = "rv06_top_drop"
         val topDropTable = "test_schema.$topDropName"

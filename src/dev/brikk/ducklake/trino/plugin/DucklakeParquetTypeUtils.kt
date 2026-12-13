@@ -531,30 +531,25 @@ object DucklakeParquetTypeUtils {
         fun children(columnId: Long): List<DucklakeColumn> = childrenByParent[columnId].orEmpty()
 
         fun resolveChild(group: GroupColumnIO, child: DucklakeColumn): ColumnIO? {
-            sourceNamesByFieldId[child.columnId]?.let { sourceName ->
-                return childByName(group, sourceName)
+            if (hasNameMap) {
+                return sourceNamesByFieldId[child.columnId]?.let { sourceName ->
+                    childByName(group, sourceName)
+                }
             }
-            if (!hasNameMap) {
-                directChildWithFieldId(group, child.columnId)?.let { return it }
-                if (authoritativeIds && (0 until group.childrenCount).any { group.getChild(it).type.id != null }) {
-                    if ((0 until group.childrenCount).any { group.getChild(it).type.id == null }) throw TrinoException(NOT_SUPPORTED,
-                        "Cannot prove absent final-1.1 nested field in a partially ID-annotated Parquet group")
-                    return null
-                }
-                val era = eraById[child.columnId]
-                if (era != null) {
-                    childByName(group, era.columnName)?.let { return it }
-                }
-                if (eraColumnsAbsent() || era != null) {
-                    return childByName(group, child.columnName)
-                }
+            directChildWithFieldId(group, child.columnId)?.let { return it }
+            if (authoritativeIds && (0 until group.childrenCount).any { group.getChild(it).type.id != null }) {
+                if ((0 until group.childrenCount).any { group.getChild(it).type.id == null }) throw TrinoException(NOT_SUPPORTED,
+                    "Cannot prove absent final-1.1 nested field in a partially ID-annotated Parquet group")
                 return null
             }
-            // Nested source names may be absent from the map. Legacy reads fall back to names;
-            // final-1.1 evolution requires authoritative nested stable IDs.
-            if (authoritativeIds) throw TrinoException(NOT_SUPPORTED,
-                "Final-1.1 nested name-map file evolution requires authoritative nested stable IDs")
-            return childByName(group, child.columnName)
+            val era = eraById[child.columnId]
+            if (era != null) {
+                childByName(group, era.columnName)?.let { return it }
+            }
+            if (eraColumnsAbsent() || era != null) {
+                return childByName(group, child.columnName)
+            }
+            return null
         }
 
         private fun eraColumnsAbsent(): Boolean = eraById.isEmpty()

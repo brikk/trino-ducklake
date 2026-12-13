@@ -2,7 +2,7 @@
 
 ## Current selection
 
-Both builds consume released catalog **0.19.0**, with DuckDB JDBC
+Both builds consume released catalog **0.20.0**, with DuckDB JDBC
 **2.0.1.0** and test-only Java Quack JDBC **0.13.0**. This adopts the library, not
 default-on final-1.1 planning. All three modules remain in lockstep:
 

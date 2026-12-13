@@ -1,5 +1,5 @@
-# Maven Central release 0.19.0 (tag v0.19.0, release commit 33ecd86b450d8a835c696e2c0b5d8d2a7262354f).
-aaeda4c691e236252d4670f690a6410e4db5d266b859726198877107c4aa32ac  ducklake-catalog-0.19.0.jar
-2103160396b6e8f1f9f5db856eb29d8e0af2c933c9e70a38e8689f972be96d85  ducklake-catalog-0.19.0-test-fixtures.jar
-2b55d2ffcb0f41718f5fec5356ec106213fa622aa93922680fd64030e67d06f9  ducklake-test-corpus-replay-0.19.0.jar
-d48d254b5b422e44e64b21e90902e53f5fd372f0df9dc2da8633985776c5a3d1  slt-format-0.19.0.jar
+# Maven Central release 0.20.0 (tag v0.20.0, release commit 1a663ee654e00eb9b073c07a56d690f20af8c3c1).
+079a7c847279ddfc09c9d01338aeaabf6d5643f5d318fe378924619bb5aa1c8b  ducklake-catalog-0.20.0.jar
+2103160396b6e8f1f9f5db856eb29d8e0af2c933c9e70a38e8689f972be96d85  ducklake-catalog-0.20.0-test-fixtures.jar
+2b55d2ffcb0f41718f5fec5356ec106213fa622aa93922680fd64030e67d06f9  ducklake-test-corpus-replay-0.20.0.jar
+d48d254b5b422e44e64b21e90902e53f5fd372f0df9dc2da8633985776c5a3d1  slt-format-0.20.0.jar

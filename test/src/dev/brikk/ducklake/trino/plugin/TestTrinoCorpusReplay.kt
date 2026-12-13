@@ -70,12 +70,13 @@ class TestTrinoCorpusReplay {
     @Test
     fun `corpus lake reads mirror through trino`() {
         val discovery = CorpusRunner(corpusRoot, skipList)
-        val dirsProp = System.getProperty("ducklake.corpus.dirs", "general,catalog,time_travel,view")
+        val dirsProp = System.getProperty("ducklake.corpus.dirs", DEFAULT_CORPUS_DIRS)
+        val selectedDirs = parseSelectedDirs(dirsProp)
         val files =
-            if (dirsProp == "all") {
+            if (selectedDirs.any { it == "all" }) {
                 discovery.discover()
             } else {
-                dirsProp.split(',').flatMap { discovery.discover(it.trim()) }
+                selectedDirs.flatMap { discovery.discover(it) }
             }
         assertThat(files).isNotEmpty()
 
@@ -95,8 +96,14 @@ class TestTrinoCorpusReplay {
         assertThat(report.crashes)
             .withFailMessage { "harness crashes:\n" + report.summary(maxFailures = 40) }
             .isEmpty()
+        assertThat(report.totalMirrorFailures)
+            .withFailMessage { "trino mirror failures:\n" + report.summary(maxFailures = 40) }
+            .isZero()
+        assertThat(report.totalMirrorGateFailures)
+            .withFailMessage { "trino mirror gate failures:\n" + report.summary(maxFailures = 40) }
+            .isZero()
         assertThat(report.totalPassed).isGreaterThan(50)
-        report.requireMirrorPasses(1)
+        verifyMirrorCoverage(dirsProp, report)
     }
 
     private fun replay(files: List<Path>): List<FileResult> =
@@ -116,5 +123,60 @@ class TestTrinoCorpusReplay {
 
     companion object {
         private const val CHUNK_SIZE = 30
+        internal const val DEFAULT_CORPUS_DIRS = "general,catalog,time_travel,view"
+        private const val MIN_SELECTIVE_MIRROR_PASSES = 1
+
+        // Measured on the pinned corpus (1f386d51, DuckDB 2.0.1.0, catalog 0.19.0) across Trino 483/484:
+        // general=10, catalog=10, time_travel=11, view=0 (all views are DuckDB-dialect) -> 31 total.
+        internal val STARTER_DIR_MIN_MIRROR_PASSES: Map<String, Int> = mapOf(
+            "general" to 10,
+            "catalog" to 10,
+            "time_travel" to 11,
+        )
+
+        internal fun parseSelectedDirs(dirsProp: String): List<String> =
+            dirsProp.split(',')
+                .map { it.trim().trimEnd('/') }
+                .filter { it.isNotEmpty() }
+                .distinct()
+
+        internal fun requiredDirectoryMirrorPasses(dirsProp: String): Map<String, Int> {
+            val selected = parseSelectedDirs(dirsProp)
+            if (selected.any { it == "all" }) {
+                return STARTER_DIR_MIN_MIRROR_PASSES
+            }
+            return STARTER_DIR_MIN_MIRROR_PASSES.filterKeys { it in selected }
+        }
+
+        internal fun requiredMirrorPasses(dirsProp: String): Int =
+            maxOf(MIN_SELECTIVE_MIRROR_PASSES, requiredDirectoryMirrorPasses(dirsProp).values.sum())
+
+        internal fun mirrorPassesByTopLevelDir(report: CorpusReport): Map<String, Int> =
+            report.files
+                .groupBy { it.path.replace('\\', '/').substringBefore('/') }
+                .mapValues { (_, files) -> files.sumOf { it.queryCoverage?.mirrorPasses ?: 0 } }
+
+        internal fun verifyMirrorCoverage(dirsProp: String, report: CorpusReport) {
+            report.requireMirrorPasses(requiredMirrorPasses(dirsProp))
+            verifyDirectoryMirrorCoverage(
+                dirsProp = dirsProp,
+                mirrorPassesByDir = mirrorPassesByTopLevelDir(report),
+                summary = { report.summary(maxFailures = 40) },
+            )
+        }
+
+        internal fun verifyDirectoryMirrorCoverage(
+            dirsProp: String,
+            mirrorPassesByDir: Map<String, Int>,
+            summary: () -> String,
+        ) {
+            val shortfalls = requiredDirectoryMirrorPasses(dirsProp).mapNotNull { (dir, minPasses) ->
+                val actual = mirrorPassesByDir[dir] ?: 0
+                if (actual < minPasses) "$dir: expected at least $minPasses mirror passes, got $actual" else null
+            }
+            check(shortfalls.isEmpty()) {
+                "trino corpus mirror coverage below threshold (${shortfalls.joinToString("; ")}):\n${summary()}"
+            }
+        }
     }
 }

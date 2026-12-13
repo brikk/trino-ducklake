@@ -298,7 +298,7 @@ open class TestDucklakeCrossEngineCatalogMetadata
 
             computeActual("COMMENT ON VIEW $schemaName.v2 IS 'a view with a comment'")
             val afterComment = readCurrentSchemaVersion(catalog)
-            assertThat(afterComment).`as`("COMMENT ON VIEW (replaceViewMetadata) bumps schema_version").isGreaterThan(afterRename)
+            assertThat(afterComment).`as`("COMMENT ON VIEW (setViewTag) bumps schema_version").isGreaterThan(afterRename)
 
             computeActual("DROP VIEW $schemaName.v2")
             val afterDropView = readCurrentSchemaVersion(catalog)

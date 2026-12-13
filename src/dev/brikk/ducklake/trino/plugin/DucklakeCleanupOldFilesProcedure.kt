@@ -168,7 +168,7 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
             return true
         }
         return try {
-            !fileSystem.directoryExists(candidate.location).orElse(false)
+            fileSystem.directoryExists(candidate.location).map { exists -> !exists }.orElse(false)
         }
         catch (probeError: IOException) {
             error.addSuppressed(probeError)

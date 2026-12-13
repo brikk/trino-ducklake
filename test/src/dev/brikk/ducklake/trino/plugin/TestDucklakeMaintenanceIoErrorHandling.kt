@@ -232,15 +232,96 @@ class TestDucklakeMaintenanceIoErrorHandling {
         assertThat(dirFile).isRegularFile()
         assertThat(queued()).containsExactly(before.first())
 
-        // When the directory is actually absent after throwing NoSuchFileException, it counts as reclaimed.
+        // When the directory is actually absent (directoryExists == Optional.of(false)), it counts as reclaimed.
+        var postDeleteProbedFalse = false
         faultFs.onDeleteDirectory = { location ->
             assertThat(location).isEqualTo(dirLocation)
             nativeFileSystem.deleteDirectory(location)
             throw NoSuchFileException("directory already deleted concurrently")
         }
+        faultFs.onDirectoryExists = { location ->
+            nativeFileSystem.directoryExists(location).also { exists ->
+                if (location == dirLocation && exists == Optional.of(false)) postDeleteProbedFalse = true
+            }
+        }
         runCleanup(faultFs)
+        assertThat(postDeleteProbedFalse).isTrue()
         assertThat(warehouse.resolve("dir-absent.lance")).doesNotExist()
         assertThat(queued()).isEmpty()
+    }
+
+    @Test
+    fun cleanupOldFilesDirectoryNotFoundWithInconclusiveProbeLeavesRowQueued() {
+        val remaining = plant("dir-inconclusive.lance/data/part-1.lance")
+        schedule(9001, "dir-inconclusive.lance")
+        val before = queued()
+        val dirLocation = Location.of("local:///warehouse/dir-inconclusive.lance")
+
+        for (error in listOf(FileNotFoundException("child vanished"), NoSuchFileException("child vanished"))) {
+            var deleteAttempted = false
+            val faultFs = FaultInjectingFileSystem(nativeFileSystem).apply {
+                onDirectoryExists = { location ->
+                    if (location == dirLocation && deleteAttempted) Optional.empty()
+                    else nativeFileSystem.directoryExists(location)
+                }
+                onDeleteDirectory = {
+                    deleteAttempted = true
+                    throw error
+                }
+            }
+            assertThatThrownBy { runCleanup(faultFs) }.isInstanceOfSatisfying(TrinoException::class.java) { failure ->
+                assertThat(failure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
+                assertThat(failure.cause).isSameAs(error)
+            }
+            assertThat(remaining).isRegularFile()
+            assertThat(queued()).containsExactlyElementsOf(before)
+        }
+
+        // Control: explicit Optional.of(false) after directory deletion counts as reclaimed.
+        var deleteAttempted = false
+        val controlFs = FaultInjectingFileSystem(nativeFileSystem).apply {
+            onDirectoryExists = { location ->
+                if (location == dirLocation && deleteAttempted) Optional.of(false)
+                else nativeFileSystem.directoryExists(location)
+            }
+            onDeleteDirectory = { location ->
+                deleteAttempted = true
+                nativeFileSystem.deleteDirectory(location)
+                throw FileNotFoundException("already removed")
+            }
+        }
+        runCleanup(controlFs)
+        assertThat(warehouse.resolve("dir-inconclusive.lance")).doesNotExist()
+        assertThat(queued()).isEmpty()
+    }
+
+    @Test
+    fun cleanupOldFilesDirectoryNotFoundWithProbeIoExceptionLeavesRowQueued() {
+        val remaining = plant("dir-probe-fail.lance/data/part.lance")
+        schedule(9001, "dir-probe-fail.lance")
+        val before = queued()
+        val dirLocation = Location.of("local:///warehouse/dir-probe-fail.lance")
+        val childVanished = FileNotFoundException("child vanished during recursive walk")
+        val probeError = IOException("directoryExists stat failed")
+
+        var deleteAttempted = false
+        val faultFs = FaultInjectingFileSystem(nativeFileSystem).apply {
+            onDirectoryExists = { location ->
+                if (location == dirLocation && deleteAttempted) throw probeError
+                nativeFileSystem.directoryExists(location)
+            }
+            onDeleteDirectory = {
+                deleteAttempted = true
+                throw childVanished
+            }
+        }
+        assertThatThrownBy { runCleanup(faultFs) }.isInstanceOfSatisfying(TrinoException::class.java) { failure ->
+            assertThat(failure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
+            assertThat(failure.cause).isSameAs(childVanished)
+            assertThat(childVanished.suppressed).contains(probeError)
+        }
+        assertThat(remaining).isRegularFile()
+        assertThat(queued()).containsExactlyElementsOf(before)
     }
 
     // ---- RV-26b: remove_orphan_files ----

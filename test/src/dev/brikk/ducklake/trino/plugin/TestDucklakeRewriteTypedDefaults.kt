@@ -152,6 +152,77 @@ class TestDucklakeRewriteTypedDefaults : AbstractDucklakeCrossEngineTest() {
         }
     }
 
+    @Test
+    fun olderInlinedRowsProjectNestedUuidBlobAndTimeInitialDefaults() {
+        val tableName = "inlined_nested_uuid_blob_time_defaults"
+        val table = "test_schema.$tableName"
+        try {
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("CREATE TABLE ducklake_db.$table (id INT, s STRUCT(a INT))")
+                    statement.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 100, " +
+                            "schema => 'test_schema', table_name => '$tableName')")
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES (1, {'a': 10}), (2, NULL)")
+                }
+            }
+            assertRowsStayedInlined(tableName, 2L)
+
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("ALTER TABLE ducklake_db.$table " +
+                            "ADD COLUMN s.u UUID DEFAULT UUID '12345678-1234-5678-9abc-def012345678'")
+                    statement.execute("ALTER TABLE ducklake_db.$table " +
+                            "ADD COLUMN s.b BLOB DEFAULT '\\x01AB\\xFE'::BLOB")
+                    statement.execute("ALTER TABLE ducklake_db.$table " +
+                            "ADD COLUMN s.t TIME DEFAULT TIME '07:08:09.654321'")
+                }
+            }
+            assertRowsStayedInlined(tableName, 2L)
+
+            val trinoQuery = """
+                SELECT
+                    id,
+                    s IS NULL,
+                    s.a,
+                    CAST(s.u AS VARCHAR),
+                    to_hex(s.b),
+                    CAST(s.t AS VARCHAR)
+                FROM $table
+                ORDER BY id
+            """.trimIndent()
+            val duckdbQuery = """
+                SELECT
+                    id,
+                    s IS NULL,
+                    s.a,
+                    CAST(s.u AS VARCHAR),
+                    hex(s.b),
+                    CAST(s.t AS VARCHAR)
+                FROM ducklake_db.$table
+                ORDER BY id
+            """.trimIndent()
+            val expected = listOf(
+                    listOf<Any?>(
+                            1,
+                            false,
+                            10,
+                            "12345678-1234-5678-9abc-def012345678",
+                            "014142FE",
+                            "07:08:09.654321"),
+                    listOf<Any?>(2, true, null, null, null, null))
+
+            assertThat(computeActual(trinoQuery).materializedRows.map { it.fields })
+                    .`as`("Trino inlined read must decode nested UUID/BLOB/TIME initial defaults for older inlined rows")
+                    .isEqualTo(expected)
+            assertThat(duckdbRows(duckdbQuery))
+                    .`as`("DuckDB inlined read must match Trino")
+                    .isEqualTo(expected)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
     private fun currentSnapshotId(): Long {
         val isolated = getIsolatedCatalog()
         val config = DucklakeConfig()

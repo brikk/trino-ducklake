@@ -121,15 +121,19 @@ object InlinedNestedFieldMapper {
                 val eraNames = children.map { eraById[it.columnId]?.columnName }
                 // A field ADDED after this inlined era (absent from eraById) projects its
                 // initial_default for rows that predate it — the nested-field variant of the
-                // top-level ADD COLUMN ... DEFAULT rule. Parsed to the field's native value; an
-                 // unparseable / typeless default degrades to null.
+                // top-level ADD COLUMN ... DEFAULT rule. Parsed to the field's native value;
+                // invalid or unsupported defaults fail loudly rather than degrading to NULL.
                 val defaults =
                     children.mapIndexed { i, child ->
                         val default = child.initialDefault
                         if (default != null && eraById[child.columnId] == null) {
-                            runCatching {
-                                DucklakePartitionValueParser.parseIdentity(type.fields[i].type, default)
-                            }.getOrNull()
+                            DucklakeReadSupport.parseInitialDefault(
+                                child.columnId,
+                                child.columnName,
+                                type.fields[i].type,
+                                default,
+                                "inlined nested initial_default",
+                                DucklakeColumnHandle.catalogTypeMetadata(child.columnType))
                         } else {
                             null
                         }

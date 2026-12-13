@@ -56,6 +56,75 @@ import java.util.function.Supplier
 
 class TestDucklakeProjectionFailures {
     @Test
+    fun malformedInlinedNestedInitialDefaultFailsLoudly() {
+        val malformedCases = listOf(
+            BIGINT to "not-a-number",
+            UUID to "1-2-3-4-5",
+            VARBINARY to "\\xZZ",
+            TIME_MICROS to "25:00:00",
+            TIME_MICROS to "12:34:56.123456789")
+        for ((fieldType, badDefault) in malformedCases) {
+            val structType = RowType.from(listOf(RowType.field("a", BIGINT), RowType.field("added", fieldType)))
+            val currentTree = listOf(
+                DucklakeColumn(1L, 1L, null, 1L, 0L, "s", "struct", true, null, null),
+                DucklakeColumn(2L, 1L, null, 1L, 0L, "a", "int64", true, 1L, null),
+                DucklakeColumn(3L, 2L, null, 1L, 1L, "added", "varchar", true, 1L, badDefault))
+            val eraTree = currentTree.take(2)
+
+            assertThatThrownBy {
+                InlinedNestedFieldMapper.build(listOf(1L to structType), currentTree, eraTree)
+            }
+                .isInstanceOfSatisfying(TrinoException::class.java) {
+                    assertThat(it.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
+                    assertThat(it.cause).isNotNull()
+                }
+                .hasMessageContaining("inlined nested initial_default")
+                .hasMessageContaining("added")
+
+            val catalog = Proxy.newProxyInstance(
+                DucklakeCatalog::class.java.classLoader, arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
+                when (method.name) {
+                    "readSession" -> (args[0] as Supplier<*>).get()
+                    "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(args[0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
+                    "getSpecVersion" -> "1.0"
+                    "getAllColumnsWithParentage" -> if ((args[1] as Long) <= 1L) eraTree else currentTree
+                    "getTableColumns" -> listOf(currentTree.first())
+                    "readInlinedData" -> listOf(listOf("{'a': 10}"))
+                    "resolveSchemaVersionSnapshot" -> 1L
+                    else -> error("Unexpected catalog call ${method.name}")
+                }
+            } as DucklakeCatalog
+            val provider = DucklakePageSourceProvider(TrinoFileSystemFactory { MemoryFileSystem() }, FileFormatDataSourceStats(),
+                ParquetReaderOptions.builder().withSmallFileThreshold(DataSize.ofBytes(0)).build(),
+                catalog, DucklakeConfig(), DucklakeTypeConverter(TESTING_TYPE_MANAGER))
+            val handle = DucklakeColumnHandle(1L, "s", structType, true)
+            assertThatThrownBy {
+                provider.createPageSource(null, SESSION, DucklakeInlinedSplit(1L, 1L, 2L), DucklakeTableHandle("main", "t", 1L, 2L),
+                    Optional.empty(), listOf(handle), DynamicFilter.EMPTY).use { source ->
+                    while (!source.isFinished) {
+                        source.nextSourcePage
+                    }
+                }
+            }
+                .isInstanceOfSatisfying(TrinoException::class.java) {
+                    assertThat(it.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
+                    assertThat(it.cause).isNotNull()
+                }
+                .hasMessageContaining("inlined nested initial_default")
+                .hasMessageContaining("added")
+        }
+
+        // A field already present in the inlined era must not parse its unused initial_default.
+        val structType = RowType.from(listOf(RowType.field("a", BIGINT), RowType.field("added", UUID)))
+        val fullTree = listOf(
+            DucklakeColumn(1L, 1L, null, 1L, 0L, "s", "struct", true, null, null),
+            DucklakeColumn(2L, 1L, null, 1L, 0L, "a", "int64", true, 1L, null),
+            DucklakeColumn(3L, 1L, null, 1L, 1L, "added", "uuid", true, 1L, "invalid-but-present-in-era"))
+        val mapping = InlinedNestedFieldMapper.build(listOf(1L to structType), fullTree, fullTree)[1L] as InlinedTextFieldMapping.Struct
+        assertThat(mapping.defaults).containsExactly(null, null)
+    }
+
+    @Test
     fun uuidBlobAndTimeInitialDefaultsDecodeAndMalformedValuesFailLoudly() {
         val uuidVal = "550e8400-e29b-41d4-a716-446655440000"
         assertThat(DucklakeReadSupport.parseInitialDefault(1L, "u", UUID, uuidVal, "initial_default"))

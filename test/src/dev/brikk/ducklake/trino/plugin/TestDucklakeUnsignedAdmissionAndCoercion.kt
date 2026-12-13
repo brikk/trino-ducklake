@@ -201,6 +201,31 @@ class TestDucklakeUnsignedAdmissionAndCoercion {
         assertAddFilesRejected(u8Schema, "decimal(2,0)")
         assertAddFilesRejected(u8Schema, "decimal(3,1)")
 
+        // General DecimalType -> DecimalType admission requires both source.scale <= target.scale
+        // and (source.precision - source.scale) <= (target.precision - target.scale).
+        DucklakeAddFilesTypeChecker.checkCompatible(
+                DecimalType.createDecimalType(12, 4),
+                DecimalType.createDecimalType(10, 2),
+                "v",
+                "f.parquet",
+                "t")
+        DucklakeAddFilesTypeChecker.checkCompatible(
+                DecimalType.createDecimalType(12, 4),
+                DecimalType.createDecimalType(8, 0),
+                "v",
+                "f.parquet",
+                "t")
+        for ((target, source) in listOf(
+                DecimalType.createDecimalType(11, 4) to DecimalType.createDecimalType(10, 2),
+                DecimalType.createDecimalType(12, 4) to DecimalType.createDecimalType(10, 0),
+                DecimalType.createDecimalType(20, 2) to DecimalType.createDecimalType(20, 0),
+                DecimalType.createDecimalType(12, 2) to DecimalType.createDecimalType(10, 4))) {
+            assertThatThrownBy {
+                DucklakeAddFilesTypeChecker.checkCompatible(target, source, "v", "f.parquet", "t")
+            }.`as`("add_files decimal %s -> %s", source, target)
+                    .isInstanceOf(DucklakeAddFilesException::class.java)
+        }
+
         // Unsigned decimal admission helper directly rejects narrow integer-digit targets.
         assertThatThrownBy {
             DucklakeAddFilesTypeChecker.checkUnsignedDecimalCompatible(
@@ -332,6 +357,21 @@ class TestDucklakeUnsignedAdmissionAndCoercion {
         val disabledGuard = newStatsGuard(footerInspectionEnabled = false)
         val disabledSession = disabledGuard.newSession(SESSION, tempDir.toString(), listOf(bigintCol), nameMaps)
         assertThat(disabledSession.canSafelyExclude(dataFile(50L, i64Control, 10L), bigintCol, u32Pred)).isFalse()
+
+        // Physical DECIMAL(10, 2) under DECIMAL(11, 4) (8 > 7 integer digits) retains conservatively in guard,
+        // while DECIMAL(10, 2) under DECIMAL(12, 4) (8 <= 8) prunes disjoint ranges safely.
+        val dec10Scale2File = writeDuckdbParquet(
+                tempDir.resolve("dec10_2.parquet"),
+                "SELECT CAST(10.00 AS DECIMAL(10, 2)) AS v UNION ALL SELECT CAST(20.00 AS DECIMAL(10, 2))")
+        val dec11Scale4Col = DucklakeColumnHandle(1L, "v", DecimalType.createDecimalType(11, 4), true)
+        val dec12Scale4Col = DucklakeColumnHandle(1L, "v", DecimalType.createDecimalType(12, 4), true)
+        val decDisjointPred = ColumnRangePredicate(1L, "500.0000", "500.0000")
+        assertThat(guard.newSession(SESSION, tempDir.toString(), listOf(dec11Scale4Col), nameMaps)
+                .canSafelyExclude(dataFile(60L, dec10Scale2File, 10L), dec11Scale4Col, decDisjointPred))
+                .isFalse()
+        assertThat(guard.newSession(SESSION, tempDir.toString(), listOf(dec12Scale4Col), nameMaps)
+                .canSafelyExclude(dataFile(61L, dec10Scale2File, 10L), dec12Scale4Col, decDisjointPred))
+                .isTrue()
     }
 
     private fun newStatsGuard(footerInspectionEnabled: Boolean): DucklakeCatalogStatsGuard {

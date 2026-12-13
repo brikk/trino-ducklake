@@ -625,7 +625,10 @@ internal class DucklakeCatalogStatsGuard(
                 leafIndex: Int,
                 columnId: Long,
                 targetType: DecimalType): Verdict {
-            if (leaf.logicalTypeAnnotation !is DecimalLogicalTypeAnnotation) {
+            val decimalAnnotation = leaf.logicalTypeAnnotation as? DecimalLogicalTypeAnnotation
+                    ?: return Verdict.Unknown
+            if (decimalAnnotation.scale !in 0..targetType.scale ||
+                    (decimalAnnotation.precision - decimalAnnotation.scale) > (targetType.precision - targetType.scale)) {
                 return Verdict.Unknown
             }
             val stat = DucklakeStatsExtractor.extractStats(

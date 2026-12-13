@@ -26,15 +26,20 @@ import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.spi.type.LongTimestamp
+import io.trino.spi.type.LongTimestampWithTimeZone
 import io.trino.spi.type.MapType
 import io.trino.spi.type.RealType.REAL
 import io.trino.spi.type.RowType
+import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimestampType
+import io.trino.spi.type.TimestampWithTimeZoneType
 import io.trino.spi.type.Type
 import io.trino.spi.type.TypeUtils.readNativeValue
 import io.trino.spi.type.TypeUtils.writeNativeValue
 import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit
+import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation
 import org.apache.parquet.schema.PrimitiveType
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 
@@ -46,6 +51,7 @@ import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
  * directly:
  *  - signed/unsigned `INT32` / `INT64` -> `REAL` / `DOUBLE`
  *  - `INT32 (DATE)` -> `TIMESTAMP(p)` (all short and long precisions)
+ *  - `INT64 (TIMESTAMP(MILLIS))` -> long `TIMESTAMP(p) WITH TIME ZONE` (e.g. DuckLake `timestamptz`)
  *
  * Nested containers (`ROW`, `ARRAY`, `MAP`) wrap child coercions so promoted fields inside structs,
  * lists, and maps coerce identically while preserving NULLs at every level.
@@ -83,6 +89,7 @@ internal object DucklakeParquetPromotedCoercion {
             REAL -> integerToFloatingCoercion(REAL, primitiveName, annotation)
             DOUBLE -> integerToFloatingCoercion(DOUBLE, primitiveName, annotation)
             is TimestampType -> dateToTimestampCoercion(targetType, primitiveName, annotation)
+            is TimestampWithTimeZoneType -> timestampMillisToLongTimestampTzCoercion(targetType, primitiveName, annotation)
             else -> null
         }
     }
@@ -142,6 +149,18 @@ internal object DucklakeParquetPromotedCoercion {
             return null
         }
         return if (targetType.isShort) DateToShortTimestamp(targetType) else DateToLongTimestamp(targetType)
+    }
+
+    private fun timestampMillisToLongTimestampTzCoercion(
+            targetType: TimestampWithTimeZoneType,
+            primitiveName: PrimitiveTypeName,
+            annotation: org.apache.parquet.schema.LogicalTypeAnnotation?): DucklakeBlockCoercion? {
+        val isMillisTimestamp = primitiveName == PrimitiveTypeName.INT64 &&
+                (annotation as? TimestampLogicalTypeAnnotation)?.unit == TimeUnit.MILLIS
+        if (targetType.isShort || !isMillisTimestamp) {
+            return null
+        }
+        return TimestampMillisToLongTimestampTz(targetType)
     }
 
     internal fun unsignedIntToLong(raw: Int, bitWidth: Int): Long = when (bitWidth) {
@@ -282,6 +301,18 @@ internal object DucklakeParquetPromotedCoercion {
             else targetType.writeObject(
                     builder,
                     LongTimestamp(dateDaysToNanoTimestampEpochMicros(DATE.getInt(source, position)), 0))
+        }
+    }
+
+    private class TimestampMillisToLongTimestampTz(
+            override val targetType: TimestampWithTimeZoneType) : DucklakeBlockCoercion {
+        override val readType: Type = BIGINT
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) builder.appendNull()
+            else targetType.writeObject(
+                    builder,
+                    LongTimestampWithTimeZone.fromEpochMillisAndFraction(BIGINT.getLong(source, position), 0, UTC_KEY))
         }
     }
 

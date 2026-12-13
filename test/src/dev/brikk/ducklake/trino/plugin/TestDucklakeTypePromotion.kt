@@ -77,11 +77,32 @@ class TestDucklakeTypePromotion {
     }
 
     @Test
-    fun timestampToTimestampTzAllowedButNotReverse() {
-        val ts = TimestampType.createTimestampType(6)
-        val tstz = TimestampWithTimeZoneType.createTimestampWithTimeZoneType(6)
-        assertThat(DucklakeTypePromotion.isWidening(ts, tstz)).isTrue()
-        assertThat(DucklakeTypePromotion.isWidening(tstz, ts)).isFalse()
+    fun timestampToTimestampTzPrecisionContract() {
+        for (srcPrecision in 0..12) {
+            val ts = TimestampType.createTimestampType(srcPrecision)
+            for (dstPrecision in 0..12) {
+                val tstz = TimestampWithTimeZoneType.createTimestampWithTimeZoneType(dstPrecision)
+                val expected = srcPrecision <= dstPrecision && dstPrecision <= 6
+                assertThat(DucklakeTypePromotion.isWidening(ts, tstz))
+                        .`as`("TIMESTAMP(%d) -> TIMESTAMP(%d) WITH TIME ZONE", srcPrecision, dstPrecision)
+                        .isEqualTo(expected)
+                assertThat(DucklakeTypePromotion.isWidening(tstz, ts))
+                        .`as`("TIMESTAMP(%d) WITH TIME ZONE -> TIMESTAMP(%d)", dstPrecision, srcPrecision)
+                        .isFalse()
+            }
+        }
+    }
+
+    @Test
+    fun timestampTzPrecisionChangesRejectedExceptNoOp() {
+        val microsTz = TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS
+        assertThat(DucklakeTypePromotion.isWidening(microsTz, microsTz)).isTrue()
+        for (precision in listOf(0, 3, 5, 7, 9, 12)) {
+            val other = TimestampWithTimeZoneType.createTimestampWithTimeZoneType(precision)
+            assertThat(DucklakeTypePromotion.isWidening(microsTz, other))
+                    .`as`("TIMESTAMP(6) WITH TIME ZONE -> TIMESTAMP(%d) WITH TIME ZONE", precision)
+                    .isFalse()
+        }
     }
 
     @Test

@@ -48,7 +48,10 @@ class TestR07CancellationFanout {
                 reads.forEach { read -> assertThatThrownBy { read.get(5, TimeUnit.SECONDS) }.isInstanceOf(ExecutionException::class.java) }
                 c.cancelQuery("query")
                 assertThat(probes.map { it.cancels.get() }).containsExactly(1, 1, 1)
-                assertThat(c.queryRead("query", Supplier { 7 })).isEqualTo(7)
+                // Late callback on the cancelled query ID is rejected by its tombstone; a fresh query recovers.
+                assertThatThrownBy { c.queryRead("query", Supplier { 7 }) }
+                    .isInstanceOf(java.util.concurrent.CancellationException::class.java)
+                assertThat(c.queryRead("query-recovery", Supplier { 7 })).isEqualTo(7)
             } finally {
                 probes.forEach { it.release.countDown() }
                 executor.shutdownNow()
@@ -69,16 +72,19 @@ class TestR07CancellationFanout {
             try {
                 val cancellation = executor.submit { c.cancelQuery("query") }
                 check(cancelEntered.await(5, TimeUnit.SECONDS))
-                // This must both register and deregister while the first driver's cancel is held.
-                val other = executor.submit<Int> { c.queryRead("query", Supplier { 9 }) }
+                // Another query must both register and deregister while the first driver's cancel is held.
+                val other = executor.submit<Int> { c.queryRead("other-query", Supplier { 9 }) }
                 assertThat(other.get(2, TimeUnit.SECONDS)).isEqualTo(9)
+                // Late callback on the cancelled query ID is rejected without blocking on the driver cancel.
+                assertThatThrownBy { c.queryRead("query", Supplier { 9 }) }
+                    .isInstanceOf(java.util.concurrent.CancellationException::class.java)
                 probe.release.countDown()
                 assertThatThrownBy { read.get(2, TimeUnit.SECONDS) }.isInstanceOf(ExecutionException::class.java)
                 c.cancelQuery("query") // First read's final cleanup has already removed its control.
                 assertThat(probe.cancels.get()).isEqualTo(1)
                 cancelRelease.countDown()
                 cancellation.get(5, TimeUnit.SECONDS)
-                assertThat(c.queryRead("query", Supplier { 11 })).isEqualTo(11)
+                assertThat(c.queryRead("query-after-cancel", Supplier { 11 })).isEqualTo(11)
             } finally {
                 cancelRelease.countDown()
                 probe.release.countDown()
@@ -111,15 +117,17 @@ class TestR07CancellationFanout {
         } }
     }
 
-    @Test fun scopedCancellationStopsOnlyTargetScopeWithoutCancellingSiblingRead() {
+    @Test fun scopedCancellationJdbcFailureDoesNotPoisonSiblingOnSharedQuery() {
         FaultDriver().use { driver -> driver.catalog().use { jdbc ->
             val c = PagedDucklakeCatalog(jdbc, DucklakeConfig())
             val executor = Executors.newFixedThreadPool(2)
             val targetScope = Any()
             val siblingScope = Any()
-            val target = executor.submit<String?> { c.queryRead("q-shared", targetScope, Supplier { jdbc.getSpecVersion() }) }
+            // Route through PagedDucklakeCatalog.getSpecVersion() so both callbacks go through attemptInView.
+            val target = executor.submit<String?> { c.queryRead("q-shared", targetScope, Supplier { c.getSpecVersion() }) }
             val targetProbe = driver.next()
-            val sibling = executor.submit<String?> { c.queryRead("q-shared", siblingScope, Supplier { jdbc.getSpecVersion() }) }
+            targetProbe.executeFailure = SQLException("statement cancelled by scope", "57014")
+            val sibling = executor.submit<String?> { c.queryRead("q-shared", siblingScope, Supplier { c.getSpecVersion() }) }
             val siblingProbe = driver.next()
             try {
                 c.cancelScope(targetScope)
@@ -127,9 +135,22 @@ class TestR07CancellationFanout {
                 assertThat(siblingProbe.cancels.get()).isZero()
 
                 targetProbe.release.countDown()
-                siblingProbe.release.countDown()
                 assertThatThrownBy { target.get(5, TimeUnit.SECONDS) }.isInstanceOf(ExecutionException::class.java)
+
+                // Sibling callback and subsequent callbacks on the same query survive unpoisoned.
+                siblingProbe.release.countDown()
                 assertThat(sibling.get(5, TimeUnit.SECONDS)).isEqualTo("1.0")
+                val followup = executor.submit<String?> { c.queryRead("q-shared", Supplier { c.getSpecVersion() }) }
+                driver.next().release.countDown()
+                assertThat(followup.get(5, TimeUnit.SECONDS)).isEqualTo("1.0")
+
+                // Pre-cancelled scope rejects immediately before registering or borrowing JDBC.
+                val preCancelled = Any()
+                c.cancelScope(preCancelled)
+                assertThatThrownBy { c.queryRead("q-shared", preCancelled, Supplier { c.getSpecVersion() }) }
+                    .isInstanceOf(java.util.concurrent.CancellationException::class.java)
+                assertThat(driver.hasPending()).isFalse()
+
                 c.cleanupQuery("q-shared")
                 assertThat(c.retainedQueryCount()).isZero()
             } finally {
@@ -186,6 +207,7 @@ class TestR07CancellationFanout {
         val cancels = AtomicInteger()
         val queryTimeoutSeconds = AtomicInteger(-1)
         @Volatile var cancelAction: () -> Unit = {}
+        @Volatile var executeFailure: SQLException? = null
     }
 
     private class FaultDriver : Driver by org.duckdb.DuckDBDriver(), AutoCloseable {
@@ -214,6 +236,7 @@ class TestR07CancellationFanout {
                             "execute", "executeQuery" -> {
                                 executing.add(probe)
                                 check(probe.release.await(15, TimeUnit.SECONDS))
+                                probe.executeFailure?.let { throw it }
                                 invoke(result!!, call, parameters)
                             }
                             "cancel" -> { probe.cancels.incrementAndGet(); probe.cancelAction(); null }

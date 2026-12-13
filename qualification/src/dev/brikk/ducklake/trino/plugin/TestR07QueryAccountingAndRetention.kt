@@ -76,10 +76,15 @@ class TestR07QueryAccountingAndRetention {
                     assertThat(catalog.retainedQueryCount()).isEqualTo(1)
                     catalog.cleanupQuery("q-exact")
                     assertThat(catalog.retainedQueryCount()).isZero()
+                    assertThat(catalog.retiredTombstoneCount()).isEqualTo(1)
+                    // Late callbacks on a cleaned-up query ID are rejected rather than recreating a fresh budget.
+                    assertThatThrownBy {
+                        catalog.queryRead("q-exact", Supplier { catalog.currentSnapshotId })
+                    }.isInstanceOf(java.util.concurrent.CancellationException::class.java)
 
-                    // Fresh query with same ID succeeds after teardown.
-                    assertThat(catalog.queryRead("q-exact", Supplier { catalog.currentSnapshotId })).isGreaterThan(0L)
-                    catalog.cleanupQuery("q-exact")
+                    // Fresh query with a distinct ID succeeds after teardown.
+                    assertThat(catalog.queryRead("q-exact-next", Supplier { catalog.currentSnapshotId })).isGreaterThan(0L)
+                    catalog.cleanupQuery("q-exact-next")
                     assertThat(catalog.retainedQueryCount()).isZero()
 
                     // Concurrent page-budget storm across 4 threads exceeds 1024 shared pages.
@@ -125,7 +130,7 @@ class TestR07QueryAccountingAndRetention {
             // Attach authored table/column comments and view tags in this disposable fixture to
             // exercise cumulative byte accounting across getView, listViews, getTableComment and
             // getColumnComments in the same query.
-            val chunk = "x".repeat(400_000) // ~1.2 MB UTF-8 upper bound per string
+            val chunk = "x".repeat(50_000) // fits within catalog's 65,536-char per-comment cap (~150 KB UTF-8 upper bound)
             DriverManager.getConnection("jdbc:duckdb:$db").use { conn ->
                 conn.createStatement().use { stmt ->
                     val (tableId, beginSnap) = stmt.executeQuery(
@@ -193,7 +198,7 @@ class TestR07QueryAccountingAndRetention {
                 // Repeated callbacks in ONE query accumulate views, tags, and comments to exceed 16 MiB.
                 catalog.beginQuery("q-meta-overflow")
                 assertThatThrownBy {
-                    repeat(6) {
+                    repeat(35) {
                         catalog.queryRead("q-meta-overflow", Supplier {
                             catalog.getTableComment(tableId, snapshotId)
                             catalog.getColumnComments(tableId, snapshotId)
@@ -346,6 +351,59 @@ class TestR07QueryAccountingAndRetention {
                     executor.shutdownNow()
                     assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue()
                 }
+
+                // Bounded tombstones: retiring more than maxRetainedQueries evicts oldest tombstones, and TTL clears them.
+                catalog.cleanupQuery("tomb-1")
+                nowNanos += TimeUnit.SECONDS.toNanos(1)
+                catalog.cleanupQuery("tomb-2")
+                nowNanos += TimeUnit.SECONDS.toNanos(1)
+                catalog.cleanupQuery("tomb-3")
+                assertThat(catalog.retiredTombstoneCount()).isEqualTo(2)
+                assertThatThrownBy { catalog.queryRead("tomb-3", Supplier { 1 }) }
+                    .isInstanceOf(java.util.concurrent.CancellationException::class.java)
+                nowNanos += TimeUnit.SECONDS.toNanos(15)
+                catalog.cleanupQuery("tomb-4")
+                assertThat(catalog.retiredTombstoneCount()).isEqualTo(1)
+            }
+        }
+    }
+
+    @Test
+    fun plannedCatalogRowReservationsAndWorkerExecutionRowsAreTrackedSeparately() {
+        withCatalog11(
+            extraDdl = "CALL lake.set_option('data_inlining_row_limit', 0); " +
+                "CREATE TABLE lake.t(i INTEGER); " +
+                "INSERT INTO lake.t VALUES (1), (2), (3), (4), (5), (6)",
+        ) { db, data ->
+            val config = DucklakeConfig()
+                .setCatalogDatabaseUrl("jdbc:duckdb:$db")
+                .setDataPath(data.toString())
+                .setMaxCatalogConnections(1)
+                .setEnableFinal11Reads(true)
+                .setReadMaxRows(10)
+            JdbcDucklakeCatalog(config.toCatalogConfig()).use { jdbc ->
+                val catalog = PagedDucklakeCatalog(jdbc, config)
+                val (tableId, snapshotId) = catalog.readSession(Supplier {
+                    val snap = catalog.currentSnapshotId
+                    checkNotNull(catalog.getTable("main", "t", snap)).tableId to snap
+                })
+
+                // Same query plans a 6-row file (plannedRows=6 <= 10) AND executes its 6-row footer
+                // (executedRows=6 <= 10) on the same coordinator-worker node without double-counting.
+                catalog.beginQuery("q-coord-worker")
+                val files = catalog.queryRead("q-coord-worker", Supplier { catalog.getDataFiles(tableId, snapshotId) })
+                assertThat(files).hasSize(1)
+                assertThat(files.single().recordCount).isEqualTo(6L)
+                catalog.queryRead("q-coord-worker", Supplier { catalog.chargePhysicalRows(6L) })
+
+                // A second 6-row execution on the same query still fails the executedRows limit (12 > 10).
+                assertThatThrownBy {
+                    catalog.queryRead("q-coord-worker", Supplier { catalog.chargePhysicalRows(6L) })
+                }
+                    .isInstanceOf(TrinoException::class.java)
+                    .hasMessageContaining("total physical rows budget")
+                catalog.cleanupQuery("q-coord-worker")
+                assertThat(catalog.retainedQueryCount()).isZero()
             }
         }
     }

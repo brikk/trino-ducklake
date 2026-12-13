@@ -26,9 +26,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Values, history and transactions
 
-- [ ] A-01 adoption: catalog CAS is merged as 0743d3d and connector integration is
-  verified as 98e6f3f, including the independent lost-update probe. Adopt those changes
-  with a qualified catalog release; do not use the branch's local snapshot pin on main.
 - [ ] RV-07: `rewrite_data_files` builds column handles without `initialDefault`, so files from
   before `ADD COLUMN ... DEFAULT` are rewritten with NULL. Pass the default; add a cross-engine
   test with files from before and after the ADD.

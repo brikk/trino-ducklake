@@ -408,11 +408,11 @@ class TestDucklakePageSourceDrains {
             }
         }
 
-        // 6. readNonNullValues
+        // 6. collectDeletePositions
         run {
             val (src, cleanup) = blockedThenDataSource(bigintPage(4L, 8L), bigintPage(12L))
             try {
-                val values = DucklakeDeleteFileReader.readNonNullValues(src, BIGINT)
+                val values = DucklakeDeleteFileReader.collectDeletePositions(src, "memory:///del.parquet")
                 assertThat(values.toSet()).containsExactlyInAnyOrder(4L, 8L, 12L)
                 assertThat(src.pollsWhileBlocked.get()).isZero()
                 assertThat(src.closeCalls.get()).isEqualTo(1)
@@ -425,7 +425,7 @@ class TestDucklakePageSourceDrains {
         // Error identity through DeleteFileReader collector when blocked future fails with TrinoException.
         val trinoFailure = TrinoException(NOT_SUPPORTED, "blocked delete read unsupported")
         val failingSource = ControlledPageSource(ArrayDeque(), CompletableFuture.failedFuture(trinoFailure))
-        assertThatThrownBy { DucklakeDeleteFileReader.readNonNullValues(failingSource, BIGINT) }
+        assertThatThrownBy { DucklakeDeleteFileReader.collectDeletePositions(failingSource, "memory:///del.parquet") }
             .isSameAs(trinoFailure)
         assertThat(failingSource.closeCalls.get()).isEqualTo(1)
     }

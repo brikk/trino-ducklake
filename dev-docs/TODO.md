@@ -32,9 +32,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] RV-06: partial `rewrite_data_files` writes only the current schema; values of columns
   (or nested fields) dropped since a retained snapshot are lost. Refuse partial rewrite then,
   or keep the historical physical schema.
-- [ ] RV-15b: `flush_inlined_data` tags every existing Puffin position with the file's earliest
-  begin snapshot, so later deletions become visible too early in time travel. Keep each
-  position's own deletion snapshot.
 - [ ] RV-09a: SERIALIZABLE is advertised, but the 1.0 path resolves the current snapshot on each
   call (`DucklakeSnapshotResolver`). Pin the default snapshot per transaction or stop claiming it.
 - [ ] RV-14a-d adoption: shared per-file mappings, partition constants, inline era-aware

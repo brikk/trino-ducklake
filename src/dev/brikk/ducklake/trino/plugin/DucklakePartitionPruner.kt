@@ -302,41 +302,50 @@ internal class DucklakePartitionPruner(
             partitionValue: String,
             domain: Domain,
             catalogColumnType: String? = null,
-            isHivePartition: Boolean = false): Boolean {
-        if (isHivePartition || (columnType !is TimestampType && columnType !is TimestampWithTimeZoneType)) {
-            return domain.includesNullableValue(
-                    DucklakePartitionValueParser.parseIdentity(
-                            columnType,
-                            partitionValue,
-                            catalogColumnType,
-                            requireExplicitTimeZone = isHivePartition))
-        }
-        val legacyBce = DucklakeTimestampValues.legacyBceCounterpart(
-                partitionValue,
-                withTimeZone = columnType is TimestampWithTimeZoneType)
-        val primary = DucklakeTimestampValues.parseForPruning(columnType, partitionValue)
-        val primaryValid = when (primary) {
-            is ParsedIdentityTimestamp.Value -> {
-                if (domain.includesNullableValue(primary.nativeValue)) {
-                    return true
-                }
-                true
-            }
-            ParsedIdentityTimestamp.InvalidCalendarDate -> false
-            ParsedIdentityTimestamp.Unevaluable -> return true
-        }
-        if (legacyBce == null) {
-            return !primaryValid
-        }
-        return when (val bce = DucklakeTimestampValues.parseForPruning(columnType, legacyBce)) {
-            is ParsedIdentityTimestamp.Value -> domain.includesNullableValue(bce.nativeValue)
-            ParsedIdentityTimestamp.InvalidCalendarDate -> !primaryValid
-            ParsedIdentityTimestamp.Unevaluable -> true
-        }
-    }
+            isHivePartition: Boolean = false): Boolean =
+        Companion.identityPartitionValueMatchesDomain(
+                columnType, partitionValue, domain, catalogColumnType, isHivePartition)
 
     companion object {
         private val log: Logger = Logger.get(DucklakePartitionPruner::class.java)
+
+        fun identityPartitionValueMatchesDomain(
+                columnType: Type,
+                partitionValue: String,
+                domain: Domain,
+                catalogColumnType: String? = null,
+                isHivePartition: Boolean = false): Boolean {
+            if (isHivePartition || (columnType !is TimestampType && columnType !is TimestampWithTimeZoneType)) {
+                return domain.includesNullableValue(
+                        DucklakePartitionValueParser.parseIdentity(
+                                columnType,
+                                partitionValue,
+                                catalogColumnType,
+                                requireExplicitTimeZone = isHivePartition))
+            }
+            val legacyBce = DucklakeTimestampValues.legacyBceCounterpart(
+                    partitionValue,
+                    withTimeZone = columnType is TimestampWithTimeZoneType)
+            val primary = DucklakeTimestampValues.parseForPruning(columnType, partitionValue)
+            val primaryValid = when (primary) {
+                is ParsedIdentityTimestamp.Value -> {
+                    if (domain.includesNullableValue(primary.nativeValue)) {
+                        return true
+                    }
+                    true
+                }
+                ParsedIdentityTimestamp.InvalidCalendarDate -> false
+                ParsedIdentityTimestamp.Unevaluable -> return true
+            }
+            if (legacyBce == null) {
+                return !primaryValid
+            }
+            return when (val bce = DucklakeTimestampValues.parseForPruning(columnType, legacyBce)) {
+                is ParsedIdentityTimestamp.Value -> domain.includesNullableValue(bce.nativeValue)
+                ParsedIdentityTimestamp.InvalidCalendarDate -> !primaryValid
+                ParsedIdentityTimestamp.Unevaluable -> true
+            }
+        }
 
         /**
          * The `column_id → partition value` map used to constant-fill partition columns absent from a

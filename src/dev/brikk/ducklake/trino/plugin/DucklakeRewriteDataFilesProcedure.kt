@@ -1014,7 +1014,9 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                         group.outputPartitionId?.let { activeSpecsById[it] },
                         group.outputPartitionValues,
                         columnHandles,
-                        topLevelById)
+                        topLevelById,
+                        splitManager.temporalPartitionEncoding,
+                        splitManager.temporalPartitionEncodingReadLeniency)
                 opened = ActiveWriter(fileWriter, rawWriter, stream, location, rowVerifier)
             }
             finally {

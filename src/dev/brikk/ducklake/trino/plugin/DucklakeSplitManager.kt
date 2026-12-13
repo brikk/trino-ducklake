@@ -62,12 +62,14 @@ class DucklakeSplitManager private constructor(
         private val transactionManager: DucklakeTransactionManager?,
         private val catalogStatsGuard: DucklakeCatalogStatsGuard,
         normalSplitLimits: SplitPlanningLimits = SplitPlanningLimits.DEFAULT) : ConnectorSplitManager {
+    internal val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding = config.getTemporalPartitionEncoding()
+    internal val temporalPartitionEncodingReadLeniency: Boolean = config.isTemporalPartitionEncodingReadLeniency()
     private val planningReads = DucklakeSplitPlanningReads(catalog, config, normalSplitLimits)
     private val partitionPruner = DucklakePartitionPruner(
             planningReads,
             pathResolver,
-            config.getTemporalPartitionEncoding(),
-            config.isTemporalPartitionEncodingReadLeniency())
+            temporalPartitionEncoding,
+            temporalPartitionEncodingReadLeniency)
     private val readWorkLimits = DucklakeReadWorkLimits(config)
     private val readStrategy = DucklakeReadStrategy.of(config)
 

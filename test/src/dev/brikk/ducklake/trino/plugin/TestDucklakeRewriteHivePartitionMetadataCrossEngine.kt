@@ -210,6 +210,238 @@ internal class TestDucklakeRewriteHivePartitionMetadataCrossEngine : AbstractDuc
         }
     }
 
+    @Test
+    fun rewriteCanonicalizesOrOmitsNonHiveSubPrecisionTemporalAndLegacyBcePartitionMetadata() {
+        // Part A: Non-Hive TIMESTAMP(3) with non-canonical stored ".1234" on physical ".123" rows,
+        // disagreeing stored ".1235" (rounds to ".124") on physical ".123" rows, and NULL control.
+        val ts3Name = "rv16_rw_nonhive_ts3"
+        val ts3Table = "test_schema.$ts3Name"
+        computeActual("CREATE TABLE $ts3Table (ts TIMESTAMP(3), id INTEGER) WITH (partitioned_by = ARRAY['ts'])")
+        try {
+            computeActual("INSERT INTO $ts3Table VALUES (TIMESTAMP '2024-01-01 00:00:00.123', 1)")
+            computeActual("INSERT INTO $ts3Table VALUES (TIMESTAMP '2024-01-01 00:00:00.123', 2)")
+            computeActual("INSERT INTO $ts3Table VALUES (TIMESTAMP '2024-01-01 00:00:00.123', 3)")
+            computeActual("INSERT INTO $ts3Table VALUES (TIMESTAMP '2024-01-01 00:00:00.123', 4)")
+            computeActual("INSERT INTO $ts3Table VALUES (NULL, 5)")
+            computeActual("INSERT INTO $ts3Table VALUES (NULL, 6)")
+
+            val initialPaths = activeFilePartitionMetadata(ts3Name).map { it.path }
+            assertThat(initialPaths).hasSize(6)
+            // First two files: stored non-canonical ".1234" on physical ".123" (rounds to .123 in
+            // DuckDB parser, but non-Hive pruner reads micros 123_400 and would prune WHERE .123!).
+            overwriteStoredPartitionValue(ts3Name, initialPaths[0], 0, "2024-01-01 00:00:00.1234")
+            overwriteStoredPartitionValue(ts3Name, initialPaths[1], 0, "2024-01-01 00:00:00.1234")
+            // Next two files: stored ".1235" (rounds to .124, disagreeing with physical ".123").
+            overwriteStoredPartitionValue(ts3Name, initialPaths[2], 0, "2024-01-01 00:00:00.1235")
+            overwriteStoredPartitionValue(ts3Name, initialPaths[3], 0, "2024-01-01 00:00:00.1235")
+
+            computeActual("CALL system.rewrite_data_files(schema_name => 'test_schema', table_name => '$ts3Name')")
+            assertThat(computeScalar("SELECT count(*) FROM \"$ts3Name\$files\"")).isEqualTo(3L)
+
+            val meta = activeFilePartitionMetadata(ts3Name)
+            assertThat(meta).hasSize(3)
+            // No replacement file may preserve non-canonical ".1234" or disagreeing ".1235"/".124".
+            assertThat(meta.mapNotNull { it.partitionValues[0] })
+                .doesNotContain("2024-01-01 00:00:00.1234", "2024-01-01 00:00:00.1235", "2024-01-01 00:00:00.124")
+            // The .1234 group publishes canonical actual-row value ".123", the NULL group preserves
+            // explicit NULL, and the disagreeing .1235 group omits partition metadata safely.
+            val partitioned = meta.filter { it.partitionId != null }
+            val unpartitioned = meta.filter { it.partitionId == null }
+            assertThat(partitioned.map { it.partitionValues[0] })
+                .containsExactlyInAnyOrder("2024-01-01 00:00:00.123", null)
+            assertThat(unpartitioned).hasSize(1)
+            assertThat(unpartitioned.single().partitionValues).isEmpty()
+
+            // Exact post-rewrite equality must NEVER prune the .123 rows; disjoint .124/.122 prune to 0 splits.
+            // For IS NULL: the canonicalized .123 file is pruned by partition value (leaving only the
+            // preserved NULL file + the unpartitioned .1235-omitted file = 2 splits out of 3).
+            assertScan("SELECT id FROM $ts3Table WHERE ts = TIMESTAMP '2024-01-01 00:00:00.123'", setOf(1, 2, 3, 4), expectedSplits = 2L)
+            assertScan("SELECT id FROM $ts3Table WHERE ts IS NULL", setOf(5, 6), expectedSplits = 2L)
+            assertScan("SELECT id FROM $ts3Table WHERE ts = TIMESTAMP '2024-01-01 00:00:00.124'", emptySet(), expectedSplits = 0L)
+            assertScan("SELECT id FROM $ts3Table WHERE ts = TIMESTAMP '2024-01-01 00:00:00.122'", emptySet(), expectedSplits = 0L)
+
+            assertThat(queryDuckdb(
+                "SELECT id FROM ducklake_db.$ts3Table WHERE ts = TIMESTAMP_MS '2024-01-01 00:00:00.123' ORDER BY id",
+            ) { it.getInt(1) }).containsExactly(1, 2, 3, 4)
+            assertThat(queryDuckdb("SELECT id FROM ducklake_db.$ts3Table WHERE ts IS NULL ORDER BY id") { it.getInt(1) })
+                .containsExactly(5, 6)
+            assertThat(queryDuckdb(
+                "SELECT id FROM ducklake_db.$ts3Table WHERE ts = TIMESTAMP_MS '2024-01-01 00:00:00.124'",
+            ) { it.getInt(1) }).isEmpty()
+        }
+        finally {
+            tryDropTable(ts3Table)
+        }
+
+        // Part B: Adjacent precision TIMESTAMP(6) with non-canonical sub-microsecond ".1234567" on
+        // physical ".123456" + temporal year(ts), ts, plus TIMESTAMPTZ with ".1234567+00" / "+05:30"
+        // and NULL controls.
+        val ts6Name = "rv16_rw_nonhive_ts6_temp"
+        val ts6Table = "test_schema.$ts6Name"
+        computeActual("CREATE TABLE $ts6Table (ts TIMESTAMP(6), id INTEGER) WITH (partitioned_by = ARRAY['year(ts)', 'ts'])")
+        try {
+            computeActual("INSERT INTO $ts6Table VALUES (TIMESTAMP '2024-01-01 00:00:00.123456', 1)")
+            computeActual("INSERT INTO $ts6Table VALUES (TIMESTAMP '2024-01-01 00:00:00.123456', 2)")
+            computeActual("INSERT INTO $ts6Table VALUES (NULL, 3)")
+            computeActual("INSERT INTO $ts6Table VALUES (NULL, 4)")
+
+            val initialPaths = activeFilePartitionMetadata(ts6Name).map { it.path }
+            assertThat(initialPaths).hasSize(4)
+            overwriteStoredPartitionValue(ts6Name, initialPaths[0], 1, "2024-01-01 00:00:00.1234567")
+            overwriteStoredPartitionValue(ts6Name, initialPaths[1], 1, "2024-01-01 00:00:00.1234567")
+
+            computeActual("CALL system.rewrite_data_files(schema_name => 'test_schema', table_name => '$ts6Name')")
+            assertThat(computeScalar("SELECT count(*) FROM \"$ts6Name\$files\"")).isEqualTo(2L)
+
+            val meta = activeFilePartitionMetadata(ts6Name)
+            assertThat(meta).hasSize(2)
+            assertThat(meta.all { it.partitionId != null }).isTrue()
+            assertThat(meta.map { it.partitionValues[0] to it.partitionValues[1] })
+                .containsExactlyInAnyOrder("2024" to "2024-01-01 00:00:00.123456", null to null)
+
+            assertScan("SELECT id FROM $ts6Table WHERE ts = TIMESTAMP '2024-01-01 00:00:00.123456'", setOf(1, 2), expectedSplits = 1L)
+            assertScan("SELECT id FROM $ts6Table WHERE ts IS NULL", setOf(3, 4), expectedSplits = 1L)
+            assertScan("SELECT id FROM $ts6Table WHERE ts = TIMESTAMP '2024-01-01 00:00:00.123457'", emptySet(), expectedSplits = 0L)
+
+            assertThat(queryDuckdb(
+                "SELECT id FROM ducklake_db.$ts6Table WHERE ts = TIMESTAMP '2024-01-01 00:00:00.123456' ORDER BY id",
+            ) { it.getInt(1) }).containsExactly(1, 2)
+            assertThat(queryDuckdb("SELECT id FROM ducklake_db.$ts6Table WHERE ts IS NULL ORDER BY id") { it.getInt(1) })
+                .containsExactly(3, 4)
+        }
+        finally {
+            tryDropTable(ts6Table)
+        }
+
+        val tzName = "rv16_rw_nonhive_tstz"
+        val tzTable = "test_schema.$tzName"
+        computeActual("CREATE TABLE $tzTable (tz TIMESTAMP(6) WITH TIME ZONE, id INTEGER) WITH (partitioned_by = ARRAY['tz'])")
+        try {
+            computeActual("INSERT INTO $tzTable VALUES (TIMESTAMP '2024-01-01 00:00:00.123456 UTC', 1)")
+            computeActual("INSERT INTO $tzTable VALUES (TIMESTAMP '2024-01-01 00:00:00.123456 UTC', 2)")
+            computeActual("INSERT INTO $tzTable VALUES (NULL, 3)")
+            computeActual("INSERT INTO $tzTable VALUES (NULL, 4)")
+
+            val initialPaths = activeFilePartitionMetadata(tzName).map { it.path }
+            assertThat(initialPaths).hasSize(4)
+            // Non-canonical sub-microsecond + non-UTC offset spellings for the same physical instant.
+            overwriteStoredPartitionValue(tzName, initialPaths[0], 0, "2024-01-01 00:00:00.1234567+00")
+            overwriteStoredPartitionValue(tzName, initialPaths[1], 0, "2024-01-01 05:30:00.1234567+05:30")
+
+            computeActual("CALL system.rewrite_data_files(schema_name => 'test_schema', table_name => '$tzName')")
+            assertThat(computeScalar("SELECT count(*) FROM \"$tzName\$files\"")).isEqualTo(2L)
+
+            val meta = activeFilePartitionMetadata(tzName)
+            assertThat(meta).hasSize(2)
+            assertThat(meta.all { it.partitionId != null }).isTrue()
+            assertThat(meta.map { it.partitionValues[0] })
+                .containsExactlyInAnyOrder("2024-01-01 00:00:00.123456+00", null)
+
+            assertScan("SELECT id FROM $tzTable WHERE tz = TIMESTAMP '2024-01-01 00:00:00.123456 UTC'", setOf(1, 2), expectedSplits = 1L)
+            assertScan("SELECT id FROM $tzTable WHERE tz IS NULL", setOf(3, 4), expectedSplits = 1L)
+            assertScan("SELECT id FROM $tzTable WHERE tz = TIMESTAMP '2024-01-01 00:00:00.123457 UTC'", emptySet(), expectedSplits = 0L)
+
+            assertThat(queryDuckdb(
+                "SELECT id FROM ducklake_db.$tzTable WHERE tz = TIMESTAMPTZ '2024-01-01 00:00:00.123456+00' ORDER BY id",
+            ) { it.getInt(1) }).containsExactly(1, 2)
+            assertThat(queryDuckdb("SELECT id FROM ducklake_db.$tzTable WHERE tz IS NULL ORDER BY id") { it.getInt(1) })
+                .containsExactly(3, 4)
+        }
+        finally {
+            tryDropTable(tzTable)
+        }
+
+        // Part C: Legacy BCE TIMESTAMP(6) with ambiguous CE catalog text "0001-01-01 00:00:00" on
+        // physical 0001-01-01 (BC) rows must NOT preserve misleading CE partition text after rewrite.
+        val bceName = "rv16_rw_nonhive_bce"
+        val bceTable = "test_schema.$bceName"
+        computeActual("CREATE TABLE $bceTable (ts TIMESTAMP(6), id INTEGER) WITH (partitioned_by = ARRAY['ts'])")
+        try {
+            computeActual("INSERT INTO $bceTable VALUES (TIMESTAMP '0000-01-01 00:00:00.000000', 1)")
+            computeActual("INSERT INTO $bceTable VALUES (TIMESTAMP '0000-01-01 00:00:00.000000', 2)")
+            val paths = activeFilePartitionMetadata(bceName).map { it.path }
+            assertThat(paths).hasSize(2)
+            for (path in paths) {
+                overwriteStoredPartitionValue(bceName, path, 0, "0001-01-01 00:00:00")
+            }
+
+            computeActual("CALL system.rewrite_data_files(schema_name => 'test_schema', table_name => '$bceName')")
+            assertThat(computeScalar("SELECT count(*) FROM \"$bceName\$files\"")).isEqualTo(1L)
+
+            val meta = activeFilePartitionMetadata(bceName).single()
+            // Row verifier catches physical "0001-01-01 (BC) 00:00:00" != legacy CE "0001-01-01 00:00:00"
+            // and omits stale partition metadata safely.
+            assertThat(meta.partitionId).isNull()
+            assertThat(meta.partitionValues).isEmpty()
+
+            assertScan("SELECT id FROM $bceTable WHERE ts = TIMESTAMP '0000-01-01 00:00:00.000000'", setOf(1, 2), expectedSplits = 1L)
+            assertScan("SELECT id FROM $bceTable WHERE ts = TIMESTAMP '0001-01-01 00:00:00.000000'", emptySet(), expectedSplits = 0L)
+            assertThat(queryDuckdb(
+                "SELECT id FROM ducklake_db.$bceTable WHERE ts = TIMESTAMP '0001-01-01 (BC) 00:00:00' ORDER BY id",
+            ) { it.getInt(1) }).containsExactly(1, 2)
+        }
+        finally {
+            tryDropTable(bceTable)
+        }
+
+        // Direct shared verifier/pruner agreement checks: non-canonical sub-precision strings,
+        // ambiguous CE-for-BCE text, and disallowed temporal encodings must be rejected while
+        // canonical spellings, matching encodings, and explicit NULL pass.
+        val ts3 = io.trino.spi.type.TimestampType.createTimestampType(3)
+        val ts0 = io.trino.spi.type.TimestampType.createTimestampType(0)
+        val ts6 = io.trino.spi.type.TimestampType.createTimestampType(6)
+        val ts9 = io.trino.spi.type.TimestampType.createTimestampType(9)
+        val tstz = io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType(6)
+        val ms123 = DucklakePartitionValueParser.parseIdentity(ts3, "2024-01-01 00:00:00.123")
+        val s0 = DucklakePartitionValueParser.parseIdentity(ts0, "2024-01-01 00:00:00")
+        val ns789 = DucklakePartitionValueParser.parseIdentity(ts9, "2024-01-01 00:00:00.123456789")
+        val tz456 = DucklakePartitionValueParser.parseIdentity(tstz, "2024-01-01 00:00:00.123456+00")
+        val ce1 = DucklakePartitionValueParser.parseIdentity(ts6, "0001-01-01 00:00:00")
+        val bce1 = DucklakePartitionValueParser.parseIdentity(ts6, "0001-01-01 (BC) 00:00:00")
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(ts3, "timestamp_ms", "2024-01-01 00:00:00.1234", ms123))
+            .isFalse()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(ts3, "timestamp_ms", "2024-01-01 00:00:00.123", ms123))
+            .isTrue()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(ts0, "timestamp_s", "2024-01-01 00:00:00.4", s0))
+            .isFalse()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(ts0, "timestamp_s", "2024-01-01 00:00:00", s0))
+            .isTrue()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(ts9, "timestamp_ns", "2024-01-01 00:00:00.1234567899", ns789))
+            .isFalse()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(ts9, "timestamp_ns", "2024-01-01 00:00:00.123456789", ns789))
+            .isTrue()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(tstz, "timestamptz", "2024-01-01 00:00:00.1234567+00", tz456))
+            .isFalse()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(tstz, "timestamptz", "2024-01-01 00:00:00.123456+00", tz456))
+            .isTrue()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(ts6, "timestamp", "0001-01-01 00:00:00", bce1))
+            .isFalse()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(ts6, "timestamp", "0001-01-01 00:00:00", ce1))
+            .isTrue()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(ts6, "timestamp", "0001-01-01 (BC) 00:00:00", bce1))
+            .isTrue()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithIdentityValue(ts3, "timestamp_ms", null, null))
+            .isTrue()
+        // Temporal encoding agreement: epoch month "648" for 2024-01 is accepted under CALENDAR only
+        // when readLeniency is enabled, and rejected when readLeniency is disabled.
+        val monthTransform = dev.brikk.ducklake.catalog.DucklakePartitionTransform.MONTH
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithTemporalValue(
+            ts0, monthTransform, "1", s0, DucklakeTemporalPartitionEncoding.CALENDAR, temporalPartitionEncodingReadLeniency = false))
+            .isTrue()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithTemporalValue(
+            ts0, monthTransform, "648", s0, DucklakeTemporalPartitionEncoding.CALENDAR, temporalPartitionEncodingReadLeniency = false))
+            .isFalse()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithTemporalValue(
+            ts0, monthTransform, "648", s0, DucklakeTemporalPartitionEncoding.CALENDAR, temporalPartitionEncodingReadLeniency = true))
+            .isTrue()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithTemporalValue(
+            ts0, monthTransform, "2", s0, DucklakeTemporalPartitionEncoding.CALENDAR, temporalPartitionEncodingReadLeniency = true))
+            .isFalse()
+        assertThat(DucklakeRewritePartitionMetadataResolver.prunerAgreesWithTemporalValue(
+            ts0, monthTransform, null, null, DucklakeTemporalPartitionEncoding.CALENDAR, temporalPartitionEncodingReadLeniency = false))
+            .isTrue()
+    }
+
     private fun assertVarcharParity(table: String, expectedSplitsPerMatch: Long) {
         assertScan("SELECT id FROM $table WHERE region = 'us east'", setOf(1, 2), expectedSplitsPerMatch)
         assertScan("SELECT id FROM $table WHERE region IS NULL", setOf(3, 4), expectedSplitsPerMatch)

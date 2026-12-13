@@ -16,24 +16,32 @@ package dev.brikk.ducklake.trino.plugin
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
+import dev.brikk.ducklake.catalog.DucklakePartitionField
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 import io.trino.spi.block.Block
+import io.trino.spi.predicate.Domain
+import io.trino.spi.type.DoubleType.DOUBLE
+import io.trino.spi.type.RealType.REAL
+import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
+import io.trino.spi.type.Type
 import io.trino.spi.type.TypeUtils.readNativeValue
 import io.trino.spi.type.TypeUtils.writeNativeValue
 import io.trino.spi.type.VarcharType
+import java.lang.Float.intBitsToFloat
 
 /**
- * Resolves and row-verifies preserved partition metadata for `rewrite_data_files`.
+ * Resolves, canonicalizes, pruner-checks, and row-verifies preserved partition metadata for
+ * `rewrite_data_files`.
  *
  * Rewritten Parquet files have no Hive name-mapping (`mapping_id = NULL`), so attaching raw
  * pre-RV-16 catalog text (such as `"us%20east"`, `"__HIVE_DEFAULT_PARTITION__"`, `"NULL"`, or
- * non-canonical typed strings) onto a replacement file causes post-compaction pruning to drop
- * matching rows. For IDENTITY-transform partition fields, this helper resolves values from
- * `split.partitionValuesByColumnId` (already decoded and type-resolved from the Hive path when
- * Hive-mapped), canonicalizes Hive-derived values into DuckLake's catalog spelling, and verifies
- * every written row against the preserved identity partition values before committing them.
+ * non-canonical/sub-precision typed strings such as `TIMESTAMP(3)` `"2024-01-01 00:00:00.1234"`)
+ * onto a replacement file causes post-compaction pruning to drop matching rows. Every preserved
+ * IDENTITY value is canonicalized from `split.partitionValuesByColumnId`, verified against the
+ * non-Hive pruner (`DucklakePartitionPruner` / `DucklakeTimestampValues.parseForPruning`), and
+ * strictly row-verified against every written row; any disagreement omits partition metadata.
  */
 internal object DucklakeRewritePartitionMetadataResolver {
 
@@ -110,9 +118,9 @@ internal object DucklakeRewritePartitionMetadataResolver {
     }
 
     /**
-     * Returns the resolved, canonical `partitionKeyIndex -> partitionValue` map to preserve on
-     * rewritten output files for [split], or `null` if metadata cannot be safely resolved and
-     * must be omitted (`partition_id = null`, empty values).
+     * Returns the resolved, canonical, pruner-verified `partitionKeyIndex -> partitionValue` map
+     * to preserve on rewritten output files for [split], or `null` if metadata cannot be safely
+     * established and must be omitted (`partition_id = null`, empty values).
      */
     fun resolvePreservedPartitionValues(
             split: DucklakeSplit,
@@ -130,20 +138,24 @@ internal object DucklakeRewritePartitionMetadataResolver {
                 val resolvedValue: String? = if (rawValue == null) {
                     null
                 }
-                else if (split.isHivePartitionColumn(field.columnId)) {
+                else {
                     val colHandle = columnHandlesById[field.columnId] ?: return null
                     val col = topLevelById[field.columnId] ?: return null
-                    canonicalizeHiveIdentityValue(colHandle, col.columnType, rawValue) ?: return null
-                }
-                else {
-                    rawValue
+                    val canonical = canonicalizeIdentityValue(
+                            colHandle, col.columnType, rawValue, split.isHivePartitionColumn(field.columnId))
+                            ?: return null
+                    if (!prunerAgreesWithIdentityValue(
+                            colHandle.columnType, col.columnType, canonical.first, canonical.second)) {
+                        return null
+                    }
+                    canonical.first
                 }
                 resolved[field.partitionKeyIndex] = resolvedValue
             }
             else {
                 // Non-identity transforms (year/month/day/hour/bucket) are not carried in
-                // split.partitionValuesByColumnId. Omit metadata if the column is Hive-mapped
-                // rather than trusting unverified raw catalog text; non-Hive files keep storedValues.
+                // split.partitionValuesByColumnId. Omit metadata if the column is Hive-mapped;
+                // non-Hive files keep storedValues and are verified per-row in GroupWriter.
                 if (split.isHivePartitionColumn(field.columnId)) {
                     return null
                 }
@@ -153,17 +165,132 @@ internal object DucklakeRewritePartitionMetadataResolver {
         return resolved
     }
 
-    private fun canonicalizeHiveIdentityValue(
+    /**
+     * Shared verifier/pruner agreement check: confirms that [candidateText] parses identically in
+     * both [DucklakePartitionValueParser.parseIdentity] and the non-Hive pruner
+     * ([DucklakeTimestampValues.parseForPruning] + [DucklakePartitionPruner.identityPartitionValueMatchesDomain]),
+     * guaranteeing that a replacement file (`mapping_id = NULL`) carrying [candidateText] will
+     * match queries for [expectedNative] without silent precision or legacy-BCE drift.
+     */
+    internal fun prunerAgreesWithIdentityValue(
+            columnType: Type,
+            catalogColumnType: String?,
+            candidateText: String?,
+            expectedNative: Any?): Boolean {
+        if (candidateText == null || expectedNative == null) {
+            return candidateText == null && expectedNative == null
+        }
+        val parsed = try {
+            DucklakePartitionValueParser.parseIdentity(columnType, candidateText, catalogColumnType)
+        }
+        catch (_: RuntimeException) {
+            return false
+        }
+        if (!sameNativeValue(columnType, parsed, expectedNative)) {
+            return false
+        }
+        if (columnType is TimestampType || columnType is TimestampWithTimeZoneType) {
+            val pruned = DucklakeTimestampValues.parseForPruning(columnType, candidateText)
+            if (pruned !is ParsedIdentityTimestamp.Value || pruned.nativeValue != expectedNative) {
+                return false
+            }
+        }
+        if (isFloatingNaN(columnType, expectedNative)) {
+            return candidateText == "NaN"
+        }
+        return try {
+            DucklakePartitionPruner.identityPartitionValueMatchesDomain(
+                    columnType,
+                    candidateText,
+                    Domain.singleValue(columnType, expectedNative),
+                    catalogColumnType,
+                    isHivePartition = false)
+        }
+        catch (_: RuntimeException) {
+            false
+        }
+    }
+
+    /**
+     * Shared verifier/pruner agreement check for non-identity temporal transforms (`year`, `month`,
+     * `day`, `hour`): confirms that [candidateText] is a valid canonical integer encoding accepted
+     * by [DucklakeTemporalPartitionMatcher] for [rowNative] under the connector's configured
+     * [temporalPartitionEncoding] and [temporalPartitionEncodingReadLeniency] without altering
+     * pruner semantics.
+     */
+    internal fun prunerAgreesWithTemporalValue(
+            columnType: Type,
+            transform: DucklakePartitionTransform,
+            candidateText: String?,
+            rowNative: Any?,
+            temporalPartitionEncoding: DucklakeTemporalPartitionEncoding = DucklakeTemporalPartitionEncoding.CALENDAR,
+            temporalPartitionEncodingReadLeniency: Boolean = true): Boolean {
+        if (candidateText == null || rowNative == null) {
+            return candidateText == null && rowNative == null
+        }
+        if (!transform.isTemporal() || candidateText.toLongOrNull() == null) {
+            return false
+        }
+        val singleBlock = try {
+            writeNativeValue(columnType, rowNative)
+        }
+        catch (_: RuntimeException) {
+            return false
+        }
+        val matchesConfigured = try {
+            DucklakePartitionComputer.computePartitionValue(
+                    columnType, singleBlock, 0, transform, arity = null, temporalPartitionEncoding) == candidateText
+        }
+        catch (_: RuntimeException) {
+            false
+        }
+        val matchesFallback = if (!matchesConfigured && temporalPartitionEncodingReadLeniency) {
+            val fallback = if (temporalPartitionEncoding == DucklakeTemporalPartitionEncoding.CALENDAR) {
+                DucklakeTemporalPartitionEncoding.EPOCH
+            }
+            else {
+                DucklakeTemporalPartitionEncoding.CALENDAR
+            }
+            try {
+                DucklakePartitionComputer.computePartitionValue(
+                        columnType, singleBlock, 0, transform, arity = null, fallback) == candidateText
+            }
+            catch (_: RuntimeException) {
+                false
+            }
+        }
+        else {
+            false
+        }
+        if (!matchesConfigured && !matchesFallback) {
+            return false
+        }
+        return try {
+            DucklakeTemporalPartitionMatcher.partitionValueMatchesDomain(
+                    columnType,
+                    candidateText,
+                    Domain.singleValue(columnType, rowNative),
+                    transform,
+                    temporalPartitionEncoding,
+                    temporalPartitionEncodingReadLeniency)
+        }
+        catch (_: RuntimeException) {
+            false
+        }
+    }
+
+    private fun canonicalizeIdentityValue(
             colHandle: DucklakeColumnHandle,
             catalogColumnType: String,
-            rawValue: String): String? =
+            rawValue: String,
+            requireExplicitTimeZone: Boolean): Pair<String, Any>? =
         try {
             val parsed = DucklakePartitionValueParser.parseIdentity(
                     colHandle.columnType,
                     rawValue,
                     catalogColumnType,
-                    requireExplicitTimeZone = true)
-            when {
+                    requireExplicitTimeZone = requireExplicitTimeZone)
+            val canonicalText: String? = when {
                 colHandle.columnType is VarcharType -> rawValue
                 DucklakePartitionComputer.isUnsignedCatalogType(catalogColumnType) ->
                     DucklakePartitionComputer.tryCanonicalizeUnsigned(catalogColumnType, rawValue)
@@ -181,20 +308,35 @@ internal object DucklakeRewritePartitionMetadataResolver {
                             catalogColumnType)
                 }
             }
+            canonicalText?.let { it to parsed }
         }
         catch (_: RuntimeException) {
             null
         }
 
+    private fun sameNativeValue(type: Type, left: Any, right: Any): Boolean {
+        if (isFloatingNaN(type, left) && isFloatingNaN(type, right)) {
+            return true
+        }
+        return left == right
+    }
+
+    private fun isFloatingNaN(type: Type, value: Any): Boolean = when (type) {
+        REAL -> value is Long && intBitsToFloat(value.toInt()).isNaN()
+        DOUBLE -> value is Double && value.isNaN()
+        else -> false
+    }
+
     /**
-     * Streams rewritten pages for one output file and confirms that every written row agrees with
-     * every preserved IDENTITY-transform partition value. When any row disagrees (e.g. a non-Hive
-     * file with corrupted/stale catalog partition metadata), [isVerified] becomes `false` so the
-     * caller omits `partition_id` / `partition_values` on the replacement fragment instead of
-     * publishing stale pruning metadata.
+     * Streams rewritten pages for one output file and confirms that every written row strictly
+     * agrees with every preserved prunable partition field (exact canonical identity text + pruner
+     * agreement for IDENTITY fields; configured/lenient encoding + pruner agreement for temporal
+     * fields; non-prunable transforms such as BUCKET are skipped). On any mismatch, [isVerified]
+     * becomes `false` so the caller omits `partition_id` / `partition_values` on the replacement
+     * fragment instead of publishing disagreeing metadata.
      */
     internal class IdentityPartitionRowVerifier private constructor(
-            private val checks: List<IdentityFieldCheck>,
+            private val checks: List<PartitionFieldCheck>,
             initialVerified: Boolean) {
         var isVerified: Boolean = initialVerified
             private set
@@ -211,12 +353,16 @@ internal object DucklakeRewritePartitionMetadataResolver {
             }
         }
 
-        private class IdentityFieldCheck(
+        private class PartitionFieldCheck(
                 val channel: Int,
                 private val columnHandle: DucklakeColumnHandle,
                 private val catalogColumnType: String,
+                private val field: DucklakePartitionField,
                 private val expectedText: String?,
-                private val expectedNative: Any?) {
+                private val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding,
+                private val temporalPartitionEncodingReadLeniency: Boolean) {
+            private var lastVerifiedTemporalNative: Any? = null
+
             fun matchesBlock(block: Block, positionCount: Int): Boolean {
                 for (pos in 0 until positionCount) {
                     if (!matchesPosition(block, pos)) {
@@ -233,24 +379,49 @@ internal object DucklakeRewritePartitionMetadataResolver {
                 if (expectedText == null) {
                     return false
                 }
-                val actualText = try {
-                    DucklakePartitionComputer.computePartitionValue(
-                            columnHandle.columnType,
-                            block,
-                            pos,
-                            DucklakePartitionTransform.IDENTITY,
-                            arity = null,
-                            DucklakeTemporalPartitionEncoding.CALENDAR,
-                            catalogColumnType)
+                return try {
+                    when {
+                        field.transform.isIdentity() ->
+                            computeValue(block, pos, DucklakeTemporalPartitionEncoding.CALENDAR) == expectedText
+                        field.transform.isTemporal() -> matchesTemporalPosition(block, pos)
+                        else -> false
+                    }
                 }
                 catch (_: RuntimeException) {
-                    return false
+                    false
                 }
-                if (actualText == expectedText) {
+            }
+
+            private fun matchesTemporalPosition(block: Block, pos: Int): Boolean {
+                val nativeValue = readNativeValue(columnHandle.columnType, block, pos) ?: return false
+                if (nativeValue == lastVerifiedTemporalNative) {
                     return true
                 }
-                return readNativeValue(columnHandle.columnType, block, pos) == expectedNative
+                val agreed = prunerAgreesWithTemporalValue(
+                        columnHandle.columnType,
+                        field.transform,
+                        expectedText,
+                        nativeValue,
+                        temporalPartitionEncoding,
+                        temporalPartitionEncodingReadLeniency)
+                if (agreed) {
+                    lastVerifiedTemporalNative = nativeValue
+                }
+                return agreed
             }
+
+            private fun computeValue(
+                    block: Block,
+                    pos: Int,
+                    encoding: DucklakeTemporalPartitionEncoding): String? =
+                DucklakePartitionComputer.computePartitionValue(
+                        columnHandle.columnType,
+                        block,
+                        pos,
+                        field.transform,
+                        field.arity,
+                        encoding,
+                        catalogColumnType)
         }
 
         companion object {
@@ -259,14 +430,20 @@ internal object DucklakeRewritePartitionMetadataResolver {
                     spec: DucklakePartitionSpec?,
                     outputPartitionValues: Map<Int, String?>,
                     columnHandles: List<DucklakeColumnHandle>,
-                    topLevelById: Map<Long, DucklakeColumn>): IdentityPartitionRowVerifier {
+                    topLevelById: Map<Long, DucklakeColumn>,
+                    temporalPartitionEncoding: DucklakeTemporalPartitionEncoding =
+                            DucklakeTemporalPartitionEncoding.CALENDAR,
+                    temporalPartitionEncodingReadLeniency: Boolean = true): IdentityPartitionRowVerifier {
                 if (!preservePartitionMetadata || spec == null) {
                     return IdentityPartitionRowVerifier(emptyList(), initialVerified = false)
                 }
                 val channelByColId = columnHandles.withIndex().associate { (idx, h) -> h.columnId to idx }
-                val checks = mutableListOf<IdentityFieldCheck>()
+                val checks = mutableListOf<PartitionFieldCheck>()
                 for (field in spec.fields) {
-                    if (!field.transform.isIdentity()) {
+                    if (!field.transform.isIdentity() && !field.transform.isTemporal()) {
+                        // Non-prunable transforms (such as BUCKET, including DuckDB bucket(N, DOUBLE)
+                        // which Trino's DucklakePartitionComputer intentionally does not hash) are
+                        // never used for split pruning; skip row verification for those fields.
                         continue
                     }
                     val channel = channelByColId[field.columnId]
@@ -275,21 +452,40 @@ internal object DucklakeRewritePartitionMetadataResolver {
                     val col = topLevelById[field.columnId]
                             ?: return IdentityPartitionRowVerifier(emptyList(), initialVerified = false)
                     val expectedText = outputPartitionValues[field.partitionKeyIndex]
-                    val expectedNative = if (expectedText == null) {
-                        null
+                    if (field.transform.isIdentity() &&
+                            !verifyIdentityPrunerAgreement(colHandle.columnType, col.columnType, expectedText)) {
+                        return IdentityPartitionRowVerifier(emptyList(), initialVerified = false)
                     }
-                    else {
-                        try {
-                            DucklakePartitionValueParser.parseIdentity(
-                                    colHandle.columnType, expectedText, col.columnType)
-                        }
-                        catch (_: RuntimeException) {
-                            return IdentityPartitionRowVerifier(emptyList(), initialVerified = false)
-                        }
+                    if (field.transform.isTemporal() && expectedText != null && expectedText.toLongOrNull() == null) {
+                        return IdentityPartitionRowVerifier(emptyList(), initialVerified = false)
                     }
-                    checks.add(IdentityFieldCheck(channel, colHandle, col.columnType, expectedText, expectedNative))
+                    checks.add(
+                            PartitionFieldCheck(
+                                    channel,
+                                    colHandle,
+                                    col.columnType,
+                                    field,
+                                    expectedText,
+                                    temporalPartitionEncoding,
+                                    temporalPartitionEncodingReadLeniency))
                 }
                 return IdentityPartitionRowVerifier(checks, initialVerified = true)
+            }
+
+            private fun verifyIdentityPrunerAgreement(
+                    columnType: Type,
+                    catalogColumnType: String,
+                    expectedText: String?): Boolean {
+                if (expectedText == null) {
+                    return true
+                }
+                val parsed = try {
+                    DucklakePartitionValueParser.parseIdentity(columnType, expectedText, catalogColumnType)
+                }
+                catch (_: RuntimeException) {
+                    return false
+                }
+                return prunerAgreesWithIdentityValue(columnType, catalogColumnType, expectedText, parsed)
             }
         }
     }

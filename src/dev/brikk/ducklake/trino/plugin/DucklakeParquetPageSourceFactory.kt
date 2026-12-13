@@ -83,7 +83,7 @@ internal class DucklakeParquetPageSourceFactory(
             fileSystem: TrinoFileSystem,
             cachedMetadata: ParquetMetadata? = null,
             queryId: String? = null): ConnectorPageSource
-    = catalog.queryReadSession(queryId) {
+    = catalog.queryPageSourceSession(queryId) {
         readStrategy.pinReadSession(catalog)
         val format = ducklakeSplit.fileFormat
         if (!DucklakeSessionProperties.FORMAT_PARQUET.equals(format, ignoreCase = true)) {

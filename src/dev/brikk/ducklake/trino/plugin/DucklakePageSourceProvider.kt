@@ -69,6 +69,7 @@ class DucklakePageSourceProvider @Inject constructor(
             parquetPageSources,
             DucklakeReadWorkLimits(ducklakeConfig))
 
+    @Suppress("TooGenericExceptionCaught") // Ensure delegate page source closes if virtual-column wrapping throws.
     override fun createPageSource(
             transaction: ConnectorTransactionHandle?,
             session: ConnectorSession,
@@ -77,9 +78,9 @@ class DucklakePageSourceProvider @Inject constructor(
             tableCredentials: Optional<ConnectorTableCredentials>,
             columns: List<ColumnHandle>,
             dynamicFilter: DynamicFilter): ConnectorPageSource
-    = catalog.queryReadSession(session.queryId) {
+    = catalog.queryPageSourceSession(session.queryId) {
         readStrategy.pinReadSession(catalog)
-        specialSplitPageSource(session, split, table, columns)?.let { return@queryReadSession it }
+        specialSplitPageSource(session, split, table, columns)?.let { return@queryPageSourceSession it }
 
         val ducklakeSplit = split as DucklakeSplit
 
@@ -89,7 +90,7 @@ class DucklakePageSourceProvider @Inject constructor(
                 .intersect(dynamicFilterPredicate)
 
         if (effectivePredicate.isNone) {
-            return@queryReadSession EmptyPageSource()
+            return@queryPageSourceSession EmptyPageSource()
         }
 
         val ducklakeColumns: List<DucklakeColumnHandle> = columns.map { it as DucklakeColumnHandle }
@@ -109,8 +110,14 @@ class DucklakePageSourceProvider @Inject constructor(
             val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
             val delegate: ConnectorPageSource = parquetPageSources.create(
                     ducklakeSplit, table, sourceColumns, effectivePredicate, fileSystem, queryId = session.queryId)
-            DucklakeVirtualColumns.injectConstantVirtuals(delegate, ducklakeColumns, { !it.perRow }) { kind ->
-                DucklakeVirtualColumns.dataFileVirtualBlock(kind, ducklakeSplit)
+            try {
+                DucklakeVirtualColumns.injectConstantVirtuals(delegate, ducklakeColumns, { !it.perRow }) { kind ->
+                    DucklakeVirtualColumns.dataFileVirtualBlock(kind, ducklakeSplit)
+                }
+            }
+            catch (e: Throwable) {
+                closeUndeliveredPageSource(delegate, e)
+                throw e
             }
         }
         catch (e: IOException) {

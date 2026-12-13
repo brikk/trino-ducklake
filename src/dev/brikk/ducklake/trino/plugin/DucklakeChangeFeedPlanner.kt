@@ -276,7 +276,7 @@ internal class DucklakeChangeFeedPlanner(
             cancelScope: Any,
             events: List<InlinedEvent>,
             dataColumns: List<DucklakeColumnHandle>): ConnectorPageSource =
-        catalog.queryReadSession(session.queryId, cancelScope) {
+        catalog.queryPageSourceSession(session.queryId, cancelScope) {
             val dataTypes: List<Type> = dataColumns.map { it.columnType }
             val types: List<Type> = dataTypes + BIGINT
             val codec = inlinedRows.codec()
@@ -632,7 +632,7 @@ internal class DucklakeChangeFeedPlanner(
         val readColumns: List<DucklakeColumnHandle> = dataColumns + VirtualKind.FILE_ROW_NUMBER.columnHandle()
         return try {
             val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
-            catalog.queryReadSession(session.queryId, cancelScope) {
+            catalog.queryPageSourceSession(session.queryId, cancelScope) {
                 parquetPageSources.create(split, syntheticHandle, readColumns, TupleDomain.all(), fileSystem,
                         files.get(resolvedPath, footerSize, fileFormat).metadata, session.queryId)
             }

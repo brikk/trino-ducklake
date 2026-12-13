@@ -16,6 +16,7 @@ import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeUnsupportedCatalogVersionException
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.ConnectorPageSource
 import java.util.function.Supplier
 
 /** Public API adapter boundary. The released build has no candidate class references. */
@@ -62,6 +63,40 @@ internal fun <T> DucklakeCatalog.queryReadSession(queryId: String?, scope: Any?,
     if (this is DucklakeControlledReads) queryRead(queryId, scope, Supplier(action)) else readSession(Supplier(action))
 } catch (failure: DucklakeUnsupportedCatalogVersionException) {
     throw TrinoException(NOT_SUPPORTED, failure.message, failure)
+}
+
+@Suppress("TooGenericExceptionCaught")
+internal fun closeUndeliveredPageSource(source: ConnectorPageSource, failure: Throwable) {
+    try {
+        source.close()
+    } catch (closeFailure: Throwable) {
+        if (failure !== closeFailure) failure.addSuppressed(closeFailure)
+    }
+}
+
+/**
+ * Runs a page-source factory inside a query read session and closes any newly created
+ * [ConnectorPageSource] if post-action validation, cancellation/deadline checks, or JDBC
+ * session teardown throw before the source can be delivered to the caller.
+ */
+@Suppress("TooGenericExceptionCaught")
+internal fun DucklakeCatalog.queryPageSourceSession(
+    queryId: String?,
+    scope: Any? = null,
+    action: () -> ConnectorPageSource,
+): ConnectorPageSource {
+    var created: ConnectorPageSource? = null
+    var delivered = false
+    try {
+        return queryReadSession(queryId, scope) {
+            action().also { created = it }
+        }.also { delivered = true }
+    } catch (failure: Throwable) {
+        if (!delivered) {
+            created?.let { closeUndeliveredPageSource(it, failure) }
+        }
+        throw failure
+    }
 }
 
 internal fun DucklakeCatalog.cancelReadQuery(queryId: String) {

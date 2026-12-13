@@ -2,20 +2,40 @@ package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalogConfig
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
+import io.trino.filesystem.TrinoFileSystem
+import io.trino.filesystem.TrinoFileSystemFactory
+import io.trino.filesystem.TrinoInput
+import io.trino.filesystem.TrinoInputFile
+import io.trino.filesystem.cache.NoopSplitAffinityProvider
+import io.trino.filesystem.local.LocalFileSystemFactory
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.hive.parquet.ParquetReaderConfig
+import io.trino.spi.TrinoException
+import io.trino.spi.connector.ConnectorPageSource
+import io.trino.spi.connector.DynamicFilter
+import io.trino.spi.connector.EmptyPageSource
+import io.trino.spi.type.BigintType.BIGINT
+import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.assertj.core.api.Assertions.catchThrowable
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import org.junit.jupiter.api.io.TempDir
+import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
+import java.nio.file.Files
+import java.nio.file.Path
 import java.sql.Connection
 import java.sql.Driver
 import java.sql.DriverManager
 import java.sql.PreparedStatement
 import java.sql.SQLException
+import java.util.Optional
 import java.util.Properties
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
@@ -202,6 +222,211 @@ class TestR07CancellationFanout {
         } }
     }
 
+    @Test fun postActionCancellationClosesUndeliveredPageSourceWithoutClosingBorrowedValues() {
+        FaultDriver().use { driver -> driver.catalog().use { jdbc ->
+            val c = PagedDucklakeCatalog(jdbc, DucklakeConfig())
+
+            // Post-action query cancellation closes the newly constructed owned page source.
+            val cancelledSource = TrackingPageSource()
+            assertThatThrownBy {
+                c.queryPageSourceSession("q-cancel-ps") {
+                    c.cancelQuery("q-cancel-ps")
+                    cancelledSource
+                }
+            }.isInstanceOf(CancellationException::class.java)
+            assertThat(cancelledSource.closedCount.get()).isEqualTo(1)
+
+            // Post-action scope cancellation also closes the newly constructed owned page source.
+            val scope = Any()
+            val scopeSource = TrackingPageSource()
+            assertThatThrownBy {
+                c.queryPageSourceSession("q-scope-ps", scope) {
+                    c.cancelScope(scope)
+                    scopeSource
+                }
+            }.isInstanceOf(CancellationException::class.java)
+            assertThat(scopeSource.closedCount.get()).isEqualTo(1)
+
+            // Delivered page sources stay open for the caller.
+            val delivered = TrackingPageSource()
+            assertThat(c.queryPageSourceSession("q-ok-ps") { delivered }).isSameAs(delivered)
+            assertThat(delivered.closedCount.get()).isZero()
+
+            // Generic queryRead must NOT close unrelated borrowed AutoCloseable return values.
+            val borrowedClosed = AtomicInteger()
+            val borrowed = AutoCloseable { borrowedClosed.incrementAndGet() }
+            assertThatThrownBy {
+                c.queryRead("q-borrowed", Supplier {
+                    c.cancelQuery("q-borrowed")
+                    borrowed
+                })
+            }.isInstanceOf(CancellationException::class.java)
+            assertThat(borrowedClosed.get()).isZero()
+
+            c.cleanupQuery("q-scope-ps")
+            c.cleanupQuery("q-ok-ps")
+        } }
+    }
+
+    @Test fun postActionDeadlineAndTeardownCloseUndeliveredPageSourceAndSuppressCloseFailure() {
+        FaultDriver().use { driver -> driver.catalog().use { jdbc ->
+            var nowNanos = 1_000_000_000L
+            val c = PagedDucklakeCatalog(jdbc, DucklakeConfig().setReadTimeoutSeconds(10), clock = { nowNanos })
+            c.beginQuery("q-deadline-ps")
+
+            // Candidate post-action deadline expiration closes the page source and preserves primary failure.
+            val closeBoom = IOException("deadline close boom")
+            val deadlineSource = TrackingPageSource(closeFailure = closeBoom)
+            val deadlineFailure = catchThrowable {
+                c.queryPageSourceSession("q-deadline-ps") {
+                    nowNanos += TimeUnit.SECONDS.toNanos(11)
+                    deadlineSource
+                }
+            }
+            assertThat(deadlineFailure)
+                .isInstanceOf(TrinoException::class.java)
+                .hasMessageContaining("deadline expired")
+            assertThat(deadlineFailure.suppressed).containsExactly(closeBoom)
+            assertThat(deadlineSource.closedCount.get()).isEqualTo(1)
+
+            // Candidate JDBC session teardown failure closes the undelivered page source.
+            val candidateTeardown = IllegalStateException("candidate jdbc teardown")
+            val candidateCloseBoom = IOException("candidate close boom")
+            val candidateTeardownSource = TrackingPageSource(closeFailure = candidateCloseBoom)
+            val candidateFailure = try {
+                catchThrowable {
+                    c.queryPageSourceSession("q-teardown-ps") {
+                        driver.rollbackFailure = candidateTeardown
+                        candidateTeardownSource
+                    }
+                }
+            } finally {
+                driver.rollbackFailure = null
+            }
+            assertThat(candidateFailure).isSameAs(candidateTeardown)
+            assertThat(candidateFailure.suppressed).containsExactly(candidateCloseBoom)
+            assertThat(candidateTeardownSource.closedCount.get()).isEqualTo(1)
+
+            // Normal (non-candidate) JDBC session teardown failure also closes the undelivered page source.
+            val normalTeardown = IllegalStateException("normal jdbc teardown")
+            val normalCloseBoom = IOException("normal close boom")
+            val normalTeardownSource = TrackingPageSource(closeFailure = normalCloseBoom)
+            val normalFailure = try {
+                catchThrowable {
+                    jdbc.queryPageSourceSession("q-normal-teardown") {
+                        driver.rollbackFailure = normalTeardown
+                        normalTeardownSource
+                    }
+                }
+            } finally {
+                driver.rollbackFailure = null
+            }
+            assertThat(normalFailure).isSameAs(normalTeardown)
+            assertThat(normalFailure.suppressed).containsExactly(normalCloseBoom)
+            assertThat(normalTeardownSource.closedCount.get()).isEqualTo(1)
+
+            c.cleanupQuery("q-deadline-ps")
+            c.cleanupQuery("q-teardown-ps")
+        } }
+    }
+
+    @Test fun createPageSourcePostActionDeadlineClosesRealParquetPageSource(@TempDir root: Path) {
+        val db = root.resolve("metadata.db")
+        val data = Files.createDirectories(root.resolve("data"))
+        DriverManager.getConnection("jdbc:duckdb:").use { connection ->
+            connection.createStatement().use { statement ->
+                statement.execute("INSTALL ducklake; LOAD ducklake")
+                statement.execute(
+                    "ATTACH 'ducklake:$db' AS lake (DATA_PATH '$data', DUCKLAKE_VERSION '1.0', " +
+                        "AUTOMATIC_MIGRATION FALSE, DATA_INLINING_ROW_LIMIT 0)")
+                statement.execute("CREATE TABLE lake.t (id BIGINT)")
+                statement.execute("INSERT INTO lake.t VALUES (1)")
+                statement.execute("DETACH lake")
+            }
+        }
+        val config = DucklakeConfig()
+            .setCatalogDatabaseUrl("jdbc:duckdb:$db")
+            .setDataPath(data.toString())
+            .setMaxCatalogConnections(1)
+            .setReadTimeoutSeconds(10)
+        var nowNanos = 1_000_000_000L
+        val openedInputs = AtomicInteger()
+        val openInputs = AtomicInteger()
+        val localFs = LocalFileSystemFactory(Path.of("/"))
+        val trackingFsFactory = TrinoFileSystemFactory { session ->
+            val delegate = localFs.create(session)
+            proxy(TrinoFileSystem::class.java) { method, args ->
+                val result = invoke(delegate, method, args)
+                if (method.name == "newInputFile" && result is TrinoInputFile) {
+                    proxy(TrinoInputFile::class.java) { fileMethod, fileArgs ->
+                        val fileResult = invoke(result, fileMethod, fileArgs)
+                        if (fileMethod.name == "newInput" && fileResult is TrinoInput) {
+                            openedInputs.incrementAndGet()
+                            openInputs.incrementAndGet()
+                            // Expire the query deadline after the Parquet input is opened so
+                            // ParquetPageSource is created and executeView fails post-action.
+                            nowNanos += TimeUnit.SECONDS.toNanos(11)
+                            proxy(TrinoInput::class.java) { inputMethod, inputArgs ->
+                                if (inputMethod.name == "close") {
+                                    openInputs.decrementAndGet()
+                                }
+                                invoke(fileResult, inputMethod, inputArgs)
+                            }
+                        } else fileResult
+                    }
+                } else result
+            }
+        }
+        JdbcDucklakeCatalog(config.toCatalogConfig()).use { jdbc ->
+            val paged = PagedDucklakeCatalog(jdbc, config, clock = { nowNanos })
+            val splitManager = DucklakeSplitManager(paged, config, DucklakePathResolver(paged, config), NoopSplitAffinityProvider())
+            val provider = DucklakePageSourceProvider(
+                trackingFsFactory,
+                FileFormatDataSourceStats(),
+                ParquetReaderConfig().toParquetReaderOptions(),
+                paged,
+                config,
+                DucklakeTypeConverter(TESTING_TYPE_MANAGER))
+
+            val (tableHandle, idColumn) = paged.queryRead("q-plan-parquet", Supplier {
+                val snap = paged.currentSnapshotId
+                val table = checkNotNull(paged.getTable("main", "t", snap))
+                val col = paged.getTableColumns(table.tableId, snap).single { it.columnName == "id" }
+                DucklakeTableHandle("main", "t", table.tableId, snap) to
+                    DucklakeColumnHandle(col.columnId, col.columnName, BIGINT, true)
+            })
+            paged.cleanupQuery("q-plan-parquet")
+            val split = allSplits(splitManager, tableHandle).single()
+            paged.cleanupQuery("test_query_id")
+
+            val scanSession = testingDucklakeSession(queryId = "q-scan-parquet")
+            paged.beginQuery("q-scan-parquet")
+            assertThatThrownBy {
+                provider.createPageSource(
+                    null,
+                    scanSession,
+                    split,
+                    tableHandle,
+                    Optional.empty(),
+                    listOf(idColumn),
+                    DynamicFilter.EMPTY)
+            }
+                .isInstanceOf(TrinoException::class.java)
+                .hasMessageContaining("deadline expired")
+            assertThat(openedInputs.get()).isEqualTo(1)
+            assertThat(openInputs.get()).isZero()
+            paged.cleanupQuery("q-scan-parquet")
+        }
+    }
+
+    private class TrackingPageSource(private val closeFailure: Throwable? = null) : ConnectorPageSource by EmptyPageSource() {
+        val closedCount = AtomicInteger()
+        override fun close() {
+            closedCount.incrementAndGet()
+            closeFailure?.let { throw it }
+        }
+    }
+
     private class StatementProbe {
         val release = CountDownLatch(1)
         val cancels = AtomicInteger()
@@ -214,6 +439,7 @@ class TestR07CancellationFanout {
         private val delegate = org.duckdb.DuckDBDriver()
         private val url = "jdbc:r07-cancel:${UUID.randomUUID()}"
         private val executing = LinkedBlockingQueue<StatementProbe>()
+        @Volatile var rollbackFailure: RuntimeException? = null
         init { DriverManager.registerDriver(this) }
         override fun acceptsURL(candidate: String?) = candidate == url
         override fun connect(candidate: String?, properties: Properties?): Connection? {
@@ -224,6 +450,9 @@ class TestR07CancellationFanout {
                 it.execute("INSERT INTO ducklake_metadata VALUES('version','1.0',NULL)")
             }
             return proxy(Connection::class.java) { method, args ->
+                if (method.name == "rollback") {
+                    rollbackFailure?.let { throw it }
+                }
                 val result = invoke(connection, method, args)
                 if (method.name == "prepareStatement" && (args!![0] as String).contains("ducklake_metadata")) {
                     val probe = StatementProbe()

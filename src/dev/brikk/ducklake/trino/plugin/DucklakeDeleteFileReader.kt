@@ -143,6 +143,7 @@ object DucklakeDeleteFileReader {
             val rows = metadata.blocks.fold(0L) { n, block -> Math.addExact(n, block.rowCount) }
             checkRows(rows)
             val schema = metadata.fileMetaData.schema
+            DucklakeDeleteFileSchema.requireUniqueInternalMarkerPaths(schema, path, checkLineage = true, checkOrigins = true)
             val columnIO = getColumnIO(schema, schema)
             val lineage = DucklakeDeleteFileSchema.resolveInternalRowIdColumn(columnIO, path)
             val origins = DucklakeDeleteFileSchema.resolveInternalSnapshotColumn(columnIO, path)
@@ -201,6 +202,7 @@ object DucklakeDeleteFileReader {
             val parquetMetadata = MetadataReader.readFooter(dataSource, parquetReaderOptions, Optional.empty(), Optional.empty())
             checkRows(parquetMetadata.blocks.fold(0L) { n, block -> Math.addExact(n, block.rowCount) })
             val schema: MessageType = parquetMetadata.fileMetaData.schema
+            DucklakeDeleteFileSchema.requireUniqueInternalMarkerPaths(schema, dataFilePath, checkLineage = true, checkOrigins = false)
             val messageColumnIO = getColumnIO(schema, schema)
             val lineageColumn = DucklakeDeleteFileSchema.resolveInternalRowIdColumn(messageColumnIO, dataFilePath)
                     ?: return@readFile null
@@ -262,6 +264,7 @@ object DucklakeDeleteFileReader {
         return readFile(inputFile, footerSizeHint, parquetReaderOptions, stats, preserveTrino = true) { dataSource, memoryContext ->
             val parquetMetadata = MetadataReader.readFooter(dataSource, parquetReaderOptions, Optional.empty(), Optional.empty())
             val schema = parquetMetadata.fileMetaData.schema
+            DucklakeDeleteFileSchema.requireUniqueInternalMarkerPaths(schema, dataFilePath, checkLineage = false, checkOrigins = true)
             val messageColumnIO = getColumnIO(schema, schema)
             val snapshotColumn = DucklakeDeleteFileSchema.resolveInternalSnapshotColumn(messageColumnIO, dataFilePath)
                     ?: throw TrinoException(
@@ -313,6 +316,7 @@ object DucklakeDeleteFileReader {
             val parquetMetadata = MetadataReader.readFooter(dataSource, parquetReaderOptions, Optional.empty(), Optional.empty())
             checkRows(parquetMetadata.blocks.fold(0L) { n, block -> Math.addExact(n, block.rowCount) })
             val schema = parquetMetadata.fileMetaData.schema
+            DucklakeDeleteFileSchema.requireUniqueInternalMarkerPaths(schema, dataFilePath, checkLineage = false, checkOrigins = true)
             val messageColumnIO = getColumnIO(schema, schema)
             val snapshotColumn = DucklakeDeleteFileSchema.resolveInternalSnapshotColumn(messageColumnIO, dataFilePath)
                     ?: return@readFile null
@@ -385,6 +389,7 @@ object DucklakeDeleteFileReader {
         return readFile(inputFile, footerSizeHint, parquetReaderOptions, stats) { dataSource, memoryContext ->
             val parquetMetadata = MetadataReader.readFooter(dataSource, parquetReaderOptions, Optional.empty(), Optional.empty())
             val schema: MessageType = parquetMetadata.fileMetaData.schema
+            DucklakeDeleteFileSchema.requireUniqueDeletePaths(schema, deleteFilePath)
             val messageColumnIO = getColumnIO(schema, schema)
             when (val deleteSchema = resolveDeleteSchema(messageColumnIO, deleteFilePath)) {
                 is DeleteFileSchema.LegacyRowId -> {
@@ -455,6 +460,7 @@ object DucklakeDeleteFileReader {
         return readFile(inputFile, footerSizeHint, parquetReaderOptions, stats, preserveTrino = true) { dataSource, memoryContext ->
             val parquetMetadata = MetadataReader.readFooter(dataSource, parquetReaderOptions, Optional.empty(), Optional.empty())
             val schema: MessageType = parquetMetadata.fileMetaData.schema
+            DucklakeDeleteFileSchema.requireUniqueDeletePaths(schema, deleteFilePath)
             val messageColumnIO = getColumnIO(schema, schema)
             val deleteSchema = resolveDeleteSchema(messageColumnIO, deleteFilePath)
             val spec = deleteSchema as? DeleteFileSchema.Spec ?: return@readFile null

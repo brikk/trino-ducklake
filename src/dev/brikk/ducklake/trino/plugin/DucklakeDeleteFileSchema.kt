@@ -32,8 +32,10 @@ import org.apache.parquet.io.ColumnIO
 import org.apache.parquet.io.MessageColumnIO
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.StringLogicalTypeAnnotation
+import org.apache.parquet.schema.MessageType
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.parquet.schema.Type.Repetition
+import java.util.Locale
 
 /**
  * Resolves and validates DuckLake / Iceberg Parquet delete-file schemas and embedded data-file
@@ -56,14 +58,70 @@ internal object DucklakeDeleteFileSchema {
         data class LegacyRowId(val rowIdColumn: Column) : DeleteFileSchema
     }
 
+    /** Checks top-level delete schema paths before `getColumnIO` so case collisions fail loudly as [TrinoException]. */
+    fun requireUniqueDeletePaths(schema: MessageType, deleteFilePath: String) {
+        val seen = HashSet<String>(schema.fieldCount)
+        for (field in schema.fields) {
+            val normalizedPath = field.name.lowercase(Locale.ENGLISH)
+            if (!seen.add(normalizedPath)) {
+                failMalformed("Delete file contains colliding normalized Parquet column path '$normalizedPath': $deleteFilePath")
+            }
+        }
+    }
+
+    /** Checks embedded data-file marker paths before `getColumnIO` so case collisions never fail opaquely or alias. */
+    fun requireUniqueInternalMarkerPaths(
+            schema: MessageType,
+            dataFilePath: String,
+            checkLineage: Boolean,
+            checkOrigins: Boolean) {
+        val fields = schema.fields
+        if (checkLineage) {
+            val lineage = fields.filter { it.id?.intValue() == ROW_ID_PARQUET_FIELD_ID }
+            if (lineage.size > 1) {
+                failMalformed("Data file contains duplicate embedded row-ID field ID ($ROW_ID_PARQUET_FIELD_ID): $dataFilePath")
+            }
+            lineage.singleOrNull()?.let { requireUniqueFieldPath(fields, it.name, dataFilePath) }
+        }
+        if (checkOrigins) {
+            val byId = fields.filter { it.id?.intValue() == SNAPSHOT_ID_PARQUET_FIELD_ID }
+            if (byId.size > 1) {
+                failMalformed("Data file contains duplicate embedded snapshot-ID field ID ($SNAPSHOT_ID_PARQUET_FIELD_ID): $dataFilePath")
+            }
+            val marker = byId.singleOrNull() ?: run {
+                val legacy = fields.filter { it.id == null && it.name.equals(INTERNAL_SNAPSHOT_ID_COLUMN, ignoreCase = true) }
+                if (legacy.size > 1) {
+                    failMalformed("Data file contains duplicate $INTERNAL_SNAPSHOT_ID_COLUMN columns: $dataFilePath")
+                }
+                legacy.singleOrNull()
+            }
+            marker?.let { requireUniqueFieldPath(fields, it.name, dataFilePath) }
+        }
+    }
+
+    private fun requireUniqueFieldPath(
+            fields: List<org.apache.parquet.schema.Type>,
+            name: String,
+            path: String) {
+        val normalizedPath = name.lowercase(Locale.ENGLISH)
+        if (fields.count { it.name.lowercase(Locale.ENGLISH) == normalizedPath } > 1) {
+            failMalformed("Parquet column '$name' collides on normalized path '$normalizedPath': $path")
+        }
+    }
+
     /** Recognizes `(file_path, pos[, row][, snapshot_id])` and legacy `(row_id)` explicitly; rejects unknown shapes. */
     fun resolveDeleteSchema(messageColumnIO: MessageColumnIO, deleteFilePath: String): DeleteFileSchema {
         val children = topLevelChildren(messageColumnIO)
         if (children.isEmpty()) {
             failMalformed("Delete file has no columns: $deleteFilePath")
         }
+        val seenNormalizedPaths = HashSet<String>(children.size)
         val byRole = mutableMapOf<DeleteColumnRole, ColumnIO>()
         for (child in children) {
+            val normalizedPath = child.name.lowercase(Locale.ENGLISH)
+            if (!seenNormalizedPaths.add(normalizedPath)) {
+                failMalformed("Delete file contains colliding normalized Parquet column path '$normalizedPath': $deleteFilePath")
+            }
             val role = classifyDeleteColumn(child, deleteFilePath)
             if (byRole.put(role, child) != null) {
                 failMalformed("Delete file contains duplicate $role column: $deleteFilePath")
@@ -84,6 +142,7 @@ internal object DucklakeDeleteFileSchema {
             failMalformed("Data file contains duplicate embedded row-ID field ID ($ROW_ID_PARQUET_FIELD_ID): $dataFilePath")
         }
         val column = matches.singleOrNull() ?: return null
+        requireUniqueNormalizedPath(messageColumnIO, column, dataFilePath)
         return constructBigintColumn(column, "Embedded DuckLake row-ID column", dataFilePath)
     }
 
@@ -96,6 +155,7 @@ internal object DucklakeDeleteFileSchema {
         }
         val matchedById = byFieldId.singleOrNull()
         if (matchedById != null) {
+            requireUniqueNormalizedPath(messageColumnIO, matchedById, dataFilePath)
             return constructBigintColumn(matchedById, "Embedded DuckLake $INTERNAL_SNAPSHOT_ID_COLUMN column", dataFilePath)
         }
         val legacyByName = topLevelChildren(messageColumnIO)
@@ -104,7 +164,16 @@ internal object DucklakeDeleteFileSchema {
             failMalformed("Data file contains duplicate $INTERNAL_SNAPSHOT_ID_COLUMN columns: $dataFilePath")
         }
         val matchedLegacy = legacyByName.singleOrNull() ?: return null
+        requireUniqueNormalizedPath(messageColumnIO, matchedLegacy, dataFilePath)
         return constructBigintColumn(matchedLegacy, "Embedded DuckLake $INTERNAL_SNAPSHOT_ID_COLUMN column", dataFilePath)
+    }
+
+    fun requireUniqueNormalizedPath(messageColumnIO: MessageColumnIO, columnIO: ColumnIO, path: String) {
+        val normalizedPath = columnIO.name.lowercase(Locale.ENGLISH)
+        val matches = topLevelChildren(messageColumnIO).count { it.name.lowercase(Locale.ENGLISH) == normalizedPath }
+        if (matches > 1) {
+            failMalformed("Parquet column '${columnIO.name}' collides on normalized path '$normalizedPath': $path")
+        }
     }
 
     private fun resolveLegacyDeleteSchema(

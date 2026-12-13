@@ -22,14 +22,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Values, history and transactions
 
-- [ ] RV-07: `rewrite_data_files` must preserve top-level and nested `initialDefault` values.
-  The verified rewrite-defaults branch is not merged; rebase it onto catalog 0.20.0 without its
-  local-only receipt before closing this item.
-- [ ] RV-13a/b: on 1.0 reads, a proven name-map miss for a nested field must mean absent, and a
-  struct whose current children are all physically absent must retain non-NULL parent presence.
-  Fixes are verified on the unmerged rewrite-defaults branch.
-- [ ] RV-17b: nested inline initial defaults still degrade to NULL on the main branch. Merge the
-  typed UUID/BLOB/TIME decoding and fail-loud parsing from the rewrite-defaults branch.
 - [ ] RV-14a-d adoption: shared per-file mappings, partition constants, inline era-aware
   decoding and exact deletion IDs are verified in the CDC candidate stack. Catalog 0.20.0 now
   contains the required APIs; integrate without the candidate's local-only snapshot pin.

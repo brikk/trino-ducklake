@@ -255,7 +255,7 @@ class TestDucklakeUnsignedAdmissionAndCoercion {
                 typeConverter,
                 allowMissing = false,
                 ignoreExtraColumns = false,
-                hivePartitionValues = emptyMap(),
+                hivePartitionPath = DucklakeHivePartitionCodec.ParsedHivePath.EMPTY,
                 fileName = "test.parquet",
                 tableName = "test_schema.t")
         val result = mapper.map(schema, listOf(column), listOf(column))
@@ -268,7 +268,7 @@ class TestDucklakeUnsignedAdmissionAndCoercion {
                 typeConverter,
                 allowMissing = false,
                 ignoreExtraColumns = false,
-                hivePartitionValues = emptyMap(),
+                hivePartitionPath = DucklakeHivePartitionCodec.ParsedHivePath.EMPTY,
                 fileName = "test.parquet",
                 tableName = "test_schema.t")
         assertThatThrownBy { mapper.map(schema, listOf(column), listOf(column)) }

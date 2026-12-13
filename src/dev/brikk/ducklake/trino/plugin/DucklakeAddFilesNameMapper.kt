@@ -76,7 +76,7 @@ internal class DucklakeAddFilesNameMapper(
         private val typeConverter: DucklakeTypeConverter,
         private val allowMissing: Boolean,
         private val ignoreExtraColumns: Boolean,
-        private val hivePartitionValues: Map<String, DucklakeHivePartitionCodec.HivePartitionEntry>,
+        private val hivePartitionPath: DucklakeHivePartitionCodec.ParsedHivePath,
         private val fileName: String,
         private val tableName: String,
 ) {
@@ -125,6 +125,8 @@ internal class DucklakeAddFilesNameMapper(
 
         val topByName: Map<String, DucklakeColumn> =
                 topLevelColumns.associateBy { it.columnName.lowercase(Locale.ROOT) }
+        val hiveEntryByColumnLower: Map<String, DucklakeHivePartitionCodec.HivePartitionEntry> =
+                resolveHiveEntriesForColumns(topLevelColumns)
 
         val parquetFields: List<org.apache.parquet.schema.Type> = parquetSchema.fields
         val tableColumnsMatched: MutableMap<String, Int> = hashMapOf()
@@ -149,7 +151,7 @@ internal class DucklakeAddFilesNameMapper(
             // If the matched column is also named in the hive path, the path value takes
             // precedence (upstream behavior — a file under part=10/foo.parquet wins over
             // any 'part' column inside the parquet itself).
-            if (parquetNameLower in hivePartitionValues) {
+            if (parquetNameLower in hiveEntryByColumnLower) {
                 // Hive value replaces the parquet column entirely — no leaf stats from
                 // the parquet column chunks. Advance the counter so later leaves stay
                 // aligned with the row group.
@@ -168,7 +170,7 @@ internal class DucklakeAddFilesNameMapper(
             if (tableColumnsMatched.containsKey(columnNameLower)) {
                 continue
             }
-            val hiveEntry = hivePartitionValues[columnNameLower]
+            val hiveEntry = hiveEntryByColumnLower[columnNameLower]
             if (hiveEntry != null) {
                 val targetType: Type = typeConverter.toTrinoType(column, allColumns)
                 if (isNestedType(targetType) || !DucklakePartitionComputer.isIdentityPartitionable(targetType)) {
@@ -198,6 +200,30 @@ internal class DucklakeAddFilesNameMapper(
                 ImmutableList.copyOf(topLevelMatches),
                 LinkedHashMap(partitionValues),
                 ImmutableList.copyOf(leafStatsTargets))
+    }
+
+    private fun resolveHiveEntriesForColumns(
+            topLevelColumns: List<DucklakeColumn>,
+    ): Map<String, DucklakeHivePartitionCodec.HivePartitionEntry> {
+        if (hivePartitionPath.isEmpty()) {
+            return emptyMap()
+        }
+        val claimedRawKeys = hivePartitionPath.claimedRawKeysLower(topLevelColumns.map { it.columnName })
+        val resolved: MutableMap<String, DucklakeHivePartitionCodec.HivePartitionEntry> = linkedMapOf()
+        for (column in topLevelColumns) {
+            when (val result = hivePartitionPath.lookup(column.columnName, claimedRawKeys)) {
+                is DucklakeHivePartitionCodec.LookupResult.Matched -> {
+                    resolved[column.columnName.lowercase(Locale.ROOT)] = result.entry
+                }
+                is DucklakeHivePartitionCodec.LookupResult.Ambiguous -> {
+                    throw DucklakeAddFilesException(String.format(
+                            "Ambiguous hive partition keys %s for column \"%s\" in file \"%s\"",
+                            result.rawKeys, column.columnName, fileName))
+                }
+                DucklakeHivePartitionCodec.LookupResult.NotFound -> {}
+            }
+        }
+        return resolved
     }
 
     private fun validateHivePartitionValue(column: DucklakeColumn, targetType: Type, value: String) {

@@ -85,23 +85,6 @@ internal class TestDucklakePartitionValueContract {
     }.get()
 
     @Test
-    fun parsePathUnescapesKeysAndValuesPreservesEmptyAndMapsSentinelToNull() {
-        val path = "/root/=ignored/Region=outer/region=us%20east/my%20col=a%2Fb/empty=/sentinel=__HIVE_DEFAULT_PARTITION__/a%3Db=c%3Dd/caf%C3%A9=na%C3%AFve/plus=a+b/file=not_a_part.parquet"
-        val parsed = DucklakeHivePartitionCodec.parsePath(path)
-
-        assertThat(parsed.keys).containsExactly("region", "my col", "empty", "sentinel", "a=b", "café", "plus")
-        assertThat(parsed["region"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("region", "region", "us%20east", "us east"))
-        assertThat(parsed["my col"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("my%20col", "my col", "a%2Fb", "a/b"))
-        assertThat(parsed["empty"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("empty", "empty", "", ""))
-        assertThat(parsed["sentinel"]).isEqualTo(
-            DucklakeHivePartitionCodec.HivePartitionEntry("sentinel", "sentinel", "__HIVE_DEFAULT_PARTITION__", null),
-        )
-        assertThat(parsed["a=b"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("a%3Db", "a=b", "c%3Dd", "c=d"))
-        assertThat(parsed["café"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("caf%C3%A9", "café", "na%C3%AFve", "naïve"))
-        assertThat(parsed["plus"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("plus", "plus", "a+b", "a+b"))
-    }
-
-    @Test
     fun buildIdentityPartitionValuesPreservesExplicitNullEmptyAndAbsentDistinctly() {
         val spec = DucklakePartitionSpec(
             10L,

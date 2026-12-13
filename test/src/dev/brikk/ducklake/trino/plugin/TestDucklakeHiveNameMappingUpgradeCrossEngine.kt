@@ -13,6 +13,8 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
+import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
@@ -234,6 +236,233 @@ class TestDucklakeHiveNameMappingUpgradeCrossEngine : AbstractDucklakeCrossEngin
         }
     }
 
+    @Test
+    fun collidingRawAndDecodedHiveKeysPreserveDistinctColumnsDuplicatesNullsEmptyAndFilters() {
+        val baseDir = getIsolatedCatalog().dataDir.parent.resolve("rv16_colliding_keys")
+
+        // Part A: Partitioned table with colliding raw/decoded columns "region" and "%72egion"
+        // (both URL-decode to "region"), explicit NULL, empty string, and initialDefault.
+        // Cross-engine Trino + DuckDB agreement on unique colliding paths:
+        val valFile = writeParquet(
+            baseDir.resolve("part")
+                .resolve("region=lit%20val")
+                .resolve("%72egion=enc%20val")
+                .resolve("f2.parquet"),
+            "SELECT 2 AS id",
+        )
+        val nullEmptyFile = writeParquet(
+            baseDir.resolve("part")
+                .resolve("region=__HIVE_DEFAULT_PARTITION__")
+                .resolve("%72egion=")
+                .resolve("f3.parquet"),
+            "SELECT 3 AS id",
+        )
+        val emptyNullFile = writeParquet(
+            baseDir.resolve("part")
+                .resolve("region=")
+                .resolve("%72egion=__HIVE_DEFAULT_PARTITION__")
+                .resolve("f4.parquet"),
+            "SELECT 4 AS id",
+        )
+        // Duplicate-directory colliding path: Trino uses innermost semantics consistently across
+        // registration, projection, and pruning (DuckDB's HivePartitioning::Parse uses insert() /
+        // outermost, so duplicate-dir verification is tested on a dedicated table below).
+        val dupFile = writeParquet(
+            baseDir.resolve("part_dup")
+                .resolve("region=lit%20outer")
+                .resolve("region=lit%20inner")
+                .resolve("%72egion=enc%20outer")
+                .resolve("%72egion=enc%20inner")
+                .resolve("f_dup.parquet"),
+            "SELECT 5 AS id",
+        )
+        val dupNullEmptyFile = writeParquet(
+            baseDir.resolve("part_dup")
+                .resolve("region=outer_lit")
+                .resolve("region=__HIVE_DEFAULT_PARTITION__")
+                .resolve("%72egion=__HIVE_DEFAULT_PARTITION__")
+                .resolve("%72egion=")
+                .resolve("f_dup_null_empty.parquet"),
+            "SELECT 6 AS id",
+        )
+
+        val partTableName = "rv16_collide_part"
+        val partTable = "test_schema.$partTableName"
+        val dupTableName = "rv16_collide_dup"
+        val dupTable = "test_schema.$dupTableName"
+        try {
+            computeActual("CREATE TABLE $partTable (id INTEGER)")
+            computeActual("INSERT INTO $partTable VALUES (1)")
+            createDuckdbConnection().use { duckdb ->
+                duckdb.createStatement().use { stmt ->
+                    stmt.execute("ALTER TABLE ducklake_db.$partTable ADD COLUMN \"region\" VARCHAR DEFAULT 'fallback'")
+                    stmt.execute("ALTER TABLE ducklake_db.$partTable ADD COLUMN \"%72egion\" VARCHAR DEFAULT 'fallback'")
+                    stmt.execute("ALTER TABLE ducklake_db.$partTable SET PARTITIONED BY (\"region\", \"%72egion\")")
+                }
+            }
+
+            computeActual(
+                "CALL ducklake.system.add_files(" +
+                    "schema_name => 'test_schema', " +
+                    "table_name => '$partTableName', " +
+                    "files => ARRAY['$valFile', '$nullEmptyFile', '$emptyNullFile'], " +
+                    "hive_partitioning => true)",
+            )
+
+            val trinoRows = computeActual("SELECT id, \"region\", \"%72egion\" FROM $partTable ORDER BY id")
+                .materializedRows.map { Triple(it.getField(0), it.getField(1), it.getField(2)) }
+            assertThat(trinoRows).containsExactly(
+                Triple(1, "fallback", "fallback"),
+                Triple(2, "lit val", "enc val"),
+                Triple(3, null, ""),
+                Triple(4, "", null),
+            )
+
+            // Equality, NULL, empty, and disjoint filter pruning controls (file 1 is pre-ALTER absent so retained).
+            assertScan("SELECT id FROM $partTable WHERE \"region\" = 'lit val'", setOf(2), expectedSplits = 2L)
+            assertScan("SELECT id FROM $partTable WHERE \"%72egion\" = 'enc val'", setOf(2), expectedSplits = 2L)
+            assertScan("SELECT id FROM $partTable WHERE \"region\" = 'enc val'", emptySet(), expectedSplits = 1L)
+            assertScan("SELECT id FROM $partTable WHERE \"%72egion\" = 'lit val'", emptySet(), expectedSplits = 1L)
+            assertScan("SELECT id FROM $partTable WHERE \"region\" IS NULL", setOf(3), expectedSplits = 2L)
+            assertScan("SELECT id FROM $partTable WHERE \"%72egion\" = ''", setOf(3), expectedSplits = 2L)
+            assertScan("SELECT id FROM $partTable WHERE \"region\" = ''", setOf(4), expectedSplits = 2L)
+            assertScan("SELECT id FROM $partTable WHERE \"%72egion\" IS NULL", setOf(4), expectedSplits = 2L)
+
+            val duckPartRows = queryDuckdb("SELECT id, \"region\", \"%72egion\" FROM ducklake_db.$partTable ORDER BY id") { rs ->
+                Triple(rs.getInt(1), rs.getString(2), rs.getString(3))
+            }
+            assertThat(duckPartRows).containsExactly(
+                Triple(1, "fallback", "fallback"),
+                Triple(2, "lit val", "enc val"),
+                Triple(3, null, ""),
+                Triple(4, "", null),
+            )
+
+            // Duplicate directory colliding keys: innermost wins consistently across registration,
+            // projection, and pruning.
+            computeActual(
+                "CREATE TABLE $dupTable (id INTEGER, \"region\" VARCHAR, \"%72egion\" VARCHAR) " +
+                    "WITH (partitioned_by = ARRAY['region', '%72egion'])",
+            )
+            computeActual(
+                "CALL ducklake.system.add_files(" +
+                    "schema_name => 'test_schema', " +
+                    "table_name => '$dupTableName', " +
+                    "files => ARRAY['$dupFile', '$dupNullEmptyFile'], " +
+                    "hive_partitioning => true)",
+            )
+            val dupRows = computeActual("SELECT id, \"region\", \"%72egion\" FROM $dupTable ORDER BY id")
+                .materializedRows.map { Triple(it.getField(0), it.getField(1), it.getField(2)) }
+            assertThat(dupRows).containsExactly(
+                Triple(5, "lit inner", "enc inner"),
+                Triple(6, null, ""),
+            )
+            assertScan("SELECT id FROM $dupTable WHERE \"region\" = 'lit inner'", setOf(5), expectedSplits = 1L)
+            assertScan("SELECT id FROM $dupTable WHERE \"region\" = 'lit outer'", emptySet(), expectedSplits = 0L)
+            assertScan("SELECT id FROM $dupTable WHERE \"%72egion\" = 'enc inner'", setOf(5), expectedSplits = 1L)
+            assertScan("SELECT id FROM $dupTable WHERE \"%72egion\" = 'enc outer'", emptySet(), expectedSplits = 0L)
+            assertScan("SELECT id FROM $dupTable WHERE \"region\" IS NULL", setOf(6), expectedSplits = 1L)
+            assertScan("SELECT id FROM $dupTable WHERE \"%72egion\" = ''", setOf(6), expectedSplits = 1L)
+        }
+        finally {
+            tryDropTable(partTable)
+            tryDropTable(dupTable)
+        }
+
+        // Ambiguous decoded fallback (two distinct raw encodings for "region" with no literal "region")
+        // must fail loudly before add_files commits.
+        val ambigTableName = "rv16_ambig_keys"
+        val ambigTable = "test_schema.$ambigTableName"
+        computeActual("CREATE TABLE $ambigTable (id INTEGER, region VARCHAR) WITH (partitioned_by = ARRAY['region'])")
+        try {
+            val ambigFile = writeParquet(
+                baseDir.resolve("ambig").resolve("%72egion=v1").resolve("%72%65gion=v2").resolve("f.parquet"),
+                "SELECT 1 AS id",
+            )
+            assertTrinoExceptionThrownBy {
+                computeActual(
+                    "CALL ducklake.system.add_files(" +
+                        "schema_name => 'test_schema', " +
+                        "table_name => '$ambigTableName', " +
+                        "files => ARRAY['$ambigFile'], " +
+                        "hive_partitioning => true)",
+                )
+            }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                .hasMessageContaining("Ambiguous hive partition keys")
+            assertThat(computeScalar("SELECT count(*) FROM \"$ambigTableName\$files\"")).isEqualTo(0L)
+        }
+        finally {
+            tryDropTable(ambigTable)
+        }
+
+        // Part B: DuckDB-imported unpartitioned table with colliding "a b" vs "a%20b" columns.
+        val spacePctVal = writeParquet(
+            baseDir.resolve("unpart")
+                .resolve("a b=space%20val")
+                .resolve("a%20b=pct%20val")
+                .resolve("f2.parquet"),
+            "SELECT 2 AS id",
+        )
+        val spaceNullPctEmpty = writeParquet(
+            baseDir.resolve("unpart")
+                .resolve("a b=__HIVE_DEFAULT_PARTITION__")
+                .resolve("a%20b=")
+                .resolve("f3.parquet"),
+            "SELECT 3 AS id",
+        )
+        val spaceEmptyPctNull = writeParquet(
+            baseDir.resolve("unpart")
+                .resolve("a b=")
+                .resolve("a%20b=__HIVE_DEFAULT_PARTITION__")
+                .resolve("f4.parquet"),
+            "SELECT 4 AS id",
+        )
+
+        val unpartTableName = "rv16_collide_duckdb_unpart"
+        val unpartTable = "test_schema.$unpartTableName"
+        try {
+            computeActual("CREATE TABLE $unpartTable (id INTEGER)")
+            computeActual("INSERT INTO $unpartTable VALUES (1)")
+            createDuckdbConnection().use { duckdb ->
+                duckdb.createStatement().use { stmt ->
+                    stmt.execute("ALTER TABLE ducklake_db.$unpartTable ADD COLUMN \"a b\" VARCHAR DEFAULT 'fallback'")
+                    stmt.execute("ALTER TABLE ducklake_db.$unpartTable ADD COLUMN \"a%20b\" VARCHAR DEFAULT 'fallback'")
+                    for (path in listOf(spacePctVal, spaceNullPctEmpty, spaceEmptyPctNull)) {
+                        stmt.execute(
+                            "CALL ducklake_add_data_files('ducklake_db', '$unpartTableName', '$path', " +
+                                "schema => 'test_schema', hive_partitioning => true)",
+                        )
+                    }
+                }
+            }
+
+            val trinoUnpartRows = computeActual("SELECT id, \"a b\", \"a%20b\" FROM $unpartTable ORDER BY id")
+                .materializedRows.map { Triple(it.getField(0) as Int, it.getField(1) as String?, it.getField(2) as String?) }
+            assertThat(trinoUnpartRows).containsExactly(
+                Triple(1, "fallback", "fallback"),
+                Triple(2, "space val", "pct val"),
+                Triple(3, null, ""),
+                Triple(4, "", null),
+            )
+            assertThat(computeActual("SELECT id FROM $unpartTable WHERE \"a b\" = 'space val'").onlyColumnAsSet).containsExactly(2)
+            assertThat(computeActual("SELECT id FROM $unpartTable WHERE \"a%20b\" = 'pct val'").onlyColumnAsSet).containsExactly(2)
+            assertThat(computeActual("SELECT id FROM $unpartTable WHERE \"a b\" = 'pct val'").rowCount).isEqualTo(0)
+            assertThat(computeActual("SELECT id FROM $unpartTable WHERE \"a%20b\" = 'space val'").rowCount).isEqualTo(0)
+            assertThat(computeActual("SELECT id FROM $unpartTable WHERE \"a b\" IS NULL").onlyColumnAsSet).containsExactly(3)
+            assertThat(computeActual("SELECT id FROM $unpartTable WHERE \"a%20b\" = ''").onlyColumnAsSet).containsExactly(3)
+            assertThat(computeActual("SELECT id FROM $unpartTable WHERE \"a b\" = ''").onlyColumnAsSet).containsExactly(4)
+            assertThat(computeActual("SELECT id FROM $unpartTable WHERE \"a%20b\" IS NULL").onlyColumnAsSet).containsExactly(4)
+
+            val duckUnpartRows = queryDuckdb("SELECT id, \"a b\", \"a%20b\" FROM ducklake_db.$unpartTable ORDER BY id") { rs ->
+                Triple(rs.getInt(1), rs.getString(2), rs.getString(3))
+            }
+            assertThat(duckUnpartRows).containsExactlyElementsOf(trinoUnpartRows)
+        }
+        finally {
+            tryDropTable(unpartTable)
+        }
+    }
+
     private fun assertSingleColumnUsEastProjection(table: String, expectedRowCount: Int) {
         val unfiltered = computeActual("SELECT region FROM $table").materializedRows.map { it.getField(0) }
         assertThat(unfiltered).containsExactlyElementsOf(List(expectedRowCount) { "us east" })
@@ -262,6 +491,19 @@ class TestDucklakeHiveNameMappingUpgradeCrossEngine : AbstractDucklakeCrossEngin
                 .toString()
         }
     }
+
+    private fun <T> queryDuckdb(sql: String, mapRow: (java.sql.ResultSet) -> T): List<T> =
+        createDuckdbConnection().use { duckdb ->
+            duckdb.createStatement().use { stmt ->
+                stmt.executeQuery(sql).use { rs ->
+                    buildList {
+                        while (rs.next()) {
+                            add(mapRow(rs))
+                        }
+                    }
+                }
+            }
+        }
 
     private fun writeParquet(target: Path, selectSql: String): Path {
         Files.createDirectories(target.parent)

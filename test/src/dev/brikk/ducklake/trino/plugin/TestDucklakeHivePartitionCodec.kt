@@ -97,4 +97,83 @@ internal class TestDucklakeHivePartitionCodec {
         assertThat(DucklakeHivePartitionCodec.encode(DucklakeHivePartitionCodec.HIVE_DEFAULT_PARTITION))
                 .isEqualTo(DucklakeHivePartitionCodec.HIVE_DEFAULT_PARTITION)
     }
+
+    @Test
+    fun parsePathUnescapesKeysAndValuesPreservesEmptyAndMapsSentinelToNull() {
+        val path = "/root/=ignored/Region=outer/region=us%20east/my%20col=a%2Fb/empty=/sentinel=__HIVE_DEFAULT_PARTITION__/a%3Db=c%3Dd/caf%C3%A9=na%C3%AFve/plus=a+b/file=not_a_part.parquet"
+        val parsed = DucklakeHivePartitionCodec.parsePath(path)
+
+        assertThat(parsed.entries).hasSize(8)
+        assertThat(parsed.lookup("region")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("region", "region", "us%20east", "us east"),
+            ),
+        )
+        assertThat(parsed.lookup("my col")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("my%20col", "my col", "a%2Fb", "a/b"),
+            ),
+        )
+        assertThat(parsed.lookup("empty")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("empty", "empty", "", ""),
+            ),
+        )
+        assertThat(parsed.lookup("sentinel")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("sentinel", "sentinel", "__HIVE_DEFAULT_PARTITION__", null),
+            ),
+        )
+        assertThat(parsed.lookup("a=b")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("a%3Db", "a=b", "c%3Dd", "c=d"),
+            ),
+        )
+        assertThat(parsed.lookup("café")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("caf%C3%A9", "café", "na%C3%AFve", "naïve"),
+            ),
+        )
+        assertThat(parsed.lookup("plus")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("plus", "plus", "a+b", "a+b"),
+            ),
+        )
+    }
+
+    @Test
+    fun parsePathPreservesCollidingRawAndDecodedKeysWithoutLossyCollapsing() {
+        val path = "/warehouse/%72egion=enc_outer/%72egion=enc_inner/region=lit_outer/region=lit_inner/a%20b=pct/a b=space/f.parquet"
+        val parsed = DucklakeHivePartitionCodec.parsePath(path)
+
+        assertThat(parsed.entries).hasSize(6)
+
+        val resolved = DucklakeSplitManager.parseHivePartitionColumnValues(
+            path,
+            mapOf(1L to "region", 2L to "%72egion", 3L to "a b", 4L to "a%20b"),
+        )
+        assertThat(resolved).containsExactlyInAnyOrderEntriesOf(
+            mapOf(1L to "lit_inner", 2L to "enc_inner", 3L to "space", 4L to "pct"),
+        )
+
+        // Claimed raw key isolation: when only "%72egion=" is present and mapped to column 2,
+        // column 1 ("region") must NOT steal column 2's segment via decoded fallback.
+        val onlyEncodedResolved = DucklakeSplitManager.parseHivePartitionColumnValues(
+            "/warehouse/%72egion=only_enc/f.parquet",
+            mapOf(1L to "region", 2L to "%72egion"),
+        )
+        assertThat(onlyEncodedResolved).containsExactlyEntriesOf(mapOf(2L to "only_enc"))
+
+        // Ambiguous decoded fallback: two distinct raw encodings decoding to "region" with no
+        // exact raw "region" segment must return Ambiguous (never silently guess).
+        val ambiguousPath = DucklakeHivePartitionCodec.parsePath("/warehouse/%72egion=v1/%72%65gion=v2/f.parquet")
+        assertThat(ambiguousPath.lookup("region"))
+            .isEqualTo(DucklakeHivePartitionCodec.LookupResult.Ambiguous(listOf("%72egion", "%72%65gion")))
+        assertThat(
+            DucklakeSplitManager.parseHivePartitionColumnValues(
+                "/warehouse/%72egion=v1/%72%65gion=v2/f.parquet",
+                mapOf(1L to "region"),
+            ),
+        ).isEmpty()
+    }
 }

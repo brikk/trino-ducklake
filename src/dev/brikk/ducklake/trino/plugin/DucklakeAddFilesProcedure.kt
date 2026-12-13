@@ -204,10 +204,10 @@ class DucklakeAddFilesProcedure @Inject constructor(
     ): dev.brikk.ducklake.catalog.DucklakeWriteFragment {
         val (inputFile: TrinoInputFile, fileSize: Long) = openExistingFile(fileSystem, filePath)
 
-        val hivePartitionValues: Map<String, DucklakeHivePartitionCodec.HivePartitionEntry> = if (hivePartitioning)
+        val hivePartitionPath: DucklakeHivePartitionCodec.ParsedHivePath = if (hivePartitioning)
             DucklakeHivePartitionCodec.parsePath(filePath)
         else
-            mapOf()
+            DucklakeHivePartitionCodec.ParsedHivePath.EMPTY
 
         val memoryContext: AggregatedMemoryContext = newMemoryContext()
         var dataSource: ParquetDataSource? = null
@@ -225,7 +225,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
                     typeConverter,
                     allowMissing,
                     ignoreExtraColumns,
-                    hivePartitionValues,
+                    hivePartitionPath,
                     filePath,
                     "$schemaName.$tableName")
             val result: DucklakeAddFilesNameMapper.Result = mapColumns(mapper, fileMetadata, allColumns, topLevelColumns)

@@ -533,7 +533,7 @@ class DucklakeSplitManager private constructor(
         // values are keyed by the key indices of the spec it was written under, and specs
         // number keys from 0. Match each file strictly against its own spec's mappings.
         val dataFileById: Map<Long, DucklakeDataFile> = dataFiles.associateBy { it.dataFileId }
-        val parsedPathCache: MutableMap<Long, Map<String, DucklakeHivePartitionCodec.HivePartitionEntry>> = hashMapOf()
+        val parsedPathCache: MutableMap<Long, DucklakeHivePartitionCodec.ParsedHivePath> = hashMapOf()
 
         val candidateFileIds: MutableSet<Long> = dataFileById.keys.toMutableSet()
 
@@ -558,15 +558,23 @@ class DucklakeSplitManager private constructor(
                 }
                 val mappings: List<PartitionKeyMapping> = specPartKeys[column.columnId] ?: return@removeIf false
                 val values: List<DucklakeFilePartitionValue> = filePartValues.getOrDefault(fileId, listOf())
-                val hiveSourceName: String? = file.mappingId?.let { partitionNameMaps[it]?.get(column.columnId) }
-                val parsedPathProvider: () -> Map<String, DucklakeHivePartitionCodec.HivePartitionEntry> = {
+                val filePartitionNameMap: Map<Long, String> = file.mappingId?.let { partitionNameMaps[it] } ?: emptyMap()
+                val hiveSourceName: String? = filePartitionNameMap[column.columnId]
+                val parsedPathProvider: () -> DucklakeHivePartitionCodec.ParsedHivePath = {
                     parsedPathCache.computeIfAbsent(fileId) {
                         val resolved = pathResolver.resolveFilePath(file.path, file.pathIsRelative, tableDataPath)
                         DucklakeHivePartitionCodec.parsePath(resolved)
                     }
                 }
                 mappings.any { mapping ->
-                    transformExcludesFile(column, domain, mapping, values, hiveSourceName, parsedPathProvider)
+                    transformExcludesFile(
+                            column,
+                            domain,
+                            mapping,
+                            values,
+                            hiveSourceName,
+                            filePartitionNameMap.values,
+                            parsedPathProvider)
                 }
             }
 
@@ -600,14 +608,22 @@ class DucklakeSplitManager private constructor(
             mapping: PartitionKeyMapping,
             values: List<DucklakeFilePartitionValue>,
             hiveSourceName: String?,
-            parsedPathProvider: () -> Map<String, DucklakeHivePartitionCodec.HivePartitionEntry>): Boolean {
+            allMappedSourceNames: Collection<String>,
+            parsedPathProvider: () -> DucklakeHivePartitionCodec.ParsedHivePath): Boolean {
         if (!DucklakeFilterPushdown.supportsPartitionPruning(mapping.transform, column.columnType)) {
             return false
         }
         val partEntry: DucklakeFilePartitionValue = values.firstOrNull { v -> v.partitionKeyIndex == mapping.keyIndex }
                 ?: return false
         if (hiveSourceName != null) {
-            return hiveTransformExcludesFile(column, domain, mapping, partEntry.partitionValue, hiveSourceName, parsedPathProvider())
+            return hiveTransformExcludesFile(
+                    column,
+                    domain,
+                    mapping,
+                    partEntry.partitionValue,
+                    hiveSourceName,
+                    allMappedSourceNames,
+                    parsedPathProvider())
         }
         // NULL partition value: for IDENTITY every row's source value is NULL, so a domain
         // excluding NULL definitively excludes the file. Temporal transforms (year/month/day/hour)
@@ -622,9 +638,9 @@ class DucklakeSplitManager private constructor(
      * Partition pruning for a Hive-mapped (`is_partition = true`) column. Uses the decoded path
      * value consistently with projection — including pre-RV-16 legacy imports where the catalog
      * recorded raw escaped text (`us%20east`) or literal `__HIVE_DEFAULT_PARTITION__`. When
-     * path/catalog agreement cannot be established (missing path segment, non-identity transform,
-     * or contradictory catalog text), retains the file conservatively rather than trusting stale
-     * catalog values.
+     * path/catalog agreement cannot be established (missing/ambiguous path segment, non-identity
+     * transform, or contradictory catalog text), retains the file conservatively rather than
+     * trusting stale catalog values.
      */
     private fun hiveTransformExcludesFile(
             column: DucklakeColumnHandle,
@@ -632,11 +648,14 @@ class DucklakeSplitManager private constructor(
             mapping: PartitionKeyMapping,
             catalogValue: String?,
             hiveSourceName: String,
-            pathValues: Map<String, DucklakeHivePartitionCodec.HivePartitionEntry>): Boolean {
+            allMappedSourceNames: Collection<String>,
+            parsedPath: DucklakeHivePartitionCodec.ParsedHivePath): Boolean {
         if (!mapping.transform.isIdentity()) {
             return false
         }
-        val hiveEntry = DucklakeHivePartitionCodec.findEntry(pathValues, hiveSourceName) ?: return false
+        val matched = parsedPath.lookupMapped(hiveSourceName, allMappedSourceNames) as? DucklakeHivePartitionCodec.LookupResult.Matched
+                ?: return false
+        val hiveEntry = matched.entry
         if (!hivePathAgreesWithCatalog(column.columnType, hiveEntry, catalogValue)) {
             return false
         }
@@ -955,15 +974,17 @@ class DucklakeSplitManager private constructor(
             if (partitionKeysByColumnId.isEmpty()) {
                 return mapOf()
             }
-            val pathValues: Map<String, DucklakeHivePartitionCodec.HivePartitionEntry> =
+            val parsedPath: DucklakeHivePartitionCodec.ParsedHivePath =
                     DucklakeHivePartitionCodec.parsePath(dataFilePath)
-            if (pathValues.isEmpty()) {
+            if (parsedPath.isEmpty()) {
                 return mapOf()
             }
+            val claimedRawKeys = parsedPath.claimedRawKeysLower(partitionKeysByColumnId.values)
             val out: MutableMap<Long, String?> = linkedMapOf()
             for ((columnId, sourceName) in partitionKeysByColumnId) {
-                val entry = DucklakeHivePartitionCodec.findEntry(pathValues, sourceName) ?: continue
-                out[columnId] = entry.value
+                val matched = parsedPath.lookup(sourceName, claimedRawKeys) as? DucklakeHivePartitionCodec.LookupResult.Matched
+                        ?: continue
+                out[columnId] = matched.entry.value
             }
             return out
         }

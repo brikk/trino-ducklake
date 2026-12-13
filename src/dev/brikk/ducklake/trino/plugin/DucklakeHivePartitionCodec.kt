@@ -32,11 +32,12 @@ import java.util.Locale
 internal object DucklakeHivePartitionCodec {
 
     /**
-     * One decoded Hive `key=value` directory segment. [rawKey] preserves the exact on-disk
-     * segment key (needed by DuckDB's `ducklake_name_mapping.source_name`, which does not
-     * URL-decode keys when matching Hive paths), [key] is the URL-decoded logical column name,
-     * [rawValue] is the raw on-disk segment value (for legacy pre-RV-16 catalog row matching),
-     * and [value] is the URL-decoded value (`null` for [HIVE_DEFAULT_PARTITION], `""` for `key=`).
+     * One parsed Hive `key=value` directory segment in path order (outermost to innermost).
+     * [rawKey] preserves the exact on-disk segment key (needed by DuckDB's
+     * `ducklake_name_mapping.source_name`, which does not URL-decode keys when matching Hive
+     * paths), [key] is the URL-decoded logical column name, [rawValue] is the raw on-disk segment
+     * value (for legacy pre-RV-16 catalog row matching), and [value] is the URL-decoded value
+     * (`null` for [HIVE_DEFAULT_PARTITION], `""` for `key=`).
      */
     data class HivePartitionEntry(
             val rawKey: String,
@@ -44,6 +45,72 @@ internal object DucklakeHivePartitionCodec {
             val rawValue: String,
             val value: String?,
     )
+
+    /** Result of resolving a Hive key against [ParsedHivePath]. */
+    sealed interface LookupResult {
+        data class Matched(val entry: HivePartitionEntry) : LookupResult
+        data object NotFound : LookupResult
+        data class Ambiguous(val rawKeys: List<String>) : LookupResult
+    }
+
+    /**
+     * Lossless, ordered Hive directory segments extracted from a file path (outermost to
+     * innermost). Preserves every raw segment so distinct raw keys that URL-decode to the same
+     * logical name (e.g. `region` vs `%72egion`, or `a b` vs `a%20b`) never overwrite each other.
+     */
+    class ParsedHivePath(val entries: List<HivePartitionEntry>) {
+        fun isEmpty(): Boolean = entries.isEmpty()
+
+        /**
+         * Case-insensitive raw keys that have an exact on-disk segment match among [names].
+         * Passing this set to [lookup] prevents decoded fallback for another column from stealing
+         * a directory segment already claimed by an exact raw key.
+         */
+        fun claimedRawKeysLower(names: Collection<String>): Set<String> {
+            if (entries.isEmpty() || names.isEmpty()) {
+                return emptySet()
+            }
+            val rawKeysInPath = entries.mapTo(hashSetOf()) { it.rawKey.lowercase(Locale.ROOT) }
+            return names.map { it.lowercase(Locale.ROOT) }.filterTo(hashSetOf()) { it in rawKeysInPath }
+        }
+
+        /**
+         * Resolve [name] against this path:
+         * 1. Exact raw on-disk key match (case-insensitive), taking the innermost duplicate.
+         * 2. Decoded logical-key fallback ONLY when no raw key matches, excluding segments in
+         *    [claimedRawKeysLower], and succeeding only when unambiguous (all matching segments
+         *    share one case-insensitive raw key; innermost wins on duplicates).
+         */
+        fun lookup(name: String, claimedRawKeysLower: Set<String> = emptySet()): LookupResult {
+            if (entries.isEmpty()) {
+                return LookupResult.NotFound
+            }
+            val targetLower = name.lowercase(Locale.ROOT)
+            entries.lastOrNull { it.rawKey.lowercase(Locale.ROOT) == targetLower }?.let {
+                return LookupResult.Matched(it)
+            }
+            val decodedMatches = entries.filter { entry ->
+                entry.key.lowercase(Locale.ROOT) == targetLower &&
+                        entry.rawKey.lowercase(Locale.ROOT) !in claimedRawKeysLower
+            }
+            if (decodedMatches.isEmpty()) {
+                return LookupResult.NotFound
+            }
+            val distinctRawKeys = decodedMatches.map { it.rawKey.lowercase(Locale.ROOT) }.distinct()
+            if (distinctRawKeys.size > 1) {
+                return LookupResult.Ambiguous(decodedMatches.map { it.rawKey }.distinct())
+            }
+            return LookupResult.Matched(decodedMatches.last())
+        }
+
+        /** Convenience wrapper for mapped fields where [allMappedNames] are all mapped keys on the file. */
+        fun lookupMapped(sourceName: String, allMappedNames: Collection<String>): LookupResult =
+            lookup(sourceName, claimedRawKeysLower(allMappedNames))
+
+        companion object {
+            val EMPTY: ParsedHivePath = ParsedHivePath(emptyList())
+        }
+    }
 
     /** DuckDB's sentinel directory value for a NULL hive partition (`col=__HIVE_DEFAULT_PARTITION__/`). */
     const val HIVE_DEFAULT_PARTITION: String = "__HIVE_DEFAULT_PARTITION__"
@@ -106,17 +173,17 @@ internal object DucklakeHivePartitionCodec {
     }
 
     /**
-     * Parse Hive-style `key=value/` directory segments from [path], stripping the basename so
-     * a stray `=` in the filename is ignored. Both keys and values are unescaped with [decode],
-     * [HIVE_DEFAULT_PARTITION] decodes to SQL `null`, and empty `key=` segments are preserved
-     * as `""`. Returned map is keyed by `decodedKey.lowercase(Locale.ROOT)` so callers share one
-     * case-insensitive lookup rule (innermost directory wins on duplicate keys).
+     * Parse Hive-style `key=value/` directory segments from [path] in path order (outermost to
+     * innermost), stripping the basename so a stray `=` in the filename is ignored. Preserves all
+     * raw segments without collapsing distinct raw keys that decode to the same logical name.
+     * [HIVE_DEFAULT_PARTITION] decodes to SQL `null`, and empty `key=` segments are preserved as
+     * `""`.
      */
-    fun parsePath(path: String): Map<String, HivePartitionEntry> {
+    fun parsePath(path: String): ParsedHivePath {
         val normalized = path.replace('\\', '/')
         val lastSlash = normalized.lastIndexOf('/')
         val dirs = if (lastSlash < 0) "" else normalized.substring(0, lastSlash)
-        val out: MutableMap<String, HivePartitionEntry> = linkedMapOf()
+        val out: MutableList<HivePartitionEntry> = mutableListOf()
         for (segment in dirs.split('/')) {
             val eq = segment.indexOf('=')
             if (eq > 0) {
@@ -125,24 +192,10 @@ internal object DucklakeHivePartitionCodec {
                 if (key.isNotEmpty()) {
                     val rawValue = segment.substring(eq + 1)
                     val value = if (rawValue == HIVE_DEFAULT_PARTITION) null else decode(rawValue)
-                    out[key.lowercase(Locale.ROOT)] = HivePartitionEntry(rawKey, key, rawValue, value)
+                    out.add(HivePartitionEntry(rawKey, key, rawValue, value))
                 }
             }
         }
-        return out
-    }
-
-    /**
-     * Look up [sourceName] in a [parsePath] result, matching either the raw on-disk segment key
-     * (case-insensitively) or its URL-decoded logical name so both Trino-written raw keys and
-     * DuckDB-written decoded keys resolve identically.
-     */
-    fun findEntry(pathValues: Map<String, HivePartitionEntry>, sourceName: String): HivePartitionEntry? {
-        if (pathValues.isEmpty()) {
-            return null
-        }
-        val sourceLower = sourceName.lowercase(Locale.ROOT)
-        pathValues.values.firstOrNull { it.rawKey.lowercase(Locale.ROOT) == sourceLower }?.let { return it }
-        return pathValues[decode(sourceName).lowercase(Locale.ROOT)]
+        return if (out.isEmpty()) ParsedHivePath.EMPTY else ParsedHivePath(out)
     }
 }

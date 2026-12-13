@@ -54,10 +54,10 @@ object DucklakePartitionValueParser
     {
         return when {
             type == VARCHAR || type is VarcharType -> Slices.utf8Slice(value)
-            type == BIGINT -> java.lang.Long.parseLong(value)
-            type == INTEGER -> Integer.parseInt(value).toLong()
-            type == SMALLINT -> java.lang.Short.parseShort(value).toLong()
-            type == TINYINT -> java.lang.Byte.parseByte(value).toLong()
+            type == BIGINT -> java.lang.Long.parseLong(normalizeSignedInteger(value, "BIGINT"))
+            type == INTEGER -> Integer.parseInt(normalizeSignedInteger(value, "INTEGER")).toLong()
+            type == SMALLINT -> java.lang.Short.parseShort(normalizeSignedInteger(value, "SMALLINT")).toLong()
+            type == TINYINT -> java.lang.Byte.parseByte(normalizeSignedInteger(value, "TINYINT")).toLong()
             type == DOUBLE -> parseDouble(value)
             type == REAL -> parseReal(value)
             type == DATE -> parseDate(value)
@@ -74,11 +74,16 @@ object DucklakePartitionValueParser
             else -> throw IllegalArgumentException("Unsupported partition value type: $type")
         }
 
-    // DuckDB-compatible decimal/exponent floating literal grammar: supports single underscores
-    // strictly between ASCII digits in integer, fractional, and exponent parts (e.g. 1_000.0,
-    // 1e1_2), while rejecting Java-only trailing 'd'/'f' suffixes, hex '0x...p...' floats, and
-    // leading/trailing/consecutive/adjacent underscores.
-    private val DECIMAL_FLOAT_PATTERN = Regex(
+    // Shared DuckDB-compatible ASCII signed integer literal grammar: optional +/- and single
+    // underscores strictly between ASCII digits (rejects Unicode digits like fullwidth '４２'
+    // or Arabic-Indic '٤٢', which Java's Integer/Long.parse* accept but DuckDB rejects).
+    private val SIGNED_INTEGER_PATTERN = Regex("^[+-]?[0-9](?:_?[0-9])*$")
+
+    // Shared DuckDB-compatible ASCII decimal/exponent numeric grammar (used by REAL, DOUBLE, and
+    // DECIMAL): supports single underscores strictly between ASCII digits in integer, fractional,
+    // and exponent parts (e.g. 1_000.50, 1e1_2), while rejecting Unicode digits (e.g. '٤٢.٥'),
+    // Java-only 'd'/'f' suffixes, hex '0x...p...' floats, and invalid underscore placements.
+    private val DECIMAL_NUMBER_PATTERN = Regex(
         "^[+-]?(?:[0-9](?:_?[0-9])*(?:\\.(?:[0-9](?:_?[0-9])*)?)?|\\.[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?$",
     )
 
@@ -86,23 +91,31 @@ object DucklakePartitionValueParser
     // `nan()`). Infinity does not accept a parenthesized payload.
     private val NAN_LITERAL_PATTERN = Regex("^[+-]?[nN][aA][nN](?:\\([0-9A-Za-z_]*\\))?$")
 
+    private fun normalizeSignedInteger(value: String, typeName: String): String {
+        val trimmed = trimAsciiSpace(value)
+        if (!SIGNED_INTEGER_PATTERN.matches(trimmed)) {
+            throw NumberFormatException("Invalid $typeName partition value: $value")
+        }
+        return stripDigitUnderscores(trimmed)
+    }
+
+    private fun normalizeTrimmedDecimalNumber(trimmed: String, rawValue: String, typeName: String): String {
+        if (!DECIMAL_NUMBER_PATTERN.matches(trimmed)) {
+            throw NumberFormatException("Invalid $typeName partition value: $rawValue")
+        }
+        return stripDigitUnderscores(trimmed)
+    }
+
     private fun parseDouble(value: String): Double {
         val trimmed = trimAsciiSpace(value)
         parseNonFiniteDouble(trimmed)?.let { return it }
-        if (!DECIMAL_FLOAT_PATTERN.matches(trimmed)) {
-            throw NumberFormatException("Invalid DOUBLE partition value: $value")
-        }
-        return java.lang.Double.parseDouble(stripDigitUnderscores(trimmed))
+        return java.lang.Double.parseDouble(normalizeTrimmedDecimalNumber(trimmed, value, "DOUBLE"))
     }
 
     private fun parseReal(value: String): Long {
         val trimmed = trimAsciiSpace(value)
-        val parsed = parseNonFiniteDouble(trimmed)?.toFloat() ?: run {
-            if (!DECIMAL_FLOAT_PATTERN.matches(trimmed)) {
-                throw NumberFormatException("Invalid REAL partition value: $value")
-            }
-            java.lang.Float.parseFloat(stripDigitUnderscores(trimmed))
-        }
+        val parsed = parseNonFiniteDouble(trimmed)?.toFloat()
+            ?: java.lang.Float.parseFloat(normalizeTrimmedDecimalNumber(trimmed, value, "REAL"))
         return java.lang.Float.floatToIntBits(parsed).toLong()
     }
 
@@ -127,9 +140,18 @@ object DucklakePartitionValueParser
     private fun parseDate(value: String): Long =
         Math.toIntExact(LocalDate.parse(value).toEpochDay()).toLong()
 
-    // Reject scale mismatches and precision overflows instead of rounding or truncating catalog values.
+    // Enforce DuckDB-compatible ASCII decimal grammar first, then check scale/precision before
+    // expanding exponents (preventing OOM on huge exponents) and never round/truncate values.
     private fun parseDecimal(type: DecimalType, value: String): Any {
-        val decimal: BigDecimal = BigDecimal(value.trim()).setScale(type.scale, RoundingMode.UNNECESSARY)
+        val normalized = normalizeTrimmedDecimalNumber(trimAsciiSpace(value), value, type.displayName)
+        val stripped = BigDecimal(normalized).stripTrailingZeros()
+        if (stripped.signum() != 0) {
+            val requiredDigits = stripped.precision().toLong() - stripped.scale().toLong() + type.scale.toLong()
+            if (stripped.scale() > type.scale || requiredDigits > type.precision.toLong()) {
+                throw ArithmeticException("Decimal partition value '$value' does not fit $type")
+            }
+        }
+        val decimal: BigDecimal = stripped.setScale(type.scale, RoundingMode.UNNECESSARY)
         val unscaled = decimal.unscaledValue()
         if (Decimals.overflows(unscaled, type.precision)) {
             throw ArithmeticException("Decimal partition value '$value' overflows $type")

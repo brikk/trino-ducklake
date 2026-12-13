@@ -13,16 +13,20 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.DecimalType
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.Int128
+import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.spi.type.LongTimestamp
 import io.trino.spi.type.LongTimestampWithTimeZone
 import io.trino.spi.type.RealType.REAL
+import io.trino.spi.type.SmallintType.SMALLINT
 import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
+import io.trino.spi.type.TinyintType.TINYINT
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -233,5 +237,101 @@ class TestDucklakePartitionValueParser {
                 .`as`("REAL must reject %s", bad)
                 .isInstanceOf(NumberFormatException::class.java)
         }
+    }
+
+    @Test
+    fun signedIntegersEnforceAsciiGrammarAndUnderscorePlacement() {
+        val unicodeAndMalformed = listOf(
+            "４２", "٤٢", "१२", "+４２", "-٤٢",
+            "1__000", "_1", "1_", "+_1", "-_1",
+            "++1", "--1", "+-1", "-+1", "+", "-", "", " ",
+            "\u000142", "\u00A042", "12.5", "1e2", "12a",
+        )
+        for (type in listOf(TINYINT, SMALLINT, INTEGER, BIGINT)) {
+            for (bad in unicodeAndMalformed) {
+                assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(type, bad) }
+                    .`as`("%s must reject %s", type, bad)
+                    .isInstanceOf(NumberFormatException::class.java)
+            }
+            for ((raw, expected) in listOf(
+                "0" to 0L, "-0" to 0L, "+0" to 0L, "42" to 42L, "+42" to 42L, "-42" to -42L,
+                "0042" to 42L, "+0042" to 42L, "-0042" to -42L, "1_2_3" to 123L,
+                " 42 " to 42L, "\t42\n" to 42L,
+            )) {
+                assertThat(DucklakePartitionValueParser.parseIdentity(type, raw))
+                    .`as`("%s %s", type, raw)
+                    .isEqualTo(expected)
+            }
+        }
+
+        // Exact width bounds and underscore thousands on wider signed widths.
+        assertThat(DucklakePartitionValueParser.parseIdentity(TINYINT, "-128")).isEqualTo(-128L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(TINYINT, "127")).isEqualTo(127L)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(TINYINT, "128") }
+            .isInstanceOf(NumberFormatException::class.java)
+        assertThat(DucklakePartitionValueParser.parseIdentity(SMALLINT, "-1_000")).isEqualTo(-1000L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(SMALLINT, "32767")).isEqualTo(32767L)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(SMALLINT, "32768") }
+            .isInstanceOf(NumberFormatException::class.java)
+        assertThat(DucklakePartitionValueParser.parseIdentity(INTEGER, "+1_000")).isEqualTo(1000L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(INTEGER, "-2147483648")).isEqualTo(-2147483648L)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(INTEGER, "2147483648") }
+            .isInstanceOf(NumberFormatException::class.java)
+        assertThat(DucklakePartitionValueParser.parseIdentity(BIGINT, "9_223_372_036_854_775_807"))
+            .isEqualTo(Long.MAX_VALUE)
+        assertThat(DucklakePartitionValueParser.parseIdentity(BIGINT, "-9223372036854775808"))
+            .isEqualTo(Long.MIN_VALUE)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(BIGINT, "9223372036854775808") }
+            .isInstanceOf(NumberFormatException::class.java)
+    }
+
+    @Test
+    fun decimalsEnforceAsciiGrammarUnderscoresExponentsAndBounds() {
+        val shortDec = DecimalType.createDecimalType(10, 2)
+        val longDec = DecimalType.createDecimalType(30, 2)
+
+        val unicodeAndMalformed = listOf(
+            "٤٢.٥", "４２.５", "４２", "٤٢", "१२.५",
+            "1__000.00", "_1.00", "1_.00", "1._0", "1.0_", "1e_2", "1e2_", "1_e2",
+            "++1.0", "--1.0", "+-1.0", "-+1.0", ".", "+.", "-.", "e1", "1e", "1e+", "", " ",
+            "\u000112.50", "\u00A012.50", "1d", "1f", "0x1.0p0", "inf", "nan",
+        )
+        for (type in listOf(shortDec, longDec)) {
+            for (bad in unicodeAndMalformed) {
+                assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(type, bad) }
+                    .`as`("%s must reject %s", type, bad)
+                    .isInstanceOf(NumberFormatException::class.java)
+            }
+        }
+
+        val validShort = listOf(
+            "0" to 0L, "-0" to 0L, "+0" to 0L, "0.00" to 0L, "-0.00" to 0L,
+            "12" to 1200L, "12.5" to 1250L, "12.50" to 1250L, "12.500" to 1250L,
+            "+12.50" to 1250L, "-12.50" to -1250L, ".5" to 50L, "5." to 500L,
+            "1_000.50" to 100050L, "1_000.0_5" to 100005L, ".5_0" to 50L, "5_0." to 5000L,
+            "1e2" to 10000L, "1.25e2" to 12500L, "125e-2" to 125L, "1.25E+2" to 12500L,
+            "125_0e-2" to 1250L, " 12.50 " to 1250L, "\t12.50\n" to 1250L,
+            "0e100000000" to 0L, "99999999.99" to 9999999999L, "-99999999.99" to -9999999999L,
+        )
+        for ((raw, expected) in validShort) {
+            assertThat(DucklakePartitionValueParser.parseIdentity(shortDec, raw))
+                .`as`("DECIMAL(10,2) %s", raw)
+                .isEqualTo(expected)
+            assertThat(DucklakePartitionValueParser.parseIdentity(longDec, raw))
+                .`as`("DECIMAL(30,2) %s", raw)
+                .isEqualTo(Int128.valueOf(expected))
+        }
+
+        // Long decimal exponent & 30-digit precision, plus overflow/huge-exponent rejection without OOM.
+        assertThat(DucklakePartitionValueParser.parseIdentity(longDec, "1e1_2"))
+            .isEqualTo(Int128.valueOf(100_000_000_000_000L))
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(shortDec, "100000000.00") }
+            .isInstanceOf(ArithmeticException::class.java)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(shortDec, "1e100000000") }
+            .isInstanceOf(ArithmeticException::class.java)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(longDec, "1e100000000") }
+            .isInstanceOf(ArithmeticException::class.java)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(longDec, "1e-100000000") }
+            .isInstanceOf(ArithmeticException::class.java)
     }
 }

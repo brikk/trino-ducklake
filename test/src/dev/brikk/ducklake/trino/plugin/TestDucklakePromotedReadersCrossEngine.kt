@@ -16,12 +16,14 @@ package dev.brikk.ducklake.trino.plugin
 import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
 import java.nio.file.Files
 import java.nio.file.Path
+import java.sql.SQLException
 
 /**
  * Cross-engine regressions for reading and filtering promoted Parquet data files across schema
@@ -444,6 +446,75 @@ internal class TestDucklakePromotedReadersCrossEngine : AbstractDucklakeCrossEng
         }
         finally {
             tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun dateToTimestampNsRespectsInt64NanosecondRange() {
+        val okName = "prom_date_ts_ns_ok"
+        val okTable = "test_schema.$okName"
+        val highName = "prom_date_ts_ns_high"
+        val highTable = "test_schema.$highName"
+        val lowName = "prom_date_ts_ns_low"
+        val lowTable = "test_schema.$lowName"
+        try {
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { stmt ->
+                    for (name in listOf(okName, highName, lowName)) {
+                        stmt.execute("CREATE TABLE ducklake_db.test_schema.$name (d DATE)")
+                        stmt.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                                "schema => 'test_schema', table_name => '$name')")
+                    }
+                    stmt.execute("INSERT INTO ducklake_db.$okTable VALUES (DATE '1677-09-22'), (DATE '2262-04-11')")
+                    stmt.execute("INSERT INTO ducklake_db.$highTable VALUES (DATE '2262-04-12')")
+                    stmt.execute("INSERT INTO ducklake_db.$lowTable VALUES (DATE '1677-09-21')")
+                    for (name in listOf(okName, highName, lowName)) {
+                        stmt.execute("ALTER TABLE ducklake_db.test_schema.$name ALTER d TYPE TIMESTAMP_NS")
+                    }
+                }
+            }
+
+            // Boundary dates inside INT64 nanosecond range succeed in both Trino and DuckDB.
+            val okRows = computeActual("SELECT CAST(d AS VARCHAR) FROM $okTable ORDER BY d")
+                    .materializedRows.map { it.getField(0) }
+            assertThat(okRows).containsExactly(
+                    "1677-09-22 00:00:00.000000000",
+                    "2262-04-11 00:00:00.000000000")
+            assertThat(computeScalar(
+                    "SELECT count(*) FROM $okTable WHERE d = TIMESTAMP '2262-04-11 00:00:00.000000000'"))
+                    .isEqualTo(1L)
+            assertDuckdbLong(
+                    "SELECT count(*) FROM ducklake_db.$okTable WHERE d = TIMESTAMP_NS '2262-04-11 00:00:00'",
+                    1L)
+            assertDuckdbLong(
+                    "SELECT count(*) FROM ducklake_db.$okTable WHERE d = TIMESTAMP_NS '1677-09-22 00:00:00'",
+                    1L)
+
+            // One day outside INT64 nanosecond range fails loudly in Trino (matching DuckDB's rejection).
+            assertTrinoExceptionThrownBy {
+                computeActual("SELECT d FROM $highTable")
+            }.hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+            assertTrinoExceptionThrownBy {
+                computeActual("SELECT d FROM $lowTable")
+            }.hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { stmt ->
+                    for (oobTable in listOf(highTable, lowTable)) {
+                        assertThatThrownBy {
+                            stmt.executeQuery("SELECT d FROM ducklake_db.$oobTable").use { rs ->
+                                while (rs.next()) {
+                                    rs.getObject(1)
+                                }
+                            }
+                        }.isInstanceOf(SQLException::class.java)
+                    }
+                }
+            }
+        }
+        finally {
+            tryDropTable(okTable)
+            tryDropTable(highTable)
+            tryDropTable(lowTable)
         }
     }
 

@@ -67,6 +67,7 @@ internal interface DucklakeBlockCoercion {
 
 internal object DucklakeParquetPromotedCoercion {
     private const val MICROS_PER_DAY = 86_400_000_000L
+    private const val NANOS_PER_DAY = 86_400_000_000_000L
     private const val UNSIGNED_BYTE_MASK = 0xFF
     private const val UNSIGNED_SHORT_MASK = 0xFFFF
 
@@ -169,6 +170,21 @@ internal object DucklakeParquetPromotedCoercion {
                 e)
     }
 
+    /**
+     * Validates that a DATE epoch-day value fits in signed 64-bit Parquet/DuckDB `TIMESTAMP_NS`
+     * nanoseconds (`1677-09-22`..`2262-04-11`) before materializing a Trino `LongTimestamp`.
+     */
+    internal fun dateDaysToNanoTimestampEpochMicros(days: Int): Long = try {
+        Math.multiplyExact(days.toLong(), NANOS_PER_DAY)
+        days.toLong() * MICROS_PER_DAY
+    }
+    catch (e: ArithmeticException) {
+        throw TrinoException(
+                NUMERIC_VALUE_OUT_OF_RANGE,
+                "DATE value ($days days since epoch) cannot be promoted to TIMESTAMP(9) without nanosecond overflow",
+                e)
+    }
+
     private object SignedInt32ToReal : DucklakeBlockCoercion {
         override val readType: Type = INTEGER
         override val targetType: Type = REAL
@@ -263,7 +279,9 @@ internal object DucklakeParquetPromotedCoercion {
 
         override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
             if (source.isNull(position)) builder.appendNull()
-            else targetType.writeObject(builder, LongTimestamp(dateDaysToEpochMicros(DATE.getInt(source, position)), 0))
+            else targetType.writeObject(
+                    builder,
+                    LongTimestamp(dateDaysToNanoTimestampEpochMicros(DATE.getInt(source, position)), 0))
         }
     }
 

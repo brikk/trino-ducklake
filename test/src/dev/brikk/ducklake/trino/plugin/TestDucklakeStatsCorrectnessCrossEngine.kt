@@ -16,6 +16,9 @@ package dev.brikk.ducklake.trino.plugin
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.trino.filesystem.cache.NoopSplitAffinityProvider
+import io.trino.filesystem.local.LocalFileSystemFactory
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.connector.Constraint
 import io.trino.spi.connector.DynamicFilterSnapshot
 import io.trino.spi.predicate.Domain
@@ -326,6 +329,128 @@ internal class TestDucklakeStatsCorrectnessCrossEngine : AbstractDucklakeCrossEn
         }
     }
 
+    @Test
+    fun legacySeededImportedDecimalBoundsRetainMatchingRowsAndStillPruneDisjointFiles() {
+        val dir = outputDir("legacy_seeded_decimal_bounds")
+        val legacyMatch = writeParquet(
+                dir.resolve("legacy_match.parquet"),
+                "SELECT CAST(123.45 AS DECIMAL(10, 2)) AS v UNION ALL SELECT CAST(999.99 AS DECIMAL(10, 2))")
+        val legacyDisjointHigh = writeParquet(
+                dir.resolve("legacy_disjoint_high.parquet"),
+                "SELECT CAST(5000.00 AS DECIMAL(10, 2)) AS v UNION ALL SELECT CAST(6000.00 AS DECIMAL(10, 2))")
+        val sameScaleImported = writeParquet(
+                dir.resolve("same_scale_imported.parquet"),
+                "SELECT CAST(1.2345 AS DECIMAL(12, 4)) AS v UNION ALL SELECT CAST(1.5000 AS DECIMAL(12, 4))")
+        val legacyAfterStruct = writeParquet(
+                dir.resolve("legacy_after_struct.parquet"),
+                "SELECT {'a': 1, 'b': 2} AS extra, CAST(333.33 AS DECIMAL(10, 2)) AS v")
+
+        val tableName = "legacy_seeded_decimal_bounds"
+        val table = "test_schema.$tableName"
+        computeActual("CREATE TABLE $table (v DECIMAL(12, 4))")
+        try {
+            addFiles(tableName, legacyMatch, legacyDisjointHigh, sameScaleImported)
+            computeActual(
+                    "CALL ducklake.system.add_files(" +
+                            "schema_name => 'test_schema', " +
+                            "table_name => '$tableName', " +
+                            "files => ARRAY['${legacyAfterStruct.toAbsolutePath()}'], " +
+                            "ignore_extra_columns => true)")
+            // Native Trino INSERT (mapping_id IS NULL) to verify non-imported decimal pruning stays direct.
+            computeActual("INSERT INTO $table VALUES (DECIMAL '8000.0000'), (DECIMAL '9000.0000')")
+
+            // Seed old pre-RV-20b wrong-scale bounds (10^(4-2) = 100x too small) directly in catalog metadata.
+            seedColumnStatBounds(tableName, "v", legacyMatch.toString(), "1.2345", "9.9999")
+            seedColumnStatBounds(tableName, "v", legacyDisjointHigh.toString(), "50.0000", "60.0000")
+            seedColumnStatBounds(tableName, "v", legacyAfterStruct.toString(), "3.3333", "3.3333")
+
+            val seeded = storedStats(tableName, "v")
+            assertThat(seeded.getValue(legacyMatch.toString()).minValue).isEqualTo("1.2345")
+            assertThat(seeded.getValue(legacyMatch.toString()).maxValue).isEqualTo("9.9999")
+            assertThat(seeded.getValue(legacyDisjointHigh.toString()).minValue).isEqualTo("50.0000")
+            assertThat(seeded.getValue(legacyAfterStruct.toString()).minValue).isEqualTo("3.3333")
+
+            // Matching rows in legacy files MUST be retained while genuinely disjoint files still prune.
+            assertScan("SELECT count(*) FROM $table WHERE v = DECIMAL '123.4500'", rows = 1L, splits = 1L)
+            assertScan("SELECT count(*) FROM $table WHERE v = DECIMAL '999.9900'", rows = 1L, splits = 1L)
+            assertScan("SELECT count(*) FROM $table WHERE v = DECIMAL '333.3300'", rows = 1L, splits = 2L)
+            assertScan("SELECT count(*) FROM $table WHERE v = DECIMAL '5000.0000'", rows = 1L, splits = 1L)
+            assertScan("SELECT count(*) FROM $table WHERE v = DECIMAL '8000.0000'", rows = 1L, splits = 1L)
+            assertScan("SELECT count(*) FROM $table WHERE v = DECIMAL '7000.0000'", rows = 0L, splits = 0L)
+            assertScan("SELECT count(*) FROM $table WHERE v > DECIMAL '2000.0000'", rows = 4L, splits = 2L)
+            assertScan("SELECT count(*) FROM $table WHERE v = DECIMAL '1.2345'", rows = 1L, splits = 2L)
+
+            // Verify direct SplitManager injection, bounded per-file inspection budget, and fail-safe
+            // retention when no filesystem is available (while native files still prune).
+            val targetType = createDecimalType(12, 4)
+            assertThat(splitPaths(tableName, "v", Domain.singleValue(targetType, 1_234_500L)))
+                    .containsExactly(legacyMatch.toString())
+            assertThat(splitPaths(tableName, "v", Domain.singleValue(targetType, 70_000_000L)))
+                    .isEmpty()
+
+            // With budget=1 on disjoint query 7000.0000: native file prunes with 0 footer reads,
+            // 1 of the 4 imported files is inspected and pruned, and the remaining 3 beyond budget
+            // are retained conservatively.
+            val budgetLimited = splitPaths(
+                    tableName,
+                    "v",
+                    Domain.singleValue(targetType, 70_000_000L),
+                    maxDecimalFooterInspections = 1)
+            assertThat(budgetLimited).hasSize(3)
+            assertThat(budgetLimited).allSatisfy { path ->
+                assertThat(path).isIn(
+                        legacyMatch.toString(),
+                        legacyDisjointHigh.toString(),
+                        sameScaleImported.toString(),
+                        legacyAfterStruct.toString())
+            }
+
+            // Without a filesystem factory (legacy 4-arg constructor), all 4 imported files are
+            // conservatively retained while the native file (mapping_id IS NULL) still prunes.
+            val withoutFs = splitPaths(
+                    tableName,
+                    "v",
+                    Domain.singleValue(targetType, 70_000_000L),
+                    injectFileSystem = false)
+            assertThat(withoutFs).containsExactlyInAnyOrder(
+                    legacyMatch.toString(),
+                    legacyDisjointHigh.toString(),
+                    sameScaleImported.toString(),
+                    legacyAfterStruct.toString())
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    private fun seedColumnStatBounds(
+            tableName: String,
+            columnName: String,
+            filePath: String,
+            minValue: String,
+            maxValue: String) {
+        val isolated = getIsolatedCatalog()
+        DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { connection ->
+            connection.prepareStatement(
+                    "UPDATE ducklake_file_column_stats s " +
+                            "SET min_value = ?, max_value = ? " +
+                            "FROM ducklake_data_file f, ducklake_column c, ducklake_table t " +
+                            "WHERE s.data_file_id = f.data_file_id " +
+                            "AND s.table_id = t.table_id AND s.column_id = c.column_id " +
+                            "AND c.table_id = t.table_id " +
+                            "AND t.table_name = ? AND c.column_name = ? AND f.path = ? " +
+                            "AND t.end_snapshot IS NULL AND c.end_snapshot IS NULL AND f.end_snapshot IS NULL")
+                    .use { statement ->
+                        statement.setString(1, minValue)
+                        statement.setString(2, maxValue)
+                        statement.setString(3, tableName)
+                        statement.setString(4, columnName)
+                        statement.setString(5, filePath)
+                        assertThat(statement.executeUpdate()).isEqualTo(1)
+                    }
+        }
+    }
+
     private fun outputDir(name: String): Path {
         val dir = getIsolatedCatalog().dataDir.parent.resolve("stats_correctness_$name")
         Files.createDirectories(dir)
@@ -395,7 +520,12 @@ internal class TestDucklakeStatsCorrectnessCrossEngine : AbstractDucklakeCrossEn
         }
     }
 
-    private fun splitPaths(tableName: String, columnName: String, domain: Domain): List<String> {
+    private fun splitPaths(
+            tableName: String,
+            columnName: String,
+            domain: Domain,
+            injectFileSystem: Boolean = true,
+            maxDecimalFooterInspections: Int? = null): List<String> {
         val isolated = getIsolatedCatalog()
         val config = DucklakeConfig()
                 .setCatalogDatabaseUrl(isolated.jdbcUrl)
@@ -410,8 +540,28 @@ internal class TestDucklakeStatsCorrectnessCrossEngine : AbstractDucklakeCrossEn
             val tableHandle = DucklakeTableHandle(
                     "test_schema", tableName, table.tableId, snapshotId,
                     TupleDomain.withColumnDomains(mapOf(handle to domain)), TupleDomain.all())
-            val splitManager = DucklakeSplitManager(
-                    catalog, config, DucklakePathResolver(catalog, config), NoopSplitAffinityProvider())
+            val pathResolver = DucklakePathResolver(catalog, config)
+            val splitManager = when {
+                !injectFileSystem -> DucklakeSplitManager(
+                        catalog, config, pathResolver, NoopSplitAffinityProvider())
+                maxDecimalFooterInspections != null -> DucklakeSplitManager(
+                        catalog,
+                        config,
+                        pathResolver,
+                        NoopSplitAffinityProvider(),
+                        DefaultDucklakeFileSystemFactory(LocalFileSystemFactory(Path.of("/"))),
+                        ParquetReaderConfig(),
+                        FileFormatDataSourceStats(),
+                        maxDecimalFooterInspections)
+                else -> DucklakeSplitManager(
+                        catalog,
+                        config,
+                        pathResolver,
+                        NoopSplitAffinityProvider(),
+                        DefaultDucklakeFileSystemFactory(LocalFileSystemFactory(Path.of("/"))),
+                        ParquetReaderConfig(),
+                        FileFormatDataSourceStats())
+            }
             splitManager.getSplits(null, SESSION, tableHandle, mutableSetOf(), Constraint.alwaysTrue()).use { source ->
                 val paths = mutableListOf<String>()
                 while (!source.isFinished) {

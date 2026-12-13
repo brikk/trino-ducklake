@@ -28,6 +28,8 @@ import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeTable
 import io.trino.filesystem.cache.SplitAffinityProvider
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.connector.ColumnHandle
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.connector.ConnectorSplit
@@ -42,6 +44,7 @@ import io.trino.spi.connector.FixedSplitSource
 import io.trino.spi.predicate.Domain
 import io.trino.spi.predicate.Range
 import io.trino.spi.predicate.TupleDomain
+import io.trino.spi.type.DecimalType
 import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
 import io.trino.spi.type.Type
@@ -55,15 +58,70 @@ import java.util.Optional
  * Split manager for Ducklake connector.
  * Discovers data files from SQL catalog and creates splits for each Parquet file.
  */
-class DucklakeSplitManager @Inject constructor(
+class DucklakeSplitManager private constructor(
         private val catalog: DucklakeCatalog,
         config: DucklakeConfig,
         private val pathResolver: DucklakePathResolver,
-        private val splitAffinityProvider: SplitAffinityProvider) : ConnectorSplitManager {
+        private val splitAffinityProvider: SplitAffinityProvider,
+        private val decimalStatsGuard: DucklakeDecimalStatsGuard) : ConnectorSplitManager {
     private val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding = config.getTemporalPartitionEncoding()
     private val temporalPartitionEncodingReadLeniency: Boolean = config.isTemporalPartitionEncodingReadLeniency()
     private val readWorkLimits = DucklakeReadWorkLimits(config)
     private val readStrategy = DucklakeReadStrategy.of(config)
+
+    @Inject
+    constructor(
+            catalog: DucklakeCatalog,
+            config: DucklakeConfig,
+            pathResolver: DucklakePathResolver,
+            splitAffinityProvider: SplitAffinityProvider,
+            fileSystemFactory: DucklakeFileSystemFactory,
+            parquetReaderConfig: ParquetReaderConfig,
+            fileFormatDataSourceStats: FileFormatDataSourceStats) : this(
+            catalog,
+            config,
+            pathResolver,
+            splitAffinityProvider,
+            DucklakeDecimalStatsGuard(
+                    fileSystemFactory,
+                    pathResolver,
+                    parquetReaderConfig.toParquetReaderOptions(),
+                    fileFormatDataSourceStats))
+
+    internal constructor(
+            catalog: DucklakeCatalog,
+            config: DucklakeConfig,
+            pathResolver: DucklakePathResolver,
+            splitAffinityProvider: SplitAffinityProvider,
+            fileSystemFactory: DucklakeFileSystemFactory,
+            parquetReaderConfig: ParquetReaderConfig,
+            fileFormatDataSourceStats: FileFormatDataSourceStats,
+            maxDecimalFooterInspections: Int) : this(
+            catalog,
+            config,
+            pathResolver,
+            splitAffinityProvider,
+            DucklakeDecimalStatsGuard(
+                    fileSystemFactory,
+                    pathResolver,
+                    parquetReaderConfig.toParquetReaderOptions(),
+                    fileFormatDataSourceStats,
+                    maxInspectedFiles = maxDecimalFooterInspections))
+
+    constructor(
+            catalog: DucklakeCatalog,
+            config: DucklakeConfig,
+            pathResolver: DucklakePathResolver,
+            splitAffinityProvider: SplitAffinityProvider) : this(
+            catalog,
+            config,
+            pathResolver,
+            splitAffinityProvider,
+            DucklakeDecimalStatsGuard(
+                    fileSystemFactory = null,
+                    pathResolver = pathResolver,
+                    parquetReaderOptions = ParquetReaderConfig().toParquetReaderOptions(),
+                    fileFormatDataSourceStats = FileFormatDataSourceStats()))
 
     override fun getSplits(
             transaction: ConnectorTransactionHandle?,
@@ -105,7 +163,7 @@ class DucklakeSplitManager @Inject constructor(
                 }
 
         val parquetSplits: List<DucklakeSplit> = if (dataFiles.isEmpty()) listOf()
-            else dataFileSplits(tableHandle, dataFiles, constraint)
+            else dataFileSplits(tableHandle, dataFiles, constraint, session)
 
         // Empty table (no data files at all) with an inlined data table: emit an inlined
         // split so the engine gets a proper empty result instead of zero splits.
@@ -135,11 +193,12 @@ class DucklakeSplitManager @Inject constructor(
         FixedSplitSource(allSplits)
     }
 
-    /** One split per data file (its delete files merged in), after stats, partition and `$path` pruning. */
+    /** One split per data file (its delete files merged in), after `$path`, partition and stats pruning. */
     private fun dataFileSplits(
             tableHandle: DucklakeTableHandle,
             dataFiles: List<DucklakeDataFile>,
-            constraint: Constraint): List<DucklakeSplit> {
+            constraint: Constraint,
+            session: ConnectorSession?): List<DucklakeSplit> {
         val tableMetadata: DucklakeTable = catalog.getTableById(tableHandle.tableId, tableHandle.snapshotId)
                 ?: throw IllegalStateException("Table metadata missing for table ID: ${tableHandle.tableId}")
         val schemaMetadata: DucklakeSchema = catalog.getSchema(tableHandle.schemaName, tableHandle.snapshotId)
@@ -154,9 +213,11 @@ class DucklakeSplitManager @Inject constructor(
                     .associateBy { it.columnId }
                     .also { cachedStoredColumns = it }
         }
-        val statsPruned: List<DucklakeDataFile> = pruneDataFiles(dataFiles, tableHandle, fileStatisticsDomain, storedColumnsProvider)
-        val partitionPruned: List<DucklakeDataFile> = pruneByPartitionValues(statsPruned, tableHandle, storedColumnsProvider)
-        val prunedFiles: List<DucklakeDataFile> = pruneByPath(partitionPruned, tableHandle, tableDataPath)
+        val cachedNameMaps: MutableMap<Long, Map<Long, String>> = hashMapOf()
+        val pathPruned: List<DucklakeDataFile> = pruneByPath(dataFiles, tableHandle, tableDataPath)
+        val partitionPruned: List<DucklakeDataFile> = pruneByPartitionValues(pathPruned, tableHandle, storedColumnsProvider)
+        val prunedFiles: List<DucklakeDataFile> = pruneDataFiles(
+                partitionPruned, tableHandle, fileStatisticsDomain, storedColumnsProvider, session, tableDataPath, cachedNameMaps)
 
         // Pre-fetch partition spec + file partition values for the splits we're about
         // to build. The page source uses these to constant-fill partition columns
@@ -178,7 +239,11 @@ class DucklakeSplitManager @Inject constructor(
         // schema (e.g. case-difference, or a renamed column whose old file kept the old
         // parquet name). Avoid the query when no files in this set have mapping_ids.
         val mappingIds: Set<Long> = prunedFiles.mapNotNull { it.mappingId }.toSet()
-        val nameMapsByMappingId: Map<Long, Map<Long, String>> = fetchNameMaps(mappingIds)
+        val missingNameMapIds: Set<Long> = mappingIds.filterTo(linkedSetOf()) { it !in cachedNameMaps }
+        if (missingNameMapIds.isNotEmpty()) {
+            cachedNameMaps.putAll(fetchNameMaps(missingNameMapIds))
+        }
+        val nameMapsByMappingId: Map<Long, Map<Long, String>> = cachedNameMaps
         // Hive-partition entries of the same name maps: columns whose value lives in the
         // data-file PATH (`key=value/`) rather than the parquet body. DuckDB's
         // `ducklake_add_data_files(..., hive_partitioning => true)` records partition columns
@@ -258,7 +323,10 @@ class DucklakeSplitManager @Inject constructor(
             dataFiles: List<DucklakeDataFile>,
             tableHandle: DucklakeTableHandle,
             predicate: TupleDomain<DucklakeColumnHandle>,
-            storedColumnsProvider: () -> Map<Long, DucklakeColumn>): List<DucklakeDataFile> {
+            storedColumnsProvider: () -> Map<Long, DucklakeColumn>,
+            session: ConnectorSession?,
+            tableDataPath: String,
+            cachedNameMaps: MutableMap<Long, Map<Long, String>>): List<DucklakeDataFile> {
         if (dataFiles.isEmpty() || predicate.isAll) {
             return dataFiles
         }
@@ -274,12 +342,18 @@ class DucklakeSplitManager @Inject constructor(
         }
 
         val storedColumns: Map<Long, DucklakeColumn> = storedColumnsProvider()
-        val beginSnapshotByFileId: Map<Long, Long> = dataFiles.associate { it.dataFileId to it.beginSnapshot }
-        val candidateFileIds: MutableSet<Long> = beginSnapshotByFileId.keys.toMutableSet()
+        val primaryFileById: Map<Long, DucklakeDataFile> = dataFiles.associateBy { it.dataFileId }
+        val candidateFileIds: MutableSet<Long> = primaryFileById.keys.toMutableSet()
         var pruningApplied = false
+        var decimalGuardSession: DucklakeDecimalStatsGuard.Session? = null
+
+        // Evaluate non-decimal predicates first to narrow candidateFileIds before any bounded
+        // footer check on imported decimal files.
+        val orderedCandidates = candidates.sortedBy { it.first.columnType is DecimalType }
+        val decimalColumns = orderedCandidates.map { it.first }.filter { it.columnType is DecimalType }
 
         // Lazy, so each range is rendered just before its catalog query, as the loop reaches it.
-        val ranges = candidates.asSequence().mapNotNull { (column, span) ->
+        val ranges = orderedCandidates.asSequence().mapNotNull { (column, span) ->
             storedColumns[column.columnId]?.let { stored -> statsRange(column, span, stored)?.let { Triple(column, stored, it) } }
         }
         for ((column, stored, range) in ranges) {
@@ -288,11 +362,23 @@ class DucklakeSplitManager @Inject constructor(
                     tableHandle.snapshotId,
                     range).toSet()
             pruningApplied = true
+            val guardSession = if (column.columnType is DecimalType) {
+                ensureExcludedNameMapsLoaded(candidateFileIds, matchingFileIds, stored, primaryFileById, cachedNameMaps)
+                decimalGuardSession ?: decimalStatsGuard.newSession(
+                        session, tableDataPath, decimalColumns, cachedNameMaps)
+                        .also { decimalGuardSession = it }
+            }
+            else {
+                null
+            }
             // A file written before the column's current version began may carry stats text of an
             // earlier type (e.g. FLOAT bounds the catalog keeps verbatim across a REAL -> DOUBLE
             // promotion); parsing it under the current type is not exact, so such a file is kept.
             candidateFileIds.removeIf { fileId ->
-                fileId !in matchingFileIds && beginSnapshotByFileId.getValue(fileId) >= stored.beginSnapshot
+                val file = primaryFileById.getValue(fileId)
+                fileId !in matchingFileIds &&
+                        file.beginSnapshot >= stored.beginSnapshot &&
+                        (guardSession == null || guardSession.canSafelyExclude(file, column, range))
             }
 
             if (candidateFileIds.isEmpty()) {
@@ -308,6 +394,28 @@ class DucklakeSplitManager @Inject constructor(
         val prunedDataFiles: List<DucklakeDataFile> = dataFiles.filter { it.dataFileId in candidateFileIds }
         log.debug("Pruned data files from %d to %d for table %s", dataFiles.size, prunedDataFiles.size, tableHandle.tableName)
         return prunedDataFiles
+    }
+
+    private fun ensureExcludedNameMapsLoaded(
+            candidateFileIds: Set<Long>,
+            matchingFileIds: Set<Long>,
+            stored: DucklakeColumn,
+            primaryFileById: Map<Long, DucklakeDataFile>,
+            cachedNameMaps: MutableMap<Long, Map<Long, String>>) {
+        val missingMappingIds = linkedSetOf<Long>()
+        for (fileId in candidateFileIds) {
+            if (fileId in matchingFileIds) {
+                continue
+            }
+            val file = primaryFileById.getValue(fileId)
+            val mappingId = file.mappingId
+            if (mappingId != null && file.beginSnapshot >= stored.beginSnapshot && mappingId !in cachedNameMaps) {
+                missingMappingIds += mappingId
+            }
+        }
+        if (missingMappingIds.isNotEmpty()) {
+            cachedNameMaps.putAll(fetchNameMaps(missingMappingIds))
+        }
     }
 
     /** The span of each real column's domain that can prune, or null when a domain admits no value. */

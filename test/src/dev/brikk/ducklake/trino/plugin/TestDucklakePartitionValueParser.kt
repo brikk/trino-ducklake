@@ -15,9 +15,11 @@ package dev.brikk.ducklake.trino.plugin
 
 import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.DecimalType
+import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.Int128
 import io.trino.spi.type.LongTimestamp
 import io.trino.spi.type.LongTimestampWithTimeZone
+import io.trino.spi.type.RealType.REAL
 import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
@@ -110,5 +112,61 @@ class TestDucklakePartitionValueParser {
         assertThatThrownBy {
             DucklakePartitionValueParser.parseIdentity(tsType, "0000-01-01 (BC) 00:00:00")
         }.isInstanceOf(IllegalArgumentException::class.java)
+    }
+
+    @Test
+    fun realAndDoubleRejectJavaOnlyLiteralsAndAcceptDuckdbCompatibleForms() {
+        val javaOnlyAndMalformed = listOf(
+            "1d", "1D", "1f", "1F", "1.5d", "1.5f",
+            "0x1.0p0", "0X1.0P0", "-0x1.fp2", "0x1p1",
+            "", "   ", ".", "+.", "-.", "e5", "1e", "1e+", "1e-", "1.2.3", "abc", "\u00011.5",
+        )
+        for (bad in javaOnlyAndMalformed) {
+            assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(DOUBLE, bad) }
+                .`as`("DOUBLE must reject %s", bad)
+                .isInstanceOf(NumberFormatException::class.java)
+            assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(REAL, bad) }
+                .`as`("REAL must reject %s", bad)
+                .isInstanceOf(NumberFormatException::class.java)
+        }
+
+        val validDecimals = listOf(
+            "0" to 0.0,
+            "-0" to -0.0,
+            "+0" to 0.0,
+            "1" to 1.0,
+            "-1.5" to -1.5,
+            "+2.25" to 2.25,
+            ".5" to 0.5,
+            "-.5" to -0.5,
+            "5." to 5.0,
+            "1e3" to 1000.0,
+            "1E-3" to 0.001,
+            "1e+3" to 1000.0,
+            ".5e2" to 50.0,
+            "5.e2" to 500.0,
+            " 1.5 " to 1.5,
+        )
+        for ((text, expected) in validDecimals) {
+            assertThat(DucklakePartitionValueParser.parseIdentity(DOUBLE, text)).isEqualTo(expected)
+            val realBits = DucklakePartitionValueParser.parseIdentity(REAL, text) as Long
+            assertThat(java.lang.Float.intBitsToFloat(realBits.toInt())).isEqualTo(expected.toFloat())
+        }
+
+        for (posInf in listOf("inf", "+inf", "INF", "Infinity", "+Infinity", "INFINITY")) {
+            assertThat(DucklakePartitionValueParser.parseIdentity(DOUBLE, posInf)).isEqualTo(Double.POSITIVE_INFINITY)
+            val bits = DucklakePartitionValueParser.parseIdentity(REAL, posInf) as Long
+            assertThat(java.lang.Float.intBitsToFloat(bits.toInt())).isEqualTo(Float.POSITIVE_INFINITY)
+        }
+        for (negInf in listOf("-inf", "-INF", "-Infinity", "-INFINITY")) {
+            assertThat(DucklakePartitionValueParser.parseIdentity(DOUBLE, negInf)).isEqualTo(Double.NEGATIVE_INFINITY)
+            val bits = DucklakePartitionValueParser.parseIdentity(REAL, negInf) as Long
+            assertThat(java.lang.Float.intBitsToFloat(bits.toInt())).isEqualTo(Float.NEGATIVE_INFINITY)
+        }
+        for (nan in listOf("nan", "+nan", "-nan", "NaN", "NAN")) {
+            assertThat(DucklakePartitionValueParser.parseIdentity(DOUBLE, nan) as Double).isNaN()
+            val bits = DucklakePartitionValueParser.parseIdentity(REAL, nan) as Long
+            assertThat(java.lang.Float.intBitsToFloat(bits.toInt())).isNaN()
+        }
     }
 }

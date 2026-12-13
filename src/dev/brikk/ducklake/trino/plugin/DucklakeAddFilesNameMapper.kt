@@ -208,7 +208,7 @@ internal class DucklakeAddFilesNameMapper(
         if (hivePartitionPath.isEmpty()) {
             return emptyMap()
         }
-        val claimedRawKeys = hivePartitionPath.claimedRawKeysLower(topLevelColumns.map { it.columnName })
+        val claimedRawKeys = hivePartitionPath.claimedRawKeys(topLevelColumns.map { it.columnName })
         val resolved: MutableMap<String, DucklakeHivePartitionCodec.HivePartitionEntry> = linkedMapOf()
         for (column in topLevelColumns) {
             when (val result = hivePartitionPath.lookup(column.columnName, claimedRawKeys)) {

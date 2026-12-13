@@ -62,50 +62,51 @@ internal object DucklakeHivePartitionCodec {
         fun isEmpty(): Boolean = entries.isEmpty()
 
         /**
-         * Case-insensitive raw keys that have an exact on-disk segment match among [names].
+         * Exact (case-sensitive) raw on-disk keys that have a segment match among [names].
          * Passing this set to [lookup] prevents decoded fallback for another column from stealing
          * a directory segment already claimed by an exact raw key.
          */
-        fun claimedRawKeysLower(names: Collection<String>): Set<String> {
+        fun claimedRawKeys(names: Collection<String>): Set<String> {
             if (entries.isEmpty() || names.isEmpty()) {
                 return emptySet()
             }
-            val rawKeysInPath = entries.mapTo(hashSetOf()) { it.rawKey.lowercase(Locale.ROOT) }
-            return names.map { it.lowercase(Locale.ROOT) }.filterTo(hashSetOf()) { it in rawKeysInPath }
+            val rawKeysInPath = entries.mapTo(hashSetOf()) { it.rawKey }
+            return names.filterTo(hashSetOf()) { it in rawKeysInPath }
         }
 
         /**
          * Resolve [name] against this path:
-         * 1. Exact raw on-disk key match (case-insensitive), taking the innermost duplicate.
-         * 2. Decoded logical-key fallback ONLY when no raw key matches, excluding segments in
-         *    [claimedRawKeysLower], and succeeding only when unambiguous (all matching segments
-         *    share one case-insensitive raw key; innermost wins on duplicates).
+         * 1. Exact case-sensitive raw on-disk key match (matching DuckLake persisted `source_name`),
+         *    taking the OUTERMOST duplicate (matching DuckDB's `HivePartitioning::Parse`).
+         * 2. Decoded logical-key fallback ONLY when no exact raw key matches, excluding segments in
+         *    [claimedRawKeys], and succeeding only when unambiguous (all matching segments share
+         *    one exact raw key; outermost duplicate wins).
          */
-        fun lookup(name: String, claimedRawKeysLower: Set<String> = emptySet()): LookupResult {
+        fun lookup(name: String, claimedRawKeys: Set<String> = emptySet()): LookupResult {
             if (entries.isEmpty()) {
                 return LookupResult.NotFound
             }
-            val targetLower = name.lowercase(Locale.ROOT)
-            entries.lastOrNull { it.rawKey.lowercase(Locale.ROOT) == targetLower }?.let {
+            entries.firstOrNull { it.rawKey == name }?.let {
                 return LookupResult.Matched(it)
             }
+            val targetLower = name.lowercase(Locale.ROOT)
             val decodedMatches = entries.filter { entry ->
                 entry.key.lowercase(Locale.ROOT) == targetLower &&
-                        entry.rawKey.lowercase(Locale.ROOT) !in claimedRawKeysLower
+                        entry.rawKey !in claimedRawKeys
             }
             if (decodedMatches.isEmpty()) {
                 return LookupResult.NotFound
             }
-            val distinctRawKeys = decodedMatches.map { it.rawKey.lowercase(Locale.ROOT) }.distinct()
+            val distinctRawKeys = decodedMatches.map { it.rawKey }.distinct()
             if (distinctRawKeys.size > 1) {
-                return LookupResult.Ambiguous(decodedMatches.map { it.rawKey }.distinct())
+                return LookupResult.Ambiguous(distinctRawKeys)
             }
-            return LookupResult.Matched(decodedMatches.last())
+            return LookupResult.Matched(decodedMatches.first())
         }
 
         /** Convenience wrapper for mapped fields where [allMappedNames] are all mapped keys on the file. */
         fun lookupMapped(sourceName: String, allMappedNames: Collection<String>): LookupResult =
-            lookup(sourceName, claimedRawKeysLower(allMappedNames))
+            lookup(sourceName, claimedRawKeys(allMappedNames))
 
         companion object {
             val EMPTY: ParsedHivePath = ParsedHivePath(emptyList())

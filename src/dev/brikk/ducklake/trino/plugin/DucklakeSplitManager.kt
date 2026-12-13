@@ -979,7 +979,7 @@ class DucklakeSplitManager private constructor(
             if (parsedPath.isEmpty()) {
                 return mapOf()
             }
-            val claimedRawKeys = parsedPath.claimedRawKeysLower(partitionKeysByColumnId.values)
+            val claimedRawKeys = parsedPath.claimedRawKeys(partitionKeysByColumnId.values)
             val out: MutableMap<Long, String?> = linkedMapOf()
             for ((columnId, sourceName) in partitionKeysByColumnId) {
                 val matched = parsedPath.lookup(sourceName, claimedRawKeys) as? DucklakeHivePartitionCodec.LookupResult.Matched

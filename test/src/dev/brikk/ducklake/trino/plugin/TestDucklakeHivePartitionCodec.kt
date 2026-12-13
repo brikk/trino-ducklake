@@ -100,7 +100,7 @@ internal class TestDucklakeHivePartitionCodec {
 
     @Test
     fun parsePathUnescapesKeysAndValuesPreservesEmptyAndMapsSentinelToNull() {
-        val path = "/root/=ignored/Region=outer/region=us%20east/my%20col=a%2Fb/empty=/sentinel=__HIVE_DEFAULT_PARTITION__/a%3Db=c%3Dd/caf%C3%A9=na%C3%AFve/plus=a+b/file=not_a_part.parquet"
+        val path = "/root/=ignored/region=us%20east/region=inner_ignored/my%20col=a%2Fb/empty=/sentinel=__HIVE_DEFAULT_PARTITION__/a%3Db=c%3Dd/caf%C3%A9=na%C3%AFve/plus=a+b/file=not_a_part.parquet"
         val parsed = DucklakeHivePartitionCodec.parsePath(path)
 
         assertThat(parsed.entries).hasSize(8)
@@ -148,21 +148,36 @@ internal class TestDucklakeHivePartitionCodec {
 
         assertThat(parsed.entries).hasSize(6)
 
+        // Identical repeated raw keys must use OUTERMOST precedence (matching DuckDB).
         val resolved = DucklakeSplitManager.parseHivePartitionColumnValues(
             path,
             mapOf(1L to "region", 2L to "%72egion", 3L to "a b", 4L to "a%20b"),
         )
         assertThat(resolved).containsExactlyInAnyOrderEntriesOf(
-            mapOf(1L to "lit_inner", 2L to "enc_inner", 3L to "space", 4L to "pct"),
+            mapOf(1L to "lit_outer", 2L to "enc_outer", 3L to "space", 4L to "pct"),
         )
 
-        // Claimed raw key isolation: when only "%72egion=" is present and mapped to column 2,
-        // column 1 ("region") must NOT steal column 2's segment via decoded fallback.
-        val onlyEncodedResolved = DucklakeSplitManager.parseHivePartitionColumnValues(
-            "/warehouse/%72egion=only_enc/f.parquet",
-            mapOf(1L to "region", 2L to "%72egion"),
-        )
-        assertThat(onlyEncodedResolved).containsExactlyEntriesOf(mapOf(2L to "only_enc"))
+        // Raw persisted source_name lookup is case-sensitive (matching DuckLake).
+        val casePath = "/warehouse/Region=upper/region=lower/f.parquet"
+        assertThat(
+            DucklakeSplitManager.parseHivePartitionColumnValues(casePath, mapOf(1L to "Region", 2L to "region")),
+        ).containsExactlyInAnyOrderEntriesOf(mapOf(1L to "upper", 2L to "lower"))
+        assertThat(DucklakeHivePartitionCodec.parsePath(casePath).lookup("REGION"))
+            .isEqualTo(DucklakeHivePartitionCodec.LookupResult.Ambiguous(listOf("Region", "region")))
+
+        // Claimed raw key isolation (both percent-encoded and case-differing raw keys).
+        assertThat(
+            DucklakeSplitManager.parseHivePartitionColumnValues(
+                "/warehouse/%72egion=only_enc/f.parquet",
+                mapOf(1L to "region", 2L to "%72egion"),
+            ),
+        ).containsExactlyEntriesOf(mapOf(2L to "only_enc"))
+        assertThat(
+            DucklakeSplitManager.parseHivePartitionColumnValues(
+                "/warehouse/Region=only_upper/f.parquet",
+                mapOf(1L to "Region", 2L to "region"),
+            ),
+        ).containsExactlyEntriesOf(mapOf(1L to "only_upper"))
 
         // Ambiguous decoded fallback: two distinct raw encodings decoding to "region" with no
         // exact raw "region" segment must return Ambiguous (never silently guess).

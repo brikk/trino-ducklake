@@ -20,6 +20,7 @@ import io.trino.spi.type.VarcharType
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.time.LocalDate
+import java.util.Locale
 
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.BooleanType.BOOLEAN
@@ -57,8 +58,8 @@ object DucklakePartitionValueParser
             type == INTEGER -> Integer.parseInt(value).toLong()
             type == SMALLINT -> java.lang.Short.parseShort(value).toLong()
             type == TINYINT -> java.lang.Byte.parseByte(value).toLong()
-            type == DOUBLE -> java.lang.Double.parseDouble(value)
-            type == REAL -> java.lang.Float.floatToIntBits(java.lang.Float.parseFloat(value)).toLong()
+            type == DOUBLE -> parseDouble(value)
+            type == REAL -> parseReal(value)
             type == DATE -> parseDate(value)
             type == BOOLEAN -> parseBoolean(value)
             else -> parseWideType(type, value)
@@ -72,6 +73,41 @@ object DucklakePartitionValueParser
             is TimestampWithTimeZoneType -> DucklakeTimestampValues.timestampWithTimeZone(value, type)
             else -> throw IllegalArgumentException("Unsupported partition value type: $type")
         }
+
+    // DuckDB-compatible decimal/exponent floating literal grammar; rejects Java-only forms
+    // such as trailing 'd'/'f' type suffixes and hexadecimal '0x...p...' floats.
+    private val DECIMAL_FLOAT_PATTERN =
+        Regex("^[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+
+    private fun parseDouble(value: String): Double {
+        val trimmed = trimAsciiSpace(value)
+        parseNonFiniteDouble(trimmed)?.let { return it }
+        if (!DECIMAL_FLOAT_PATTERN.matches(trimmed)) {
+            throw NumberFormatException("Invalid DOUBLE partition value: $value")
+        }
+        return java.lang.Double.parseDouble(trimmed)
+    }
+
+    private fun parseReal(value: String): Long {
+        val trimmed = trimAsciiSpace(value)
+        val parsed = parseNonFiniteDouble(trimmed)?.toFloat() ?: run {
+            if (!DECIMAL_FLOAT_PATTERN.matches(trimmed)) {
+                throw NumberFormatException("Invalid REAL partition value: $value")
+            }
+            java.lang.Float.parseFloat(trimmed)
+        }
+        return java.lang.Float.floatToIntBits(parsed).toLong()
+    }
+
+    private fun parseNonFiniteDouble(trimmed: String): Double? = when (trimmed.lowercase(Locale.ROOT)) {
+        "inf", "+inf", "infinity", "+infinity" -> Double.POSITIVE_INFINITY
+        "-inf", "-infinity" -> Double.NEGATIVE_INFINITY
+        "nan", "+nan", "-nan" -> Double.NaN
+        else -> null
+    }
+
+    private fun trimAsciiSpace(value: String): String =
+        value.trim { it == ' ' || it == '\t' || it == '\n' || it == '\r' || it == '\u000B' || it == '\u000C' }
 
     // Trino DATE stores epoch days in a signed 32-bit Int (DateType.writeLong uses toIntExact).
     private fun parseDate(value: String): Long =

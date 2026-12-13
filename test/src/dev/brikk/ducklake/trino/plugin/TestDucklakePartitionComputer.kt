@@ -15,18 +15,25 @@ package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 import io.trino.spi.block.Block
+import io.trino.spi.predicate.Domain
+import io.trino.spi.predicate.Range
+import io.trino.spi.predicate.ValueSet
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone
 import io.trino.spi.type.DateType.DATE
+import io.trino.spi.type.DecimalType
 import io.trino.spi.type.DoubleType.DOUBLE
+import io.trino.spi.type.Int128
 import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.spi.type.LongTimestamp
 import io.trino.spi.type.LongTimestampWithTimeZone
+import io.trino.spi.type.SmallintType.SMALLINT
 import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimeZoneKey.getTimeZoneKey
 import io.trino.spi.type.TimestampType.TIMESTAMP_MICROS
 import io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS
 import io.trino.spi.type.TimestampType.TIMESTAMP_NANOS
+import io.trino.spi.type.TimestampType.TIMESTAMP_SECONDS
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS
 import io.trino.spi.type.VarcharType.VARCHAR
@@ -473,5 +480,136 @@ internal class TestDucklakePartitionComputer {
         }
                 .isInstanceOf(IllegalArgumentException::class.java)
                 .hasMessageContaining("BUCKET")
+    }
+
+    @Test
+    fun testBucketTimestampPrecisionsHashStoredUnits() {
+        val murmur = com.google.common.hash.Hashing.murmur3_32_fixed()
+        val bucketOfLong = { v: Long -> (murmur.hashLong(v).asInt() and Int.MAX_VALUE) % 1024 }
+
+        // timestamp_s: pre-epoch -1s (-1_000_000 micros) and positive 1_705_314_601s
+        for (epochSeconds in longArrayOf(-1L, 0L, 1_705_314_601L)) {
+            val block = TIMESTAMP_SECONDS.createBlockBuilder(null, 1)
+                    .also { TIMESTAMP_SECONDS.writeLong(it, epochSeconds * 1_000_000L) }.build()
+            assertThat(DucklakePartitionComputer.computeBucket(TIMESTAMP_SECONDS, block, 0, 1024))
+                    .isEqualTo(bucketOfLong(epochSeconds))
+            assertThat(DucklakePartitionComputer.computeBucket(TIMESTAMP_SECONDS, block, 0, 1024, "timestamp_s"))
+                    .isEqualTo(bucketOfLong(epochSeconds))
+        }
+
+        // timestamp_ms: pre-epoch -1ms (-1_000 micros) and positive 1_704_067_200_001ms
+        for (epochMillis in longArrayOf(-1L, -999L, 0L, 1_704_067_200_001L)) {
+            val block = TIMESTAMP_MILLIS.createBlockBuilder(null, 1)
+                    .also { TIMESTAMP_MILLIS.writeLong(it, epochMillis * 1_000L) }.build()
+            assertThat(DucklakePartitionComputer.computeBucket(TIMESTAMP_MILLIS, block, 0, 1024))
+                    .isEqualTo(bucketOfLong(epochMillis))
+            assertThat(DucklakePartitionComputer.computeBucket(TIMESTAMP_MILLIS, block, 0, 1024, "timestamp_ms"))
+                    .isEqualTo(bucketOfLong(epochMillis))
+        }
+
+        // timestamp_ns: Long.MIN_VALUE, -1ns, +1ns, Long.MAX_VALUE
+        val nanoCases = listOf(
+                LongTimestamp(-9_223_372_036_854_776L, 192_000) to Long.MIN_VALUE,
+                LongTimestamp(-1L, 999_000) to -1L,
+                LongTimestamp(0L, 1_000) to 1L,
+                LongTimestamp(9_223_372_036_854_775L, 807_000) to Long.MAX_VALUE,
+        )
+        for ((ts, expectedNanos) in nanoCases) {
+            val block = TIMESTAMP_NANOS.createBlockBuilder(null, 1).also { TIMESTAMP_NANOS.writeObject(it, ts) }.build()
+            assertThat(DucklakePartitionComputer.computeBucket(TIMESTAMP_NANOS, block, 0, 1024))
+                    .isEqualTo(bucketOfLong(expectedNanos))
+            assertThat(DucklakePartitionComputer.computeBucket(TIMESTAMP_NANOS, block, 0, 1024, "timestamp_ns"))
+                    .isEqualTo(bucketOfLong(expectedNanos))
+        }
+
+        // Out-of-int64-nanosecond range fails loudly instead of silently wrapping.
+        for (overflowTs in listOf(
+                LongTimestamp(-9_223_372_036_854_776L, 191_000),
+                LongTimestamp(9_223_372_036_854_775L, 808_000))) {
+            val block = TIMESTAMP_NANOS.createBlockBuilder(null, 1).also { TIMESTAMP_NANOS.writeObject(it, overflowTs) }.build()
+            org.assertj.core.api.Assertions.assertThatThrownBy {
+                DucklakePartitionComputer.computeBucket(TIMESTAMP_NANOS, block, 0, 1024)
+            }.isInstanceOf(io.trino.spi.TrinoException::class.java)
+                    .hasMessageContaining("out of INT64 nanosecond range")
+        }
+    }
+
+    @Test
+    fun testBucketUnsignedTypesHashDecimalTextAndValidateRange() {
+        val murmur = com.google.common.hash.Hashing.murmur3_32_fixed()
+        val bucketOfText = { s: String ->
+            (murmur.hashString(s, java.nio.charset.StandardCharsets.UTF_8).asInt() and Int.MAX_VALUE) % 1024
+        }
+
+        val u8Block = SMALLINT.createBlockBuilder(null, 1).also { SMALLINT.writeLong(it, 255L) }.build()
+        assertThat(DucklakePartitionComputer.computeBucket(SMALLINT, u8Block, 0, 1024, "uint8"))
+                .isEqualTo(bucketOfText("255"))
+
+        val u16Block = INTEGER.createBlockBuilder(null, 1).also { INTEGER.writeInt(it, 65535) }.build()
+        assertThat(DucklakePartitionComputer.computeBucket(INTEGER, u16Block, 0, 1024, "uint16"))
+                .isEqualTo(bucketOfText("65535"))
+
+        val u32Block = BIGINT.createBlockBuilder(null, 1).also { BIGINT.writeLong(it, 4_294_967_295L) }.build()
+        assertThat(DucklakePartitionComputer.computeBucket(BIGINT, u32Block, 0, 1024, "uint32"))
+                .isEqualTo(bucketOfText("4294967295"))
+
+        val dec20 = DecimalType.createDecimalType(20, 0)
+        val u64Max = java.math.BigInteger("18446744073709551615")
+        val u64Block = dec20.createBlockBuilder(null, 1).also { dec20.writeObject(it, Int128.valueOf(u64Max)) }.build()
+        assertThat(DucklakePartitionComputer.computeBucket(dec20, u64Block, 0, 1024, "uint64"))
+                .isEqualTo(bucketOfText("18446744073709551615"))
+
+        // Out-of-range values fail loudly.
+        val negU8 = SMALLINT.createBlockBuilder(null, 1).also { SMALLINT.writeLong(it, -1L) }.build()
+        org.assertj.core.api.Assertions.assertThatThrownBy {
+            DucklakePartitionComputer.computeBucket(SMALLINT, negU8, 0, 8, "uint8")
+        }.isInstanceOf(io.trino.spi.TrinoException::class.java)
+                .hasMessageContaining("out of range for DuckLake uint8")
+
+        val overU64 = dec20.createBlockBuilder(null, 1)
+                .also { dec20.writeObject(it, Int128.valueOf(java.math.BigInteger("18446744073709551616"))) }.build()
+        org.assertj.core.api.Assertions.assertThatThrownBy {
+            DucklakePartitionComputer.computeBucket(dec20, overU64, 0, 8, "uint64")
+        }.isInstanceOf(io.trino.spi.TrinoException::class.java)
+                .hasMessageContaining("out of range for DuckLake uint64")
+
+        // uint128 canonicalizes leading zeros and rejects invalid/out-of-range strings.
+        val leadingZeroOne = buildVarcharBlock("001")
+        assertThat(DucklakePartitionComputer.computeBucket(VARCHAR, leadingZeroOne, 0, 8)).isEqualTo(0)
+        assertThat(DucklakePartitionComputer.computeBucket(VARCHAR, leadingZeroOne, 0, 8, "uint128")).isEqualTo(3)
+        assertThat(DucklakePartitionComputer.computeBucket(VARCHAR, buildVarcharBlock("000"), 0, 1024, "uint128"))
+                .isEqualTo(bucketOfText("0"))
+        assertThat(DucklakePartitionComputer.computeBucket(
+                VARCHAR, buildVarcharBlock("00340282366920938463463374607431768211455"), 0, 1024, "uint128"))
+                .isEqualTo(bucketOfText("340282366920938463463374607431768211455"))
+        for (bad in listOf("", "-1", "-0", "+1", " 001 ", "abc", "1.5", "340282366920938463463374607431768211456")) {
+            org.assertj.core.api.Assertions.assertThatThrownBy {
+                DucklakePartitionComputer.computeBucket(VARCHAR, buildVarcharBlock(bad), 0, 8, "uint128")
+            }.`as`("uint128 rejects %s", bad)
+                    .isInstanceOf(io.trino.spi.TrinoException::class.java)
+                    .hasMessageContaining("out of range for DuckLake uint128")
+        }
+    }
+
+    @Test
+    fun testBucketPartitionMatcherUsesDucklakePhysicalType() {
+        val domain1 = Domain.singleValue(SMALLINT, 1L)
+        // Signed int16(1) hashes to bucket 4 mod 8; unsigned uint8(1) hashes "1" -> bucket 3 mod 8.
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(SMALLINT, "4", domain1, 8, "int16")).isTrue()
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(SMALLINT, "3", domain1, 8, "int16")).isFalse()
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(SMALLINT, "3", domain1, 8, "uint8")).isTrue()
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(SMALLINT, "4", domain1, 8, "uint8")).isFalse()
+
+        // uint128 canonicalizes leading zeros in matcher and stays conservative on invalid text.
+        val domain001 = Domain.singleValue(VARCHAR, io.airlift.slice.Slices.utf8Slice("001"))
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(VARCHAR, "3", domain001, 8, "uint128")).isTrue()
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(VARCHAR, "0", domain001, 8, "uint128")).isFalse()
+        val domainBad = Domain.singleValue(VARCHAR, io.airlift.slice.Slices.utf8Slice("not-a-uint128"))
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(VARCHAR, "0", domainBad, 8, "uint128")).isTrue()
+
+        // Range predicates never prune.
+        val rangeDomain = Domain.create(ValueSet.ofRanges(Range.greaterThan(SMALLINT, 0L)), false)
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(SMALLINT, "3", rangeDomain, 8, "uint8")).isTrue()
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(SMALLINT, "4", rangeDomain, 8, "uint8")).isTrue()
     }
 }

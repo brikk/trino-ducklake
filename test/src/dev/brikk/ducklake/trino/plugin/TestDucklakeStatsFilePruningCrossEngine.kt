@@ -70,11 +70,13 @@ class TestDucklakeStatsFilePruningCrossEngine : AbstractDucklakeStatsFilePruning
             }
             assertFileCount(table, 4)
 
-            // Confirm the fixture actually hits DuckLake bucket 3 vs Trino bucket 4 for x = 1.
+            // Confirm the fixture hits DuckLake bucket 3 (UTINYINT VARCHAR cast) vs signed int16
+            // bucket 4, and that carrying the DuckLake "uint8" type matches DuckDB bucket 3.
             assertThat(partitionValuesByKeyIndex("duck_utinyint_mixed_bucket"))
                     .contains(mapOf(0 to "1", 1 to "3"))
             val oneBlock = SMALLINT.createBlockBuilder(null, 1).also { SMALLINT.writeLong(it, 1L) }.build()
             assertThat(DucklakePartitionComputer.computeBucket(SMALLINT, oneBlock, 0, 8)).isEqualTo(4)
+            assertThat(DucklakePartitionComputer.computeBucket(SMALLINT, oneBlock, 0, 8, "uint8")).isEqualTo(3)
 
             assertScan("SELECT count(*) FROM $table WHERE x = SMALLINT '1'", rows = 1, splits = 1)
             assertThat(computeActual("SELECT label FROM $table WHERE x = SMALLINT '1'").onlyColumnAsSet)
@@ -144,13 +146,19 @@ class TestDucklakeStatsFilePruningCrossEngine : AbstractDucklakeStatsFilePruning
             }
             assertFileCount(table, 2)
 
-            // Confirm DuckLake's millisecond-based bucket differs from Trino's microsecond-based bucket.
+            // Confirm the fixture value distinguishes ms vs us hashing, and that TIMESTAMP_MILLIS
+            // matches DuckLake's millisecond-based bucket.
             val targetMicros = LocalDateTime.of(2024, 1, 1, 0, 0, 0, 1_000_000).toEpochSecond(ZoneOffset.UTC) * 1_000_000L + 1_000L
             val tsBlock = TIMESTAMP_MILLIS.createBlockBuilder(null, 1).also { TIMESTAMP_MILLIS.writeLong(it, targetMicros) }.build()
-            val trinoBucket = DucklakePartitionComputer.computeBucket(TIMESTAMP_MILLIS, tsBlock, 0, 8)
+            val usBlock = io.trino.spi.type.TimestampType.TIMESTAMP_MICROS.createBlockBuilder(null, 1)
+                    .also { io.trino.spi.type.TimestampType.TIMESTAMP_MICROS.writeLong(it, targetMicros) }.build()
+            val trinoMsBucket = DucklakePartitionComputer.computeBucket(TIMESTAMP_MILLIS, tsBlock, 0, 8)
+            val trinoUsBucket = DucklakePartitionComputer.computeBucket(
+                    io.trino.spi.type.TimestampType.TIMESTAMP_MICROS, usBlock, 0, 8)
             val duckBucket2024 = requireNotNull(
                     partitionValuesByKeyIndex("duck_tsms_mixed_bucket").single { it[0] == "2024" }[1]).toInt()
-            assertThat(duckBucket2024).`as`("DuckLake ms hash vs Trino us hash").isNotEqualTo(trinoBucket)
+            assertThat(duckBucket2024).`as`("DuckLake ms hash differs from us hash").isNotEqualTo(trinoUsBucket)
+            assertThat(trinoMsBucket).`as`("Trino TIMESTAMP(3) matches DuckLake ms bucket").isEqualTo(duckBucket2024)
 
             assertScan("SELECT count(*) FROM $table WHERE ts = TIMESTAMP '2024-01-01 00:00:00.001'",
                     rows = 1, splits = 1)

@@ -31,7 +31,8 @@ open class DucklakePagePartitioner(
         pageIndexerFactory: PageIndexerFactory,
         private val partitionSpec: DucklakePartitionSpec,
         allColumns: List<DucklakeColumnHandle>,
-        private val encoding: DucklakeTemporalPartitionEncoding) {
+        private val encoding: DucklakeTemporalPartitionEncoding,
+        catalogColumnTypesById: Map<Long, String> = emptyMap()) {
     private val allColumns: List<DucklakeColumnHandle> = allColumns.toList()
     private val pageIndexer: PageIndexer
     private val partitionColumnMappings: List<PartitionColumnMapping>
@@ -48,8 +49,9 @@ open class DucklakePagePartitioner(
             // - IDENTITY: the source column type
             // - Temporal / BUCKET: INTEGER (the computed partition value is an integer)
             val indexerType: Type = if (field.transform.isIdentity()) sourceColumn.columnType else INTEGER
+            val ducklakeType: String? = catalogColumnTypesById[sourceColumn.columnId]
 
-            mappings.add(PartitionColumnMapping(field, sourceColumnIndex, sourceColumn, indexerType))
+            mappings.add(PartitionColumnMapping(field, sourceColumnIndex, sourceColumn, indexerType, ducklakeType))
         }
         this.partitionColumnMappings = mappings
 
@@ -118,7 +120,8 @@ open class DucklakePagePartitioner(
                     position,
                     mapping.field.transform,
                     mapping.field.arity,
-                    encoding)
+                    encoding,
+                    mapping.ducklakeType)
             values[mapping.field.partitionKeyIndex] = value
         }
         return values
@@ -151,7 +154,8 @@ open class DucklakePagePartitioner(
                         mapping.sourceColumn.columnType,
                         sourceBlock,
                         mapping.field.transform,
-                        mapping.field.arity)
+                        mapping.field.arity,
+                        mapping.ducklakeType)
             }
         }
         @Suppress("UNCHECKED_CAST")
@@ -162,7 +166,8 @@ open class DucklakePagePartitioner(
             sourceType: Type,
             sourceBlock: Block,
             transform: DucklakePartitionTransform,
-            arity: Int?): Block {
+            arity: Int?,
+            ducklakeType: String?): Block {
         val builder = INTEGER.createBlockBuilder(null, sourceBlock.positionCount)
         for (position in 0 until sourceBlock.positionCount) {
             if (sourceBlock.isNull(position)) {
@@ -170,7 +175,7 @@ open class DucklakePagePartitioner(
             }
             else {
                 val valueStr = DucklakePartitionComputer.computePartitionValue(
-                        sourceType, sourceBlock, position, transform, arity, encoding)
+                        sourceType, sourceBlock, position, transform, arity, encoding, ducklakeType)
                 if (valueStr == null) {
                     builder.appendNull()
                 }
@@ -186,5 +191,6 @@ open class DucklakePagePartitioner(
             val field: DucklakePartitionField,
             val sourceColumnIndex: Int,
             val sourceColumn: DucklakeColumnHandle,
-            val indexerType: Type)
+            val indexerType: Type,
+            val ducklakeType: String?)
 }

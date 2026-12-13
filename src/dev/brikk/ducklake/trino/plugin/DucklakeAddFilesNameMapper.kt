@@ -233,7 +233,11 @@ internal class DucklakeAddFilesNameMapper(
             // MapColumnStats keys these by the catalog field_id (target.columnId()),
             // not by parquet path; DucklakeStatsExtractor decodes min/max bytes using
             // the physical parquet leaf width and widens to targetType as needed.
-            leafStatsTargets.add(LeafStatsTarget(target.columnId, targetType, leafCounter[0]))
+            leafStatsTargets.add(LeafStatsTarget(
+                    target.columnId,
+                    targetType,
+                    leafCounter[0],
+                    DucklakeStatsExtractor.hasUnsafeCatalogBounds(targetType, target.columnType)))
             leafCounter[0]++
             return DucklakeNameMapEntry(parquetName, target.columnId, false, listOf())
         }

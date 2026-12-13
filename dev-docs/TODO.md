@@ -52,9 +52,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] Q-06 upgrade adoption: connector decoding, footer validation and worker guards
   landed in 1448b0f. Adopt catalog range-pruning guard 3337069 with the next qualified
   catalog release to protect legacy persisted contradictory per-file statistics.
-- [ ] RV-21a-c: bucket partitions hash microseconds for every timestamp precision and the
-  widened signed value of unsigned types; DuckLake hashes the stored
-  representation (`ducklake_murmur3.cpp`). Match per storage type and verify against DuckDB.
 - [ ] RV-18c/d: DuckDB-written UINT32/UINT64 Parquet has no unsigned decoding (`uint32 -> BIGINT`;
   `uint64 -> DECIMAL(20,0)` expects a decimal annotation). Add fixtures above the signed limit;
   decode or refuse. Corpus: `compaction/merge_adjacent_target_size_heuristics.test:64`

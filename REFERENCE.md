@@ -292,16 +292,20 @@ outcomes rather than returning structured result tables.
   files. `cleanup_old_files` performs the later physical deletion. The latest
   snapshot cannot be expired. Explicit snapshot IDs bypass the age floor.
 - Cleanup selects at most one configured batch. Repeat calls for more work. Owner
-  reference pages are budgeted; exceeding a bound fails before deletion/cancellation.
+  reference pages (retained data/delete files and younger/equal/future/undated scheduled
+  queue entries under the same cutoff) share the per-call reference budget; exceeding a
+  bound fails before deletion/cancellation, and eligible entries matching or overlapping
+  a protected scheduled entry are deferred without acknowledging ineligible rows.
 - Orphan removal targets old, unreferenced DuckLake-managed residue, not arbitrary
   foreign files (`.lance` dataset detection checks path ancestor segments only, never
   URI bucket/authority). Within one pinned read session it captures the head snapshot
   and pages retained data/delete references plus all scheduled-deletion queue entries
   (including young and undated rows) under `ducklake.cleanup.batch-size`, then bounds
   aggregate catalog-reference and filesystem traversal (`ducklake.cleanup.max-reference-files`)
-  plus resolved path sizes before any deletion. Standard native-local roots stream
-  lazily under Trino's local-root mapping (ignoring symlinks) instead of using Trino's
-  eager `LocalFileIterator`; non-standard local wrappers fail closed. Enumeration
+  plus resolved path sizes before any deletion. Positively identified native-local roots
+  stream lazily from `LocalFileSystem.toFilePath` (failing closed on symlinks under root
+  and literal backslashes) instead of using Trino's eager `LocalFileIterator`; unknown
+  local wrappers fail closed. Enumeration
   continues through bounds past the 10,000-file deletion cap so budget exhaustion or
   late invalid entries abort with zero deletions. Before live deletion, a fresh head
   snapshot check aborts on concurrent catalog commits (`TRANSACTION_CONFLICT`); this

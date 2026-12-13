@@ -26,10 +26,12 @@ legacy directory deletion.
 ## Plan before mutation
 
 Within an owned `catalog.readSession`, select one candidate batch, resolve the
-bounded root, and drain retained data/delete references using numeric keyset
-cursors and a shared budget. Include dropped-but-unexpired owners. Resolve only
-the hierarchy needed by each page. The deletion queue itself is not ownership.
-No candidates means no root/owner scan.
+bounded root, and drain retained data/delete references plus protected (younger,
+equal-cutoff, future, or undated) scheduled queue entries using keyset cursors and a
+shared budget. Include dropped-but-unexpired owners. Resolve only the hierarchy needed
+by each page. Eligible entries matching or overlapping a protected queue entry are
+deferred without deleting storage or acknowledging ineligible rows. No candidates means
+no root/owner scan.
 
 Plan the whole bounded batch before any physical deletion or queue cancellation.
 Apply the [path-identity restrictions](CRUTCHES-AND-SHORTCUTS.md#path-comparison-fails-closed)

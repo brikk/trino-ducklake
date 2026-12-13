@@ -19,6 +19,7 @@ import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeCleanupLimits
 import dev.brikk.ducklake.catalog.DucklakeFileKind
 import dev.brikk.ducklake.catalog.DucklakeScheduledFileEntry
+import dev.brikk.ducklake.catalog.DucklakeScheduledFileReference
 import dev.brikk.ducklake.catalog.DucklakeTableFilePathRef
 import dev.brikk.ducklake.trino.plugin.DucklakeFilePathIdentity.Key
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.DEFAULT_RETENTION
@@ -130,7 +131,7 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
         log.info("cleanup_old_files: deleted %d, cancelled %d obsolete requests, deferred %d overlaps, failed %d; batch_full=%s",
                 deleted.size, protected.size, deferred, deletable.size - deleted.size, plan.batchFull)
         if (deferred > 0) {
-            log.warn("cleanup_old_files: overlapping directory requests remain scheduled and require manual reconciliation before another engine cleans them")
+            log.warn("cleanup_old_files: overlapping or retention-protected requests remain scheduled and were deferred")
         }
         if (plan.batchFull) log.info("cleanup_old_files: batch limit reached; repeat the call to process further eligible requests")
     }
@@ -143,42 +144,74 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
             throw TrinoException(GENERIC_USER_ERROR, "cleanup_old_files data_path exceeds the path-length limit; no files or queue entries were changed")
         }
         val candidates = entries.distinct().map { entry ->
-            val path = resolveAbsolute(entry.path, entry.pathIsRelative, root)
+            val path = resolveFileAbsolute(entry.path, entry.pathIsRelative, root)
             val key = cleanupKey(path)
             val location = Location.of(checkNotNull(path))
             CleanupCandidate(entry, location, key, fileSystem.directoryExists(location).orElse(false))
         }
         pathIdentity.validateNamespaces(candidates.map { it.key })
-        classifyRetainedOwners(candidates, root)
+        classifyOwners(candidates, root, cutoff)
         CleanupPlan(candidates, entries.size == batchSize)
     }
 
-    private fun classifyRetainedOwners(candidates: List<CleanupCandidate>, root: String?) {
+    private fun classifyOwners(candidates: List<CleanupCandidate>, root: String?, cutoff: Instant) {
         val byKey = TreeMap<Key, List<CleanupCandidate>>(compareBy({ it.namespace }, { it.path }))
         byKey.putAll(candidates.groupBy { it.key })
-        val directories = candidates.filter { it.directory }
-        val namespace = candidates.first().key
-        var scanned = 0L
+        val state = OwnerScanState(candidates.first().key, byKey, candidates.filter { it.directory })
         for (kind in DucklakeFileKind.entries) {
             var afterId: Long? = null
             while (true) {
-                val remaining = maxReferenceFiles - scanned
+                val remaining = maxReferenceFiles - state.scanned
                 val limit = minOf(batchSize.toLong(), remaining + 1).toInt()
                 val page = catalog.listRetainedFileReferencePage(kind, afterId, limit)
-                if (page.size > remaining) {
-                    throw TrinoException(GENERIC_USER_ERROR, "cleanup_old_files exceeded ducklake.cleanup.max-reference-files=$maxReferenceFiles; " +
-                            "no files or queue entries were changed")
-                }
+                checkReferencePageBounds(page.size, limit, remaining, "$kind reference")
                 for (reference in page) {
                     val key = cleanupKey(resolveReference(reference.pathRef, root))
                     // One representative suffices: opaque namespaces cannot mix with any other.
-                    pathIdentity.validateNamespaces(listOf(namespace, key))
-                    markOwner(key, byKey, directories)
+                    pathIdentity.validateNamespaces(listOf(state.namespace, key))
+                    markOwner(key, state.byKey, state.directories)
                 }
-                scanned += page.size
+                state.scanned += page.size
                 if (page.size < limit) break
                 afterId = page.last().fileId
             }
+        }
+        classifyProtectedScheduled(cutoff, root, state)
+    }
+
+    private fun classifyProtectedScheduled(cutoff: Instant, root: String?, state: OwnerScanState) {
+        var after: DucklakeScheduledFileReference? = null
+        while (true) {
+            val remaining = maxReferenceFiles - state.scanned
+            val limit = minOf(batchSize.toLong(), remaining + 1).toInt()
+            val page = catalog.listProtectedScheduledFileReferencePage(cutoff, after, limit)
+            checkReferencePageBounds(page.size, limit, remaining, "protected scheduled reference")
+            for (reference in page) {
+                val key = cleanupKey(resolveFileAbsolute(reference.path, reference.pathIsRelative, root))
+                pathIdentity.validateNamespaces(listOf(state.namespace, key))
+                markProtectedScheduledOverlap(key, state.byKey, state.directories)
+            }
+            state.scanned += page.size
+            if (page.size < limit) break
+            val nextAfter = page.last()
+            if (nextAfter == after) {
+                throw TrinoException(GENERIC_INTERNAL_ERROR,
+                        "cleanup_old_files protected scheduled reference cursor did not advance; " +
+                                "no files or queue entries were changed")
+            }
+            after = nextAfter
+        }
+    }
+
+    private fun checkReferencePageBounds(pageSize: Int, limit: Int, remaining: Long, label: String) {
+        if (pageSize > limit) {
+            throw TrinoException(GENERIC_INTERNAL_ERROR,
+                    "cleanup_old_files received an oversized $label page; no files or queue entries were changed")
+        }
+        if (pageSize > remaining) {
+            throw TrinoException(GENERIC_USER_ERROR,
+                    "cleanup_old_files exceeded ducklake.cleanup.max-reference-files=$maxReferenceFiles; " +
+                            "no files or queue entries were changed")
         }
     }
 
@@ -194,18 +227,44 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
         }
     }
 
+    private fun markProtectedScheduledOverlap(
+            key: Key,
+            byKey: TreeMap<Key, List<CleanupCandidate>>,
+            directories: List<CleanupCandidate>,
+    ) {
+        // A younger, equal-cutoff, future, or undated queue row for the same resolved path or an
+        // overlapping directory protects storage and defers the eligible entry without acknowledging
+        // either row.
+        byKey[key]?.forEach { it.overlaps = true }
+        val prefix = key.directoryPrefix()
+        byKey.tailMap(prefix).entries.asSequence().takeWhile { it.key.isUnder(prefix) }
+                .forEach { (_, values) -> values.forEach { it.overlaps = true } }
+        for (directory in directories) {
+            if (directory.prefix == prefix || key.isUnder(directory.prefix)) {
+                directory.overlaps = true
+            }
+        }
+    }
+
     private fun resolveReference(ref: DucklakeTableFilePathRef, root: String?): String? {
         val schema = resolveScope(ref.schemaPath, ref.schemaPathIsRelative, root)
         val table = resolveScope(ref.tablePath, ref.tablePathIsRelative, schema)
-        return resolveAbsolute(ref.path, ref.pathIsRelative, table)
+        return resolveFileAbsolute(ref.path, ref.pathIsRelative, table)
     }
 
     private fun resolveScope(path: String?, relative: Boolean?, parent: String?): String? =
             if (path.isNullOrBlank()) parent else resolveAbsolute(path, relative == true, parent)
 
+    private fun resolveFileAbsolute(path: String, relative: Boolean, parent: String?): String? =
+            if (path.isEmpty()) null else resolveAbsolute(path, relative, parent)
+
     private fun resolveAbsolute(path: String, relative: Boolean, parent: String?): String? {
         if (!relative) return path
         if (parent.isNullOrBlank()) return null
+        val separatorLength = if (parent.endsWith('/')) 0 else 1
+        if (parent.length.toLong() + separatorLength + path.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
+            return null
+        }
         return if (parent.endsWith('/')) "$parent$path" else "$parent/$path"
     }
 
@@ -215,6 +274,13 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
         }
         return pathIdentity.key(path)
     }
+
+    private class OwnerScanState(
+            val namespace: Key,
+            val byKey: TreeMap<Key, List<CleanupCandidate>>,
+            val directories: List<CleanupCandidate>,
+            var scanned: Long = 0L,
+    )
 
     private data class CleanupPlan(val candidates: List<CleanupCandidate>, val batchFull: Boolean)
 

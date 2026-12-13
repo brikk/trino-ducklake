@@ -22,6 +22,7 @@ import dev.brikk.ducklake.catalog.DucklakeReferencedFiles
 import dev.brikk.ducklake.catalog.DucklakeRetainedFileReference
 import dev.brikk.ducklake.catalog.DucklakeScheduledFile
 import dev.brikk.ducklake.catalog.DucklakeScheduledFileEntry
+import dev.brikk.ducklake.catalog.DucklakeScheduledFileReference
 import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.catalog.TableColumnSpec
@@ -62,7 +63,9 @@ class TestDucklakeCleanupOldFiles {
     private var inReadSession = false
     private var readSessions = 0
     private val pageCalls = mutableListOf<PageCall>()
+    private val protectedScheduledCalls = mutableListOf<ProtectedScheduledCall>()
     private val batchLimits = mutableListOf<Int>()
+    private var lastBatchCutoff: Instant? = null
     private val removals = mutableListOf<List<DucklakeScheduledFileEntry>>()
     private val deletions = mutableListOf<Location>()
     private var failDeleteAt: Location? = null
@@ -113,6 +116,7 @@ class TestDucklakeCleanupOldFiles {
 
             override fun listScheduledFileBatch(olderThan: Instant, limit: Int): List<DucklakeScheduledFileEntry> {
                 assertThat(inReadSession).isTrue()
+                lastBatchCutoff = olderThan
                 batchLimits += limit
                 assertThat(limit).isEqualTo(2)
                 return rawCatalog.listScheduledFileBatch(olderThan, limit)
@@ -124,6 +128,18 @@ class TestDucklakeCleanupOldFiles {
                 assertThat(limit).isBetween(1, 2)
                 pageCalls += PageCall(kind, afterFileId, limit)
                 return rawCatalog.listRetainedFileReferencePage(kind, afterFileId, limit)
+            }
+
+            override fun listProtectedScheduledFileReferencePage(
+                    olderThan: Instant,
+                    after: DucklakeScheduledFileReference?,
+                    limit: Int,
+            ): List<DucklakeScheduledFileReference> {
+                assertThat(inReadSession).isTrue()
+                assertThat(olderThan).isEqualTo(lastBatchCutoff)
+                assertThat(limit).isBetween(1, 2)
+                protectedScheduledCalls += ProtectedScheduledCall(olderThan, after, limit)
+                return rawCatalog.listProtectedScheduledFileReferencePage(olderThan, after, limit)
             }
 
             override fun removeSelectedScheduledFiles(entries: Collection<DucklakeScheduledFileEntry>) {
@@ -551,6 +567,89 @@ class TestDucklakeCleanupOldFiles {
         assertThat(deletions).containsExactly(Location.of("local:///warehouse/dataset.lance-backup"))
     }
 
+    @Test
+    fun youngerAndUndatedQueueEntriesProtectSameResolvedPathWithoutAcknowledging() {
+        val youngProtected = plant("young-shared.parquet")
+        val undatedProtected = plant("undated-shared.parquet")
+        schedule(9001, "young-shared.parquet", relative = true, time = oldTime)
+        // Different native-local alias spelling resolving to the exact same path, still within grace period.
+        schedule(9002, "file:/warehouse/young-shared.parquet", relative = false, time = OffsetDateTime.now().plusDays(1))
+        schedule(9003, "undated-shared.parquet", relative = true, time = oldTime)
+        scheduleUndated(9004, "undated-shared.parquet", relative = true)
+        val eligibleBefore = queued()
+
+        cleanup()
+
+        assertThat(youngProtected).isRegularFile()
+        assertThat(undatedProtected).isRegularFile()
+        assertThat(deletions).isEmpty()
+        assertThat(removals.flatten()).isEmpty()
+        assertThat(queued()).containsExactlyElementsOf(eligibleBefore)
+        assertThat(protectedScheduledCalls).hasSize(2)
+        assertThat(protectedScheduledCalls.first().after).isNull()
+        assertThat(protectedScheduledCalls.last().after)
+                .isEqualTo(DucklakeScheduledFileReference(9004L, "undated-shared.parquet", true))
+    }
+
+    @Test
+    fun protectedScheduledDirectoryOverlapsDeferAcrossMultiplePages() {
+        val childUnderParent = plant("parent/child.parquet")
+        val memberUnderDir = plant("dir.lance/data/part.lance")
+        schedule(9001, "parent", relative = true, time = oldTime)
+        schedule(9002, "dir.lance/data/part.lance", relative = true, time = oldTime)
+        // Three protected queue rows force multi-page keyset traversal with batchSize=2.
+        schedule(9101, "unrelated-young.parquet", relative = true, time = OffsetDateTime.now().plusDays(1))
+        schedule(9102, "parent/child.parquet", relative = true, time = OffsetDateTime.now().plusDays(1))
+        scheduleUndated(9103, "dir.lance/", relative = true)
+        val before = queued()
+
+        cleanup()
+
+        assertThat(childUnderParent).exists()
+        assertThat(memberUnderDir).exists()
+        assertThat(deletions).isEmpty()
+        assertThat(removals.flatten()).isEmpty()
+        assertThat(queued()).containsExactlyElementsOf(before)
+        assertThat(protectedScheduledCalls).containsExactly(
+                ProtectedScheduledCall(checkNotNull(lastBatchCutoff), null, 2),
+                ProtectedScheduledCall(checkNotNull(lastBatchCutoff),
+                        DucklakeScheduledFileReference(9102L, "parent/child.parquet", true), 2))
+    }
+
+    @Test
+    fun protectedScheduledQueueSharesBudgetAndFailsClosedOnOverflowOrAmbiguity() {
+        ownParquet("live.parquet")
+        val orphan = plant("orphan.parquet")
+        schedule(9001, "orphan.parquet", relative = true, time = oldTime)
+        schedule(9101, "young-1.parquet", relative = true, time = OffsetDateTime.now().plusDays(1))
+        scheduleUndated(9102, "undated-2.parquet", relative = true)
+        val before = queued()
+
+        // 1 DATA + 2 protected scheduled = 3 > budget 2 -> aborts before deletion/cancellation on dry-run and live.
+        config.setCleanupMaxReferenceFiles(2)
+        for (dryRun in listOf(true, false)) {
+            assertThatThrownBy { cleanup(dryRun = dryRun) }
+                    .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
+                        assertThat(failure.errorCode).isEqualTo(GENERIC_USER_ERROR.toErrorCode())
+                        assertThat(failure.message).contains("max-reference-files=2", "no files or queue entries were changed")
+                    }
+            assertThat(orphan).exists()
+            assertThat(deletions).isEmpty()
+            assertThat(removals).isEmpty()
+            assertThat(queued()).containsExactlyElementsOf(before)
+        }
+
+        // Ambiguous path in protected scheduled queue aborts before deleting unrelated eligible orphan.
+        config.setCleanupMaxReferenceFiles(10)
+        scheduleUndated(9103, "file:///warehouse/../ambiguous.parquet", relative = false)
+        assertThatThrownBy { cleanup() }
+                .isInstanceOf(TrinoException::class.java)
+                .hasMessageContaining("noncanonical local/Hadoop paths")
+        assertThat(orphan).exists()
+        assertThat(deletions).isEmpty()
+        assertThat(removals).isEmpty()
+    }
+
     private fun cleanup(dryRun: Boolean = false) {
         val factory = object : DucklakeFileSystemFactory {
             override fun create(identity: ConnectorIdentity): TrinoFileSystem = fileSystem
@@ -603,6 +702,12 @@ class TestDucklakeCleanupOldFiles {
                 id, path, relative, time.toString())
     }
 
+    private fun scheduleUndated(id: Long, path: String, relative: Boolean = false) {
+        sql("INSERT INTO ducklake_files_scheduled_for_deletion " +
+                "(data_file_id, path, path_is_relative, schedule_start) VALUES (?, ?, ?, NULL)",
+                id, path, relative)
+    }
+
     private fun queued(): List<DucklakeScheduledFileEntry> =
             rawCatalog.listScheduledFileBatch(Instant.parse("2100-01-01T00:00:00Z"), 1024)
 
@@ -616,4 +721,9 @@ class TestDucklakeCleanupOldFiles {
     }
 
     private data class PageCall(val kind: DucklakeFileKind, val after: Long?, val limit: Int)
+    private data class ProtectedScheduledCall(
+            val olderThan: Instant,
+            val after: DucklakeScheduledFileReference?,
+            val limit: Int,
+    )
 }

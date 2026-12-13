@@ -36,8 +36,10 @@ import io.trino.filesystem.FileIterator
 import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.TrinoFileSystemFactory
+import io.trino.filesystem.local.LocalFileSystem
 import io.trino.filesystem.local.LocalFileSystemFactory
 import io.trino.filesystem.manager.FileSystemConfig
+import io.trino.filesystem.switching.SwitchingFileSystemFactory
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
@@ -65,9 +67,10 @@ import java.util.Optional
 import java.util.function.Supplier
 
 /**
- * Verifies bounded paged reference scanning, pinned read sessions, lazy local enumeration,
- * snapshot-head recheck, cancellation checks, aggregate traversal and path-size budgets, and
- * fail-closed ownership/listing behavior for `remove_orphan_files`.
+ * Verifies bounded paged reference scanning, pinned read sessions, positively identified lazy local
+ * enumeration, symlink/backslash fail-closed guards, snapshot-head recheck, cancellation checks,
+ * aggregate traversal and path-size budgets, and end-to-end standard local Trino engine execution
+ * for `remove_orphan_files`.
  */
 class TestDucklakeRemoveOrphanFilesPagedBounds {
     @TempDir
@@ -76,6 +79,7 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
     private lateinit var config: DucklakeConfig
     private lateinit var rawCatalog: DucklakeCatalog
     private lateinit var catalog: DucklakeCatalog
+    private lateinit var nativeLocalFactory: LocalFileSystemFactory
     private lateinit var fileSystem: TrinoFileSystem
     private var tableId = 0L
     private var inReadSession = false
@@ -158,7 +162,8 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
             }
         }
 
-        val native = LocalFileSystemFactory(root).create(SESSION)
+        nativeLocalFactory = LocalFileSystemFactory(root)
+        val native = nativeLocalFactory.create(SESSION)
         fileSystem = object : TrinoFileSystem by native {
             override fun directoryExists(location: Location): Optional<Boolean> {
                 assertThat(inReadSession).isFalse()
@@ -302,66 +307,155 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
     }
 
     @Test
-    fun localEnumerationIsLazyNeverCallsLocalFileIteratorAndIgnoresSymlinks() {
-        val externalDir = Files.createTempDirectory("ducklake-external-symlink-")
-        try {
-            val externalFile = Files.write(externalDir.resolve("ducklake-outside.parquet"), byteArrayOf(1, 2, 3))
-            age(externalFile)
-            val tableDir = Files.createDirectories(warehouse.resolve("test_schema/t"))
-            Files.createSymbolicLink(tableDir.resolve("ducklake-link.parquet"), externalFile)
-            Files.createSymbolicLink(tableDir.resolve("linked_dir"), externalDir)
-            val orphan = plantAged("test_schema/t/ducklake-orphan.parquet")
+    fun intermediateAndChildSymlinksFailClosedEvenWhenPointingWithinRoot() {
+        // Real table file owned at warehouse/real_schema/t/ducklake-live.parquet.
+        rawCatalog.createSchema("real_schema")
+        rawCatalog.createTable("real_schema", "t", listOf(TableColumnSpec.leaf("id", "int32", true)),
+                null, TableLocationSpec("t/", true))
+        val realTableId = rawCatalog.getTable("real_schema", "t", rawCatalog.currentSnapshotId)!!.tableId
+        val realFile = parquet("real_schema/t/ducklake-live.parquet")
+        age(realFile)
+        rawCatalog.commitInsert(realTableId, listOf(DucklakeWriteFragment("ducklake-live.parquet", true, "parquet",
+                Files.size(realFile), 0L, 1L, emptyList(), emptyMap(), null, null)))
 
-            removeOrphans(schema = "test_schema", table = "t")
+        // Intermediate symlink INSIDE root: warehouse/alias_schema -> warehouse/real_schema.
+        // Without intermediate-symlink rejection, scanning alias_schema/t would resolve realFile under
+        // the alias key and mistake it for an orphan!
+        Files.createSymbolicLink(warehouse.resolve("alias_schema"), warehouse.resolve("real_schema"))
+        rawCatalog.createSchema("alias_schema")
+        rawCatalog.createTable("alias_schema", "t", listOf(TableColumnSpec.leaf("id", "int32", true)),
+                null, TableLocationSpec("t/", true))
 
-            assertThat(listFilesCalls).isZero()
-            assertThat(orphan).doesNotExist()
-            assertThat(externalFile).exists()
-            assertThat(Files.isSymbolicLink(tableDir.resolve("ducklake-link.parquet"))).isTrue()
-            assertThat(deletions).containsExactly(Location.of("local:///warehouse/test_schema/t/ducklake-orphan.parquet"))
+        assertThatThrownBy { removeOrphans(schema = "alias_schema", table = "t") }
+                .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
+                    assertThat(failure.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                    assertThat(failure.message).contains("symbolic links under the local root", "no files were deleted")
+                }
+        assertThat(realFile).exists()
+        assertThat(deletions).isEmpty()
 
-            // Directory-bomb bound: 20 subdirectories with budget=5 stops lazily without invoking LocalFileIterator.
-            resetCounters()
-            for (i in 1..20) {
-                Files.createDirectories(tableDir.resolve("sub_$i"))
-            }
-            config.setCleanupMaxReferenceFiles(5)
-            assertThatThrownBy { removeOrphans(schema = "test_schema", table = "t") }
-                    .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
-                        assertThat(failure.errorCode).isEqualTo(GENERIC_USER_ERROR.toErrorCode())
-                        assertThat(failure.message).contains("max-reference-files=5", "no files were deleted")
-                    }
-            assertThat(listFilesCalls).isZero()
-            assertThat(deletions).isEmpty()
-        }
-        finally {
-            Files.walk(externalDir).use { w -> w.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
-        }
+        // Child symlink inside a scanned directory also fails closed without deleting sibling orphans.
+        val tableDir = Files.createDirectories(warehouse.resolve("test_schema/t"))
+        val orphan = plantAged("test_schema/t/ducklake-orphan.parquet")
+        Files.createSymbolicLink(tableDir.resolve("ducklake-link.parquet"), realFile)
+        assertThatThrownBy { removeOrphans(schema = "test_schema", table = "t") }
+                .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
+                    assertThat(failure.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                    assertThat(failure.message).contains("symbolic links under the local root", "no files were deleted")
+                }
+        assertThat(orphan).exists()
+        assertThat(realFile).exists()
+        assertThat(deletions).isEmpty()
     }
 
     @Test
-    fun nonStandardLocalWrapperWithoutBoundedRouteFailsClosed() {
+    fun literalBackslashFilenamesFailClosedBeforeConversion() {
+        val orphan = plantAged("test_schema/t/ducklake-orphan.parquet")
+        val backslashFile = plantAged("test_schema/t/ducklake-bad\\name.parquet")
+
+        assertThatThrownBy { removeOrphans(schema = "test_schema", table = "t") }
+                .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
+                    assertThat(failure.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                    assertThat(failure.message).contains("backslashes", "no files were deleted")
+                }
+        assertThat(orphan).exists()
+        assertThat(backslashFile).exists()
+        assertThat(deletions).isEmpty()
+    }
+
+    @Test
+    fun localDirectoriesAreChargedToTraversalAndPathSizeBudgets() {
+        val tableDir = Files.createDirectories(warehouse.resolve("test_schema/t"))
+        val dirNames = (1..6).map { "subdir_${it}_" + "d".repeat(40) }
+        dirNames.forEach { Files.createDirectories(tableDir.resolve(it)) }
+
+        // Directory count bound: 6 directories > budget 5 aborts lazily without invoking LocalFileIterator.
+        config.setCleanupMaxReferenceFiles(5)
+        assertThatThrownBy { removeOrphans(schema = "test_schema", table = "t") }
+                .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
+                    assertThat(failure.errorCode).isEqualTo(GENERIC_USER_ERROR.toErrorCode())
+                    assertThat(failure.message).contains("max-reference-files=5", "no files were deleted")
+                }
+        assertThat(listFilesCalls).isZero()
+        assertThat(deletions).isEmpty()
+
+        // Directory path-size bound: 6 directories (0 regular files) exceed small path-size budget.
+        config.setCleanupMaxReferenceFiles(64)
+        val scanLen = "local:///warehouse/test_schema/t/".length.toLong()
+        val oneDirLen = "local:///warehouse/test_schema/t/${dirNames.first()}".length.toLong()
+        assertThatThrownBy {
+            removeOrphans(schema = "test_schema", table = "t", maxResolvedPathChars = scanLen + oneDirLen * 2)
+        }.isInstanceOfSatisfying(TrinoException::class.java) { failure ->
+            assertThat(failure.errorCode).isEqualTo(GENERIC_USER_ERROR.toErrorCode())
+            assertThat(failure.message).contains("resolved path-size budget", "no files were deleted")
+        }
+        assertThat(deletions).isEmpty()
+    }
+
+    @Test
+    fun arbitraryDefaultFactoryDelegateAndCustomWrapperFailClosed() {
         val orphan = plantAged("test_schema/t/ducklake-orphan.parquet")
         val fsConfig = FileSystemConfig().setLocalEnabled(true)
-        val customFactory = object : DucklakeFileSystemFactory {
-            override fun create(identity: ConnectorIdentity): TrinoFileSystem = fileSystem
-        }
-        val procedure = DucklakeRemoveOrphanFilesProcedure(
-                catalog,
-                customFactory,
-                config,
-                DucklakeFilePathIdentity(fsConfig),
-                fsConfig,
-                Optional.empty())
 
-        assertThatThrownBy { procedure.removeOrphanFiles(SESSION, "test_schema", "t", "7d", false) }
+        // DefaultDucklakeFileSystemFactory wrapping an arbitrary TrinoFileSystemFactory must NOT
+        // be treated as a verified native-local route.
+        val arbitraryDefault = DefaultDucklakeFileSystemFactory(TrinoFileSystemFactory { fileSystem }, emptyMap())
+        val proc1 = DucklakeRemoveOrphanFilesProcedure(
+                catalog, arbitraryDefault, config, DucklakeFilePathIdentity(fsConfig), fsConfig)
+        assertThatThrownBy { proc1.removeOrphanFiles(SESSION, "test_schema", "t", "7d", false) }
                 .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
                     assertThat(failure.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
                     assertThat(failure.message).contains("no bounded enumeration route", "no files were deleted")
                 }
-        assertThat(listFilesCalls).isZero()
-        assertThat(deletions).isEmpty()
-        assertThat(orphan).exists()
+
+        // Subclass of LocalFileSystem is not an exact built-in LocalFileSystem -> fails closed.
+        val localSubclass = object : LocalFileSystem(root) {}
+        val subclassFactory = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem = localSubclass
+        }
+        val proc2 = DucklakeRemoveOrphanFilesProcedure(
+                catalog, subclassFactory, config, DucklakeFilePathIdentity(fsConfig), fsConfig)
+        assertThatThrownBy { proc2.removeOrphanFiles(SESSION, "test_schema", "t", "7d", false) }
+                .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
+                    assertThat(failure.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                    assertThat(failure.message).contains("no bounded enumeration route", "no files were deleted")
+                }
+
+        // Direct exact LocalFileSystem instance IS positively identified and works via its .toFilePath root.
+        val directFactory = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem = nativeLocalFactory.create(identity)
+        }
+        val proc3 = DucklakeRemoveOrphanFilesProcedure(
+                catalog, directFactory, config, DucklakeFilePathIdentity(fsConfig), fsConfig)
+        proc3.removeOrphanFiles(SESSION, "test_schema", "t", "7d", false)
+        assertThat(orphan).doesNotExist()
+    }
+
+    @Test
+    fun standardLocalTrinoEngineExecutesRemoveOrphanFilesEndToEnd() {
+        val localConfig = DucklakeTestCatalogEnvironment.createLocalCatalog(root.resolve("engine-catalog.db"), warehouse)
+                .setDataPath("local:///warehouse/")
+        DriverManager.getConnection(localConfig.getCatalogDatabaseUrl()).use { conn ->
+            conn.createStatement().use { it.execute("UPDATE ducklake_metadata SET value = 'local:///warehouse/' WHERE key = 'data_path'") }
+        }
+        JdbcDucklakeCatalog(localConfig.toCatalogConfig()).use { it.createSchema("test_schema") }
+
+        DucklakeQueryRunner.builder()
+                .useCatalog(localConfig)
+                .addConnectorProperty("fs.hadoop.enabled", "false")
+                .addConnectorProperty("fs.local.enabled", "true")
+                .addConnectorProperty("local.location", root.toString())
+                .build().use { runner ->
+                    runner.execute("CREATE TABLE test_schema.engine_t AS SELECT 42 AS id")
+                    val orphan = plantAged("test_schema/engine_t/ducklake-engine-orphan.parquet")
+                    assertThat(orphan).exists()
+
+                    runner.execute("CALL system.remove_orphan_files(schema_name => 'test_schema', " +
+                            "table_name => 'engine_t', retention_threshold => '7d', dry_run => false)")
+
+                    assertThat(orphan).doesNotExist()
+                    assertThat(runner.execute("SELECT id FROM test_schema.engine_t").onlyValue).isEqualTo(42)
+                }
     }
 
     @Test
@@ -403,11 +497,10 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
         val s3Config = FileSystemConfig().setS3Enabled(true)
         val s3Proc = DucklakeRemoveOrphanFilesProcedure(
                 catalog,
-                DefaultDucklakeFileSystemFactory(TrinoFileSystemFactory { s3Fs }),
+                DefaultDucklakeFileSystemFactory(TrinoFileSystemFactory { s3Fs }, emptyMap()),
                 config,
                 DucklakeFilePathIdentity(s3Config),
-                s3Config,
-                Optional.empty())
+                s3Config)
 
         s3Proc.removeOrphanFiles(SESSION, "test_schema", "t", "7d", false)
 
@@ -566,7 +659,7 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
 
         // Mid-listing IOException after collecting an orphan aborts with zero deletions (no partial prefix).
         val aged = Instant.now().minus(8, ChronoUnit.DAYS)
-        val baseFs = LocalFileSystemFactory(root).create(SESSION)
+        val baseFs = nativeLocalFactory.create(SESSION)
         customFileSystem = object : TrinoFileSystem by baseFs {
             override fun listFiles(location: Location): FileIterator = object : FileIterator {
                 private var step = 0
@@ -646,10 +739,13 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
             }
         }
         else {
-            DefaultDucklakeFileSystemFactory(TrinoFileSystemFactory { fileSystem })
+            val observingFactory = TrinoFileSystemFactory { fileSystem }
+            val switching = SwitchingFileSystemFactory { observingFactory }
+            DefaultDucklakeFileSystemFactory(
+                    switching,
+                    mapOf("local" to nativeLocalFactory, "file" to nativeLocalFactory))
         }
         val options = EnumerationOptions(
-                localRoot = if (allowCustomLocalIterator) null else root,
                 maxResolvedPathChars = maxResolvedPathChars,
                 allowCustomLocalIterator = allowCustomLocalIterator)
         return DucklakeRemoveOrphanFilesProcedure(

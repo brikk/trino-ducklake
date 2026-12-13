@@ -28,6 +28,8 @@ import io.trino.spi.type.MapType
 import io.trino.spi.type.RealType
 import io.trino.spi.type.RowType
 import io.trino.spi.type.SmallintType.SMALLINT
+import io.trino.spi.type.TimeType
+import io.trino.spi.type.TimeWithTimeZoneType
 import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
 import io.trino.spi.type.TinyintType.TINYINT
@@ -40,6 +42,8 @@ import java.math.BigDecimal
 import java.nio.charset.StandardCharsets
 import java.sql.SQLException
 import java.time.LocalDate
+import java.time.LocalTime
+import java.time.OffsetTime
 
 /**
  * Converts JDBC values from inlined data tables to Trino-native values.
@@ -95,6 +99,12 @@ object DucklakeInlinedValueConverter {
         }
         if (trinoType is DateType) {
             return toEpochDays(jdbcValue)
+        }
+        if (trinoType is TimeType) {
+            return toTimePicos(jdbcValue, trinoType)
+        }
+        if (trinoType is TimeWithTimeZoneType) {
+            return toTimeWithTimeZonePacked(jdbcValue, trinoType)
         }
         if (trinoType is TimestampType) {
             return DucklakeTimestampValues.timestamp(jdbcValue, trinoType, jdbcOffsetAsInstant = true)
@@ -387,19 +397,36 @@ object DucklakeInlinedValueConverter {
         return LocalDate.parse(toStringValue(value)).toEpochDay()
     }
 
+    private fun toTimePicos(value: Any, timeType: TimeType): Long = when (value) {
+        is LocalTime -> DucklakeReadSupport.timeToPicos(timeType, value)
+        is java.sql.Time -> {
+            val millisOfSecond = Math.floorMod(value.time, 1_000L).toInt()
+            val local = value.toLocalTime().withNano(millisOfSecond * 1_000_000)
+            DucklakeReadSupport.timeToPicos(timeType, local, value)
+        }
+        is Number -> {
+            val micros = value.toLong()
+            require(micros in 0L until 86_400_000_000L) { "TIME microseconds out of range: $micros" }
+            DucklakeReadSupport.timeToPicos(timeType, LocalTime.ofNanoOfDay(micros * 1_000L), value)
+        }
+        else -> DucklakeReadSupport.parseTimeInitialDefault(timeType, toStringValue(value))
+    }
+
+    private fun toTimeWithTimeZonePacked(value: Any, timeType: TimeWithTimeZoneType): Long = when (value) {
+        is OffsetTime -> DucklakeReadSupport.offsetTimeToPacked(timeType, value)
+        else -> DucklakeReadSupport.parseTimeWithTimeZoneInitialDefault(timeType, toStringValue(value))
+    }
+
     private fun toDecimal(value: Any, decimalType: DecimalType): Any {
-        var decimal: BigDecimal
-        if (value is BigDecimal) {
-            decimal = value
-        }
-        else {
-            decimal = BigDecimal(toStringValue(value))
-        }
+        var decimal: BigDecimal = if (value is BigDecimal) value else BigDecimal(toStringValue(value).trim())
         // Rescale with UNNECESSARY (matching Trino's own Decimals SPI convention) so a genuine
         // scale mismatch throws loudly instead of silently HALF_UP-rounding into a value that
         // would diverge from a Parquet read. Correctly-stored DuckDB inlined decimals already
         // carry the column scale, so this is a no-op on the normal path.
         decimal = decimal.setScale(decimalType.scale, java.math.RoundingMode.UNNECESSARY)
+        require(decimal.precision() <= decimalType.precision) {
+            "Decimal value exceeds precision ${decimalType.precision} for $decimalType: $value"
+        }
 
         if (decimalType.isShort) {
             return decimal.unscaledValue().longValueExact()
@@ -618,7 +645,7 @@ internal class NestedTextParser(private val text: String) {
     }
 
     private fun parseQuotedText(type: Type): String =
-        parseQuoted(unescapeBackslash = type is VarcharType || DucklakeJsonSupport.isJson(type))
+        parseQuoted(unescapeBackslash = type is VarcharType || type is VarbinaryType || DucklakeJsonSupport.isJson(type))
 
     /** Names/text accept DuckDB escaped quote/backslash pairs; blob hex escapes remain literal. */
     private fun parseQuoted(unescapeBackslash: Boolean = false): String {

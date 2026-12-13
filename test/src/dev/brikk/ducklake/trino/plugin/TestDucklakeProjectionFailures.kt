@@ -56,6 +56,42 @@ import java.util.function.Supplier
 
 class TestDucklakeProjectionFailures {
     @Test
+    fun decimalPrecisionOverflowFailsLoudlyAcrossPartitionDefaultAndInlinedDecoders() {
+        val dec42 = DecimalType.createDecimalType(4, 2)
+        val dec202 = DecimalType.createDecimalType(20, 2)
+
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec42, "99.99")).isEqualTo(9999L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec42, "-99.99")).isEqualTo(-9999L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec42, "0.00")).isEqualTo(0L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec42, "00099.99")).isEqualTo(9999L)
+        assertThat(DucklakeInlinedValueConverter.convertJdbcValue(java.math.BigDecimal("99.99"), dec42)).isEqualTo(9999L)
+
+        for ((type, raw) in listOf(
+            dec42 to "100.00",
+            dec42 to "-100.00",
+            dec202 to "1000000000000000000.00",
+            dec202 to "-1000000000000000000.00")) {
+            assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(type, raw) }
+                .isInstanceOf(ArithmeticException::class.java)
+                .hasMessageContaining("overflows")
+            assertThatThrownBy { DucklakeInlinedValueConverter.convertJdbcValue(raw, type) }
+                .isInstanceOf(IllegalArgumentException::class.java)
+                .hasMessageContaining("precision")
+            assertThatThrownBy { DucklakeInlinedValueConverter.convertJdbcValue(java.math.BigDecimal(raw), type) }
+                .isInstanceOf(IllegalArgumentException::class.java)
+                .hasMessageContaining("precision")
+
+            val fixture = Fixture()
+            assertThatThrownBy { fixture.read(fixture.split, fixture.column.copy(columnType = type, initialDefault = raw)) }
+                .isInstanceOfSatisfying(TrinoException::class.java) {
+                    assertThat(it.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
+                    assertThat(it.cause).isInstanceOf(ArithmeticException::class.java)
+                }
+                .hasMessageContaining("initial_default")
+        }
+    }
+
+    @Test
     fun malformedInlinedNestedInitialDefaultFailsLoudly() {
         val malformedCases = listOf(
             BIGINT to "not-a-number",
@@ -135,6 +171,12 @@ class TestDucklakeProjectionFailures {
             .isEmpty()
         assertThat(DucklakeReadSupport.parseInitialDefault(3L, "t", TIME_MICROS, "12:34:56.123456", "initial_default"))
             .isEqualTo(java.time.LocalTime.of(12, 34, 56, 123_456_000).toNanoOfDay() * 1_000L)
+        assertThat(DucklakeInlinedValueConverter.convertJdbcValue("23:59:59.000001", TIME_MICROS))
+            .isEqualTo(java.time.LocalTime.of(23, 59, 59, 1_000).toNanoOfDay() * 1_000L)
+        assertThat(DucklakeInlinedValueConverter.convertJdbcValue(java.time.LocalTime.of(7, 8, 9, 654_321_000), TIME_MICROS))
+            .isEqualTo(java.time.LocalTime.of(7, 8, 9, 654_321_000).toNanoOfDay() * 1_000L)
+        assertThat(DucklakeInlinedValueConverter.convertJdbcValue(1_000_002L, TIME_MICROS))
+            .isEqualTo(1_000_002L * 1_000_000L)
 
         val fixture = Fixture()
         val malformedCases = listOf(

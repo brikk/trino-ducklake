@@ -130,17 +130,19 @@ internal object DucklakeReadSupport {
         else -> DucklakePartitionValueParser.parseIdentity(type, value, catalogColumnType)
     }
 
-    private fun parseTimeInitialDefault(type: TimeType, value: String): Long {
-        val time = LocalTime.parse(value.trim())
+    internal fun parseTimeInitialDefault(type: TimeType, value: String): Long =
+        timeToPicos(type, LocalTime.parse(value.trim()), value)
+
+    internal fun timeToPicos(type: TimeType, time: LocalTime, raw: Any = time): Long {
         val precision = type.precision
         require(precision in 0..9) { "Unsupported TIME precision: $precision" }
         require(time.nano % TIME_STEP_NANOS[precision] == 0L) {
-            "TIME initial default precision exceeds $type: $value"
+            "TIME value precision exceeds $type: $raw"
         }
         return time.toNanoOfDay() * 1_000L
     }
 
-    private fun parseTimeWithTimeZoneInitialDefault(type: TimeWithTimeZoneType, value: String): Long {
+    internal fun parseTimeWithTimeZoneInitialDefault(type: TimeWithTimeZoneType, value: String): Long {
         require(type.isShort) { "Unsupported TIME WITH TIME ZONE precision: ${type.precision}" }
         val trimmed = value.trim()
         val normalized = when {
@@ -148,9 +150,13 @@ internal object DucklakeReadSupport {
             COMPACT_OFFSET.matches(trimmed) -> "${trimmed.dropLast(2)}:${trimmed.takeLast(2)}"
             else -> trimmed
         }
-        val offsetTime = OffsetTime.parse(normalized)
+        return offsetTimeToPacked(type, OffsetTime.parse(normalized), value)
+    }
+
+    internal fun offsetTimeToPacked(type: TimeWithTimeZoneType, offsetTime: OffsetTime, raw: Any = offsetTime): Long {
+        require(type.isShort) { "Unsupported TIME WITH TIME ZONE precision: ${type.precision}" }
         require(offsetTime.offset.totalSeconds % 60 == 0 && offsetTime.nano % 1_000 == 0) {
-            "TIMETZ initial default exceeds microsecond/minute precision: $value"
+            "TIMETZ value exceeds microsecond/minute precision: $raw"
         }
         return packTimeWithTimeZone(offsetTime.toLocalTime().toNanoOfDay(), offsetTime.offset.totalSeconds / 60)
     }

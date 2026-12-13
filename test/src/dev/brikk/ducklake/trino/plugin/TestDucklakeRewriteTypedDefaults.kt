@@ -153,8 +153,8 @@ class TestDucklakeRewriteTypedDefaults : AbstractDucklakeCrossEngineTest() {
     }
 
     @Test
-    fun olderInlinedRowsProjectNestedUuidBlobAndTimeInitialDefaults() {
-        val tableName = "inlined_nested_uuid_blob_time_defaults"
+    fun mixedEraInlinedRowsProjectNestedAndTopLevelUuidBlobAndTimeDefaultsAndExplicitValues() {
+        val tableName = "inlined_mixed_era_uuid_blob_time"
         val table = "test_schema.$tableName"
         try {
             createDuckdbConnection().use { connection ->
@@ -170,18 +170,29 @@ class TestDucklakeRewriteTypedDefaults : AbstractDucklakeCrossEngineTest() {
             createDuckdbConnection().use { connection ->
                 connection.createStatement().use { statement ->
                     statement.execute("ALTER TABLE ducklake_db.$table " +
+                            "ADD COLUMN t TIME DEFAULT TIME '12:34:56.123456'")
+                    statement.execute("ALTER TABLE ducklake_db.$table " +
                             "ADD COLUMN s.u UUID DEFAULT UUID '12345678-1234-5678-9abc-def012345678'")
                     statement.execute("ALTER TABLE ducklake_db.$table " +
                             "ADD COLUMN s.b BLOB DEFAULT '\\x01AB\\xFE'::BLOB")
                     statement.execute("ALTER TABLE ducklake_db.$table " +
                             "ADD COLUMN s.t TIME DEFAULT TIME '07:08:09.654321'")
+
+                    // Newer inlined rows with explicit NULLs and explicit non-NULL TIME/UUID/BLOB values.
+                    // Top-level t uses millisecond precision because catalog 0.19.0 legacy readInlinedData
+                    // materializes PG TIME via java.sql.Time; nested s.t retains full microsecond text.
+                    statement.execute("INSERT INTO ducklake_db.$table VALUES " +
+                            "(3, {'a': 30, 'u': NULL, 'b': NULL, 't': NULL}, NULL), " +
+                            "(4, {'a': 40, 'u': UUID 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'b': '\\xDE\\xAD'::BLOB, " +
+                            "'t': TIME '23:59:59.000001'}, TIME '00:00:01.123000')")
                 }
             }
-            assertRowsStayedInlined(tableName, 2L)
+            assertRowsStayedInlined(tableName, 4L)
 
             val trinoQuery = """
                 SELECT
                     id,
+                    CAST(t AS VARCHAR),
                     s IS NULL,
                     s.a,
                     CAST(s.u AS VARCHAR),
@@ -193,29 +204,40 @@ class TestDucklakeRewriteTypedDefaults : AbstractDucklakeCrossEngineTest() {
             val duckdbQuery = """
                 SELECT
                     id,
+                    strftime(DATE '2000-01-01' + t, '%H:%M:%S.%f'),
                     s IS NULL,
                     s.a,
                     CAST(s.u AS VARCHAR),
                     hex(s.b),
-                    CAST(s.t AS VARCHAR)
+                    strftime(DATE '2000-01-01' + s.t, '%H:%M:%S.%f')
                 FROM ducklake_db.$table
                 ORDER BY id
             """.trimIndent()
             val expected = listOf(
                     listOf<Any?>(
                             1,
+                            "12:34:56.123456",
                             false,
                             10,
                             "12345678-1234-5678-9abc-def012345678",
                             "014142FE",
                             "07:08:09.654321"),
-                    listOf<Any?>(2, true, null, null, null, null))
+                    listOf<Any?>(2, "12:34:56.123456", true, null, null, null, null),
+                    listOf<Any?>(3, null, false, 30, null, null, null),
+                    listOf<Any?>(
+                            4,
+                            "00:00:01.123000",
+                            false,
+                            40,
+                            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                            "DEAD",
+                            "23:59:59.000001"))
 
             assertThat(computeActual(trinoQuery).materializedRows.map { it.fields })
-                    .`as`("Trino inlined read must decode nested UUID/BLOB/TIME initial defaults for older inlined rows")
+                    .`as`("Trino mixed-era inlined read must decode defaults on older rows and explicit TIME/NULLs on newer rows")
                     .isEqualTo(expected)
             assertThat(duckdbRows(duckdbQuery))
-                    .`as`("DuckDB inlined read must match Trino")
+                    .`as`("DuckDB mixed-era inlined read must match Trino")
                     .isEqualTo(expected)
         }
         finally {

@@ -22,9 +22,17 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Values, history and transactions
 
+- [ ] RV-07: `rewrite_data_files` must preserve top-level and nested `initialDefault` values.
+  The verified rewrite-defaults branch is not merged; rebase it onto catalog 0.20.0 without its
+  local-only receipt before closing this item.
+- [ ] RV-13a/b: on 1.0 reads, a proven name-map miss for a nested field must mean absent, and a
+  struct whose current children are all physically absent must retain non-NULL parent presence.
+  Fixes are verified on the unmerged rewrite-defaults branch.
+- [ ] RV-17b: nested inline initial defaults still degrade to NULL on the main branch. Merge the
+  typed UUID/BLOB/TIME decoding and fail-loud parsing from the rewrite-defaults branch.
 - [ ] RV-14a-d adoption: shared per-file mappings, partition constants, inline era-aware
-  decoding and exact deletion IDs are verified in the CDC candidate stack through c038ec9.
-  Adopt with the catalog release containing those APIs; no local snapshot pin on main.
+  decoding and exact deletion IDs are verified in the CDC candidate stack. Catalog 0.20.0 now
+  contains the required APIs; integrate without the candidate's local-only snapshot pin.
 - [ ] RV-17a: current column defaults are not exposed through `ColumnMetadata`, so Trino INSERT
   writes NULL for an omitted column that has a DuckDB `DEFAULT`. Expose supported current
   defaults (distinct from initial defaults).
@@ -33,9 +41,9 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 - [ ] RV-20c: BCE and five-digit-year temporal bounds compare lexically. Add a test; compare
   chronologically.
-- [ ] Q-06 upgrade adoption: connector decoding, footer validation and worker guards
-  landed in 1448b0f. Adopt catalog range-pruning guard 3337069 with the next qualified
-  catalog release to protect legacy persisted contradictory per-file statistics.
+- [ ] Q-06 upgrade verification: connector decoding, footer validation and worker guards
+  landed in 1448b0f, and catalog 0.20.0 contains range-pruning guard 3337069. Run the legacy
+  contradictory-statistics upgrade regression against the adopted release before closing.
 - [ ] RV-18f: Parquet INTERVAL bytes reach VARCHAR undecoded. Decode months/days/millis or refuse.
   Silently wrong in the corpus: `add_files/add_files_legacy_parquet_types.test:86`
   `SELECT iv FROM intervals ORDER BY iv` gives oracle `[1 day], [3 months]`, Trino two

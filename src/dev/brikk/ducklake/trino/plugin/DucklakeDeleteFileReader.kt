@@ -13,13 +13,13 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import dev.brikk.ducklake.trino.plugin.DucklakeDeleteFileSchema.DeleteFileSchema
 import dev.brikk.ducklake.trino.plugin.DucklakeReadSupport.toLocation
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.TrinoInputFile
 import io.trino.memory.context.AggregatedMemoryContext
 import io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext
 import io.trino.parquet.Column
-import io.trino.parquet.Field
 import io.trino.parquet.ParquetDataSource
 import io.trino.parquet.ParquetDataSourceId
 import io.trino.parquet.ParquetReaderOptions
@@ -42,13 +42,8 @@ import io.trino.spi.predicate.TupleDomain
 import io.trino.spi.type.BigintType.BIGINT
 import org.apache.parquet.ParquetRuntimeException
 import org.apache.parquet.column.ColumnDescriptor
-import org.apache.parquet.io.ColumnIO
 import org.apache.parquet.io.MessageColumnIO
-import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
-import org.apache.parquet.schema.LogicalTypeAnnotation.StringLogicalTypeAnnotation
 import org.apache.parquet.schema.MessageType
-import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
-import org.apache.parquet.schema.Type.Repetition
 import org.joda.time.DateTimeZone.UTC
 import java.io.IOException
 import java.util.Optional
@@ -58,9 +53,9 @@ import java.util.OptionalLong
  * Reads positional rows from a DuckLake delete parquet file. Two producer schemas exist,
  * and the value vocabulary follows from which one a file carries:
  *
- *  - DuckLake-spec files — what the DuckDB extension AND this connector's merge sink write —
- *    carry `(file_path, pos)` (with optional `_ducklake_internal_snapshot_id`), whose INT64 `pos`
- *    column holds FILE-LOCAL row offsets;
+ *  - DuckLake/Iceberg-spec files — what the DuckDB extension AND this connector's merge sink write —
+ *    carry `(file_path, pos)` (with optional Iceberg `row` struct payload, ignored on read, and
+ *    optional `_ducklake_internal_snapshot_id`), whose INT64 `pos` column holds FILE-LOCAL row offsets;
  *  - Legacy Trino files carry a single
  *    [TRINO_ROW_ID_COLUMN] (`row_id`) INT64 column holding GLOBAL row ids
  *    (`rowIdStart + file position`). DuckDB rejects this shape, which is why the sink no
@@ -83,6 +78,8 @@ object DucklakeDeleteFileReader {
     /** DuckLake-spec delete file columns (what upstream's writer and reader use). */
     const val SPEC_FILE_PATH_COLUMN: String = "file_path"
     const val SPEC_POSITION_COLUMN: String = "pos"
+    /** Optional Iceberg v2 positional-delete column carrying the deleted row payload (ignored on read). */
+    const val SPEC_ROW_COLUMN: String = "row"
 
     /**
      * Physical per-row column DuckLake writes into a cross-snapshot compacted ("partial") data
@@ -93,8 +90,7 @@ object DucklakeDeleteFileReader {
     /** Iceberg / DuckLake reserved parquet field-ids for delete file columns. */
     const val FILE_PATH_PARQUET_FIELD_ID: Int = 2_147_483_546
     const val POSITION_PARQUET_FIELD_ID: Int = 2_147_483_545
-    private const val LEGACY_FLUSH_FILE_PATH_PARQUET_FIELD_ID: Int = 2_147_483_646
-    private const val LEGACY_FLUSH_POSITION_PARQUET_FIELD_ID: Int = 2_147_483_645
+    const val DELETE_ROW_PARQUET_FIELD_ID: Int = 2_147_483_544
 
     /**
      * Iceberg / DuckLake reserved parquet field-id for the row-lineage column. Files written by
@@ -112,18 +108,6 @@ object DucklakeDeleteFileReader {
      * (DuckLake-spec `pos` schema).
      */
     data class DeletePositions(val values: DucklakeLongSet, val global: Boolean)
-
-    private enum class DeleteColumnRole {
-        FILE_PATH,
-        POS,
-        SNAPSHOT_ID,
-        LEGACY_ROW_ID,
-    }
-
-    internal sealed interface DeleteFileSchema {
-        data class Spec(val posColumn: Column, val snapshotColumn: Column?) : DeleteFileSchema
-        data class LegacyRowId(val rowIdColumn: Column) : DeleteFileSchema
-    }
 
     /**
      * Reads all positions from a single parquet delete file. The returned set
@@ -160,8 +144,8 @@ object DucklakeDeleteFileReader {
             checkRows(rows)
             val schema = metadata.fileMetaData.schema
             val columnIO = getColumnIO(schema, schema)
-            val lineage = resolveInternalRowIdColumn(columnIO, path)
-            val origins = resolveInternalSnapshotColumn(columnIO, path)
+            val lineage = DucklakeDeleteFileSchema.resolveInternalRowIdColumn(columnIO, path)
+            val origins = DucklakeDeleteFileSchema.resolveInternalSnapshotColumn(columnIO, path)
             val columns = listOfNotNull(lineage, origins)
             if (columns.isEmpty()) {
                 return@readFile DataFileInfo(metadata, null, null)
@@ -218,7 +202,7 @@ object DucklakeDeleteFileReader {
             checkRows(parquetMetadata.blocks.fold(0L) { n, block -> Math.addExact(n, block.rowCount) })
             val schema: MessageType = parquetMetadata.fileMetaData.schema
             val messageColumnIO = getColumnIO(schema, schema)
-            val lineageColumn = resolveInternalRowIdColumn(messageColumnIO, dataFilePath)
+            val lineageColumn = DucklakeDeleteFileSchema.resolveInternalRowIdColumn(messageColumnIO, dataFilePath)
                     ?: return@readFile null
             val parquetReader = createParquetReader(
                     dataSource, inputFile.length(), parquetMetadata,
@@ -279,7 +263,7 @@ object DucklakeDeleteFileReader {
             val parquetMetadata = MetadataReader.readFooter(dataSource, parquetReaderOptions, Optional.empty(), Optional.empty())
             val schema = parquetMetadata.fileMetaData.schema
             val messageColumnIO = getColumnIO(schema, schema)
-            val snapshotColumn = resolveInternalSnapshotColumn(messageColumnIO, dataFilePath)
+            val snapshotColumn = DucklakeDeleteFileSchema.resolveInternalSnapshotColumn(messageColumnIO, dataFilePath)
                     ?: throw TrinoException(
                             GENERIC_INTERNAL_ERROR,
                             "Partial data file is missing its $INTERNAL_SNAPSHOT_ID_COLUMN column, which is " +
@@ -330,7 +314,7 @@ object DucklakeDeleteFileReader {
             checkRows(parquetMetadata.blocks.fold(0L) { n, block -> Math.addExact(n, block.rowCount) })
             val schema = parquetMetadata.fileMetaData.schema
             val messageColumnIO = getColumnIO(schema, schema)
-            val snapshotColumn = resolveInternalSnapshotColumn(messageColumnIO, dataFilePath)
+            val snapshotColumn = DucklakeDeleteFileSchema.resolveInternalSnapshotColumn(messageColumnIO, dataFilePath)
                     ?: return@readFile null
             val parquetReader = createParquetReader(
                     dataSource, inputFile.length(), parquetMetadata,
@@ -374,10 +358,11 @@ object DucklakeDeleteFileReader {
 
     /**
      * Reads a PARQUET delete file and applies its embedded deletion snapshots when present.
-     * Upstream decides from the physical schema, not catalog `partial_max`: a 3-column file keeps
-     * positions whose `_ducklake_internal_snapshot_id <= snapshotFilterMax`; a legacy 2-column
-     * `(file_path, pos)` file has no marker and returns the full union. `file_path` is ignored (the
-     * catalog row already scopes the file to one data file). Legacy `row_id` files retain their global vocabulary.
+     * Upstream decides from the physical schema, not catalog `partial_max`: a snapshot-tagged file
+     * keeps positions whose `_ducklake_internal_snapshot_id <= snapshotFilterMax`; an untagged
+     * `(file_path, pos[, row])` file has no marker and returns the full union. `file_path` and
+     * optional Iceberg `row` payload are ignored (the catalog row scopes the file to one data file).
+     * Legacy `row_id` files retain their global vocabulary.
      */
     @Throws(IOException::class)
     fun readPositionsWithSnapshotFilter(
@@ -456,7 +441,7 @@ object DucklakeDeleteFileReader {
 
     /**
      * Reads `pos -> deletion snapshot` when the physical Parquet file carries
-     * `_ducklake_internal_snapshot_id`; returns null for an ordinary 1/2-column delete file.
+     * `_ducklake_internal_snapshot_id`; returns null for an ordinary untagged delete file.
      * Catalog `partial_max` is deliberately not consulted — upstream flush files can leave it NULL.
      */
     @Throws(IOException::class)
@@ -553,154 +538,8 @@ object DucklakeDeleteFileReader {
         return values
     }
 
-    /** Recognizes `(file_path, pos[, snapshot_id])` and legacy `(row_id)` explicitly; rejects unknown shapes. */
-    internal fun resolveDeleteSchema(messageColumnIO: MessageColumnIO, deleteFilePath: String): DeleteFileSchema {
-        val children = topLevelChildren(messageColumnIO)
-        if (children.isEmpty()) {
-            failMalformed("Delete file has no columns: $deleteFilePath")
-        }
-        val byRole = mutableMapOf<DeleteColumnRole, ColumnIO>()
-        for (child in children) {
-            val role = classifyDeleteColumn(child, deleteFilePath)
-            if (byRole.put(role, child) != null) {
-                failMalformed("Delete file contains duplicate $role column: $deleteFilePath")
-            }
-        }
-        return if (DeleteColumnRole.LEGACY_ROW_ID in byRole) {
-            resolveLegacyDeleteSchema(byRole, deleteFilePath)
-        }
-        else {
-            resolveSpecDeleteSchema(byRole, deleteFilePath)
-        }
-    }
-
-    private fun resolveLegacyDeleteSchema(
-            byRole: Map<DeleteColumnRole, ColumnIO>,
-            deleteFilePath: String): DeleteFileSchema.LegacyRowId {
-        if (byRole.size != 1) {
-            failMalformed("Legacy '$TRINO_ROW_ID_COLUMN' delete file must contain only '$TRINO_ROW_ID_COLUMN': $deleteFilePath")
-        }
-        val rowIdColumn = constructBigintColumn(
-                byRole.getValue(DeleteColumnRole.LEGACY_ROW_ID),
-                "Legacy delete file '$TRINO_ROW_ID_COLUMN' column",
-                deleteFilePath)
-        return DeleteFileSchema.LegacyRowId(rowIdColumn)
-    }
-
-    private fun resolveSpecDeleteSchema(
-            byRole: Map<DeleteColumnRole, ColumnIO>,
-            deleteFilePath: String): DeleteFileSchema.Spec {
-        val filePathColumn = byRole[DeleteColumnRole.FILE_PATH]
-        val posColumnIO = byRole[DeleteColumnRole.POS]
-        if (filePathColumn == null || posColumnIO == null) {
-            failMalformed(
-                    "Delete file must have schema ($SPEC_FILE_PATH_COLUMN, $SPEC_POSITION_COLUMN[, $INTERNAL_SNAPSHOT_ID_COLUMN]) " +
-                            "or legacy ($TRINO_ROW_ID_COLUMN): $deleteFilePath")
-        }
-        if (!isStringColumn(filePathColumn)) {
-            failMalformed("Delete file '$SPEC_FILE_PATH_COLUMN' column must be a scalar STRING column: $deleteFilePath")
-        }
-        val posColumn = constructBigintColumn(posColumnIO, "Delete file '$SPEC_POSITION_COLUMN' column", deleteFilePath)
-        val snapshotColumn = byRole[DeleteColumnRole.SNAPSHOT_ID]?.let {
-            constructBigintColumn(it, "Delete file '$INTERNAL_SNAPSHOT_ID_COLUMN' column", deleteFilePath)
-        }
-        return DeleteFileSchema.Spec(posColumn, snapshotColumn)
-    }
-
-    private fun failMalformed(message: String): Nothing = throw TrinoException(GENERIC_INTERNAL_ERROR, message)
-
-    private fun classifyDeleteColumn(columnIO: ColumnIO, deleteFilePath: String): DeleteColumnRole {
-        val fieldId = columnIO.type.id?.intValue()
-        if (fieldId != null) {
-            return when (fieldId) {
-                FILE_PATH_PARQUET_FIELD_ID, LEGACY_FLUSH_FILE_PATH_PARQUET_FIELD_ID -> DeleteColumnRole.FILE_PATH
-                POSITION_PARQUET_FIELD_ID, LEGACY_FLUSH_POSITION_PARQUET_FIELD_ID -> DeleteColumnRole.POS
-                SNAPSHOT_ID_PARQUET_FIELD_ID -> DeleteColumnRole.SNAPSHOT_ID
-                else -> throw TrinoException(
-                        GENERIC_INTERNAL_ERROR,
-                        "Unsupported delete file column '${columnIO.name}' with field ID $fieldId: $deleteFilePath")
-            }
-        }
-        return when {
-            columnIO.name.equals(SPEC_FILE_PATH_COLUMN, ignoreCase = true) -> DeleteColumnRole.FILE_PATH
-            columnIO.name.equals(SPEC_POSITION_COLUMN, ignoreCase = true) -> DeleteColumnRole.POS
-            columnIO.name.equals(INTERNAL_SNAPSHOT_ID_COLUMN, ignoreCase = true) -> DeleteColumnRole.SNAPSHOT_ID
-            columnIO.name.equals(TRINO_ROW_ID_COLUMN, ignoreCase = true) -> DeleteColumnRole.LEGACY_ROW_ID
-            else -> throw TrinoException(
-                    GENERIC_INTERNAL_ERROR,
-                    "Unsupported delete file column '${columnIO.name}': $deleteFilePath")
-        }
-    }
-
-    private fun resolveInternalRowIdColumn(messageColumnIO: MessageColumnIO, dataFilePath: String): Column? {
-        val matches = topLevelChildren(messageColumnIO)
-                .filter { it.type.id?.intValue() == ROW_ID_PARQUET_FIELD_ID }
-        if (matches.size > 1) {
-            throw TrinoException(
-                    GENERIC_INTERNAL_ERROR,
-                    "Data file contains duplicate embedded row-ID field ID ($ROW_ID_PARQUET_FIELD_ID): $dataFilePath")
-        }
-        val column = matches.singleOrNull() ?: return null
-        return constructBigintColumn(column, "Embedded DuckLake row-ID column", dataFilePath)
-    }
-
-    /** Resolves embedded origin snapshot marker by reserved field ID, or legacy un-annotated column name. */
-    private fun resolveInternalSnapshotColumn(messageColumnIO: MessageColumnIO, dataFilePath: String): Column? {
-        val byFieldId = topLevelChildren(messageColumnIO)
-                .filter { it.type.id?.intValue() == SNAPSHOT_ID_PARQUET_FIELD_ID }
-        if (byFieldId.size > 1) {
-            throw TrinoException(
-                    GENERIC_INTERNAL_ERROR,
-                    "Data file contains duplicate embedded snapshot-ID field ID ($SNAPSHOT_ID_PARQUET_FIELD_ID): $dataFilePath")
-        }
-        val matchedById = byFieldId.singleOrNull()
-        if (matchedById != null) {
-            return constructBigintColumn(matchedById, "Embedded DuckLake $INTERNAL_SNAPSHOT_ID_COLUMN column", dataFilePath)
-        }
-        val legacyByName = topLevelChildren(messageColumnIO)
-                .filter { it.type.id == null && it.name.equals(INTERNAL_SNAPSHOT_ID_COLUMN, ignoreCase = true) }
-        if (legacyByName.size > 1) {
-            throw TrinoException(
-                    GENERIC_INTERNAL_ERROR,
-                    "Data file contains duplicate $INTERNAL_SNAPSHOT_ID_COLUMN columns: $dataFilePath")
-        }
-        val matchedLegacy = legacyByName.singleOrNull() ?: return null
-        return constructBigintColumn(matchedLegacy, "Embedded DuckLake $INTERNAL_SNAPSHOT_ID_COLUMN column", dataFilePath)
-    }
-
-    private fun topLevelChildren(messageColumnIO: MessageColumnIO): List<ColumnIO> =
-        (0 until messageColumnIO.childrenCount).map { messageColumnIO.getChild(it) }
-
-    private fun constructBigintColumn(columnIO: ColumnIO, description: String, path: String): Column {
-        if (!isSignedInt64Column(columnIO)) {
-            throw TrinoException(GENERIC_INTERNAL_ERROR, "$description must be a scalar signed INT64 column: $path")
-        }
-        val field: Field = DucklakeParquetTypeUtils.constructField(BIGINT, columnIO)
-                .orElseThrow { TrinoException(GENERIC_INTERNAL_ERROR, "Could not construct field for $description: $path") }
-        return Column(columnIO.name, field)
-    }
-
-    private fun isSignedInt64Column(columnIO: ColumnIO): Boolean {
-        val type = columnIO.type
-        if (!type.isPrimitive || type.asPrimitiveType().primitiveTypeName != PrimitiveTypeName.INT64 ||
-                type.repetition == Repetition.REPEATED) {
-            return false
-        }
-        return when (val annotation = type.logicalTypeAnnotation) {
-            null -> true
-            is IntLogicalTypeAnnotation -> annotation.bitWidth == 64 && annotation.isSigned
-            else -> false
-        }
-    }
-
-    private fun isStringColumn(columnIO: ColumnIO): Boolean {
-        val type = columnIO.type
-        if (!type.isPrimitive || type.asPrimitiveType().primitiveTypeName != PrimitiveTypeName.BINARY ||
-                type.repetition == Repetition.REPEATED) {
-            return false
-        }
-        return type.logicalTypeAnnotation is StringLogicalTypeAnnotation
-    }
+    internal fun resolveDeleteSchema(messageColumnIO: MessageColumnIO, deleteFilePath: String): DeleteFileSchema =
+        DucklakeDeleteFileSchema.resolveDeleteSchema(messageColumnIO, deleteFilePath)
 
     private fun <T> readFile(
             input: TrinoInputFile, footerSize: Long, options: ParquetReaderOptions, stats: FileFormatDataSourceStats,

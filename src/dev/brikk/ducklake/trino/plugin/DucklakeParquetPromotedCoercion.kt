@@ -23,7 +23,9 @@ import io.trino.spi.block.RowBlockBuilder
 import io.trino.spi.type.ArrayType
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.DateType.DATE
+import io.trino.spi.type.DecimalType
 import io.trino.spi.type.DoubleType.DOUBLE
+import io.trino.spi.type.Int128
 import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.spi.type.LongTimestamp
 import io.trino.spi.type.LongTimestampWithTimeZone
@@ -42,19 +44,22 @@ import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation
 import org.apache.parquet.schema.PrimitiveType
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
+import java.math.BigInteger
 
 /**
- * Coerces a Parquet-decoded [Block] from a physical pre-promotion [readType] that `trino-parquet`
- * decodes natively into the catalog's promoted [targetType].
+ * Coerces a Parquet-decoded [Block] from a physical pre-promotion or unsigned [readType] that
+ * `trino-parquet` decodes natively into the catalog's [targetType].
  *
- * Used for widening promotions that `trino-parquet`'s `ColumnReaderFactory` does not perform
- * directly:
+ * Used for conversions that `trino-parquet`'s `ColumnReaderFactory` does not perform accurately:
+ *  - unsigned `INT32` (`INTEGER(8/16/32, false)`) -> `BIGINT` (avoiding signed sign-extension)
+ *  - unsigned `INT32` / `INT64` (`INTEGER(8/16/32/64, false)`) -> wide `DECIMAL(p, s)` (including
+ *    `DECIMAL(20, 0)` for DuckLake `uint64`)
  *  - signed/unsigned `INT32` / `INT64` -> `REAL` / `DOUBLE`
  *  - `INT32 (DATE)` -> `TIMESTAMP(p)` (all short and long precisions)
  *  - `INT64 (TIMESTAMP(MILLIS))` -> long `TIMESTAMP(p) WITH TIME ZONE` (e.g. DuckLake `timestamptz`)
  *
- * Nested containers (`ROW`, `ARRAY`, `MAP`) wrap child coercions so promoted fields inside structs,
- * lists, and maps coerce identically while preserving NULLs at every level.
+ * Nested containers (`ROW`, `ARRAY`, `MAP`) wrap child coercions so coerced fields inside structs,
+ * lists, and maps decode identically while preserving NULLs at every level.
  */
 internal interface DucklakeBlockCoercion {
     val readType: Type
@@ -76,16 +81,22 @@ internal object DucklakeParquetPromotedCoercion {
     private const val NANOS_PER_DAY = 86_400_000_000_000L
     private const val UNSIGNED_BYTE_MASK = 0xFF
     private const val UNSIGNED_SHORT_MASK = 0xFFFF
+    private const val UINT8_MAX_DIGITS = 3
+    private const val UINT16_MAX_DIGITS = 5
+    private const val UINT32_MAX_DIGITS = 10
+    private const val UINT64_MAX_DIGITS = 20
 
     /**
      * Returns a [DucklakeBlockCoercion] when [physicalType] requires reader-side coercion to
      * materialize [targetType], or `null` when `trino-parquet` reads the pair natively (or when
-     * the mismatch is not a supported promotion and should fail in `ColumnReaderFactory`).
+     * the mismatch is not a supported conversion and should fail in `ColumnReaderFactory`).
      */
     fun primitiveCoercion(targetType: Type, physicalType: PrimitiveType): DucklakeBlockCoercion? {
         val primitiveName = physicalType.primitiveTypeName
         val annotation = physicalType.logicalTypeAnnotation
         return when (targetType) {
+            BIGINT -> unsignedIntToBigintCoercion(primitiveName, annotation)
+            is DecimalType -> unsignedIntToDecimalCoercion(targetType, primitiveName, annotation)
             REAL -> integerToFloatingCoercion(REAL, primitiveName, annotation)
             DOUBLE -> integerToFloatingCoercion(DOUBLE, primitiveName, annotation)
             is TimestampType -> dateToTimestampCoercion(targetType, primitiveName, annotation)
@@ -112,6 +123,54 @@ internal object DucklakeParquetPromotedCoercion {
             keyCoercion: DucklakeBlockCoercion?,
             valueCoercion: DucklakeBlockCoercion?): DucklakeBlockCoercion =
         MapCoercion(readType, targetType, keyCoercion, valueCoercion)
+
+    private fun unsignedIntToBigintCoercion(
+            primitiveName: PrimitiveTypeName,
+            annotation: org.apache.parquet.schema.LogicalTypeAnnotation?): DucklakeBlockCoercion? {
+        if (primitiveName != PrimitiveTypeName.INT32) {
+            return null
+        }
+        val intAnnotation = annotation as? IntLogicalTypeAnnotation ?: return null
+        if (intAnnotation.isSigned) {
+            return null
+        }
+        return UnsignedInt32ToBigint(intAnnotation.bitWidth)
+    }
+
+    private fun unsignedIntToDecimalCoercion(
+            targetType: DecimalType,
+            primitiveName: PrimitiveTypeName,
+            annotation: org.apache.parquet.schema.LogicalTypeAnnotation?): DucklakeBlockCoercion? {
+        val intAnnotation = annotation as? IntLogicalTypeAnnotation ?: return null
+        if (intAnnotation.isSigned) {
+            return null
+        }
+        val integerDigits = targetType.precision - targetType.scale
+        return when (primitiveName) {
+            PrimitiveTypeName.INT32 ->
+                if (integerDigits >= maxUnsignedDigits(intAnnotation.bitWidth)) {
+                    UnsignedInt32ToDecimal(intAnnotation.bitWidth, targetType)
+                }
+                else {
+                    null
+                }
+            PrimitiveTypeName.INT64 ->
+                if (intAnnotation.bitWidth == 64 && integerDigits >= UINT64_MAX_DIGITS) {
+                    UnsignedInt64ToDecimal(targetType)
+                }
+                else {
+                    null
+                }
+            else -> null
+        }
+    }
+
+    private fun maxUnsignedDigits(bitWidth: Int): Int = when (bitWidth) {
+        8 -> UINT8_MAX_DIGITS
+        16 -> UINT16_MAX_DIGITS
+        32 -> UINT32_MAX_DIGITS
+        else -> UINT64_MAX_DIGITS
+    }
 
     private fun integerToFloatingCoercion(
             targetType: Type,
@@ -169,6 +228,12 @@ internal object DucklakeParquetPromotedCoercion {
         else -> Integer.toUnsignedLong(raw)
     }
 
+    /** Exact unsigned 64-bit integer conversion to signed 128-bit Trino decimal unscaled value. */
+    internal fun unsignedLongToInt128(raw: Long, scaleFactor: BigInteger? = null): Int128 {
+        val unsigned = Int128.valueOf(0L, raw)
+        return if (scaleFactor == null) unsigned else Int128.valueOf(unsigned.toBigInteger().multiply(scaleFactor))
+    }
+
     /** Exact IEEE-754 round-to-nearest-even conversion of unsigned 64-bit integer to double. */
     internal fun unsignedLongToDouble(raw: Long): Double =
         if (raw >= 0L) raw.toDouble()
@@ -202,6 +267,57 @@ internal object DucklakeParquetPromotedCoercion {
                 NUMERIC_VALUE_OUT_OF_RANGE,
                 "DATE value ($days days since epoch) cannot be promoted to TIMESTAMP(9) without nanosecond overflow",
                 e)
+    }
+
+    private class UnsignedInt32ToBigint(private val bitWidth: Int) : DucklakeBlockCoercion {
+        override val readType: Type = INTEGER
+        override val targetType: Type = BIGINT
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) builder.appendNull()
+            else BIGINT.writeLong(builder, unsignedIntToLong(INTEGER.getInt(source, position), bitWidth))
+        }
+    }
+
+    private class UnsignedInt32ToDecimal(
+            private val bitWidth: Int,
+            override val targetType: DecimalType) : DucklakeBlockCoercion {
+        override val readType: Type = INTEGER
+        private val scaleFactor: BigInteger? =
+                if (targetType.scale == 0) null else BigInteger.TEN.pow(targetType.scale)
+        private val shortScaleFactor: Long =
+                if (targetType.isShort) scaleFactor?.longValueExact() ?: 1L else 1L
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+                return
+            }
+            val unsigned = unsignedIntToLong(INTEGER.getInt(source, position), bitWidth)
+            if (targetType.isShort) {
+                targetType.writeLong(builder, unsigned * shortScaleFactor)
+            }
+            else {
+                val unscaled = if (scaleFactor == null) {
+                    Int128.valueOf(0L, unsigned)
+                }
+                else {
+                    Int128.valueOf(BigInteger.valueOf(unsigned).multiply(scaleFactor))
+                }
+                targetType.writeObject(builder, unscaled)
+            }
+        }
+    }
+
+    private class UnsignedInt64ToDecimal(override val targetType: DecimalType) : DucklakeBlockCoercion {
+        override val readType: Type = BIGINT
+        private val scaleFactor: BigInteger? =
+                if (targetType.scale == 0) null else BigInteger.TEN.pow(targetType.scale)
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) builder.appendNull()
+            else targetType.writeObject(builder, unsignedLongToInt128(BIGINT.getLong(source, position), scaleFactor))
+        }
     }
 
     private object SignedInt32ToReal : DucklakeBlockCoercion {

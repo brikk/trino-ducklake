@@ -572,6 +572,23 @@ internal class TestDucklakePartitionComputer {
             DucklakePartitionComputer.computeBucket(dec20, overU64, 0, 8, "uint64")
         }.isInstanceOf(io.trino.spi.TrinoException::class.java)
                 .hasMessageContaining("out of range for DuckLake uint64")
+
+        // uint128 canonicalizes leading zeros and rejects invalid/out-of-range strings.
+        val leadingZeroOne = buildVarcharBlock("001")
+        assertThat(DucklakePartitionComputer.computeBucket(VARCHAR, leadingZeroOne, 0, 8)).isEqualTo(0)
+        assertThat(DucklakePartitionComputer.computeBucket(VARCHAR, leadingZeroOne, 0, 8, "uint128")).isEqualTo(3)
+        assertThat(DucklakePartitionComputer.computeBucket(VARCHAR, buildVarcharBlock("000"), 0, 1024, "uint128"))
+                .isEqualTo(bucketOfText("0"))
+        assertThat(DucklakePartitionComputer.computeBucket(
+                VARCHAR, buildVarcharBlock("00340282366920938463463374607431768211455"), 0, 1024, "uint128"))
+                .isEqualTo(bucketOfText("340282366920938463463374607431768211455"))
+        for (bad in listOf("", "-1", "-0", "+1", " 001 ", "abc", "1.5", "340282366920938463463374607431768211456")) {
+            org.assertj.core.api.Assertions.assertThatThrownBy {
+                DucklakePartitionComputer.computeBucket(VARCHAR, buildVarcharBlock(bad), 0, 8, "uint128")
+            }.`as`("uint128 rejects %s", bad)
+                    .isInstanceOf(io.trino.spi.TrinoException::class.java)
+                    .hasMessageContaining("out of range for DuckLake uint128")
+        }
     }
 
     @Test
@@ -582,6 +599,13 @@ internal class TestDucklakePartitionComputer {
         assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(SMALLINT, "3", domain1, 8, "int16")).isFalse()
         assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(SMALLINT, "3", domain1, 8, "uint8")).isTrue()
         assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(SMALLINT, "4", domain1, 8, "uint8")).isFalse()
+
+        // uint128 canonicalizes leading zeros in matcher and stays conservative on invalid text.
+        val domain001 = Domain.singleValue(VARCHAR, io.airlift.slice.Slices.utf8Slice("001"))
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(VARCHAR, "3", domain001, 8, "uint128")).isTrue()
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(VARCHAR, "0", domain001, 8, "uint128")).isFalse()
+        val domainBad = Domain.singleValue(VARCHAR, io.airlift.slice.Slices.utf8Slice("not-a-uint128"))
+        assertThat(DucklakeBucketPartitionMatcher.partitionValueMatchesDomain(VARCHAR, "0", domainBad, 8, "uint128")).isTrue()
 
         // Range predicates never prune.
         val rangeDomain = Domain.create(ValueSet.ofRanges(Range.greaterThan(SMALLINT, 0L)), false)

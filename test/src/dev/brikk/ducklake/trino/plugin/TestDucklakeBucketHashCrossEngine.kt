@@ -115,8 +115,10 @@ class TestDucklakeBucketHashCrossEngine : AbstractDucklakeStatsFilePruningTest()
                 HashCase("(-17014118346046923173168730371588410572)::HUGEINT", dec38, "int128",
                         Int128.valueOf(BigInteger("-17014118346046923173168730371588410572"))),
                 HashCase("42::HUGEINT", dec38, "int128", Int128.valueOf(42L)),
+                HashCase("0::UHUGEINT", VARCHAR, "uint128", Slices.utf8Slice("000")),
+                HashCase("1::UHUGEINT", VARCHAR, "uint128", Slices.utf8Slice("001")),
                 HashCase("340282366920938463463374607431768211455::UHUGEINT", VARCHAR, "uint128",
-                        Slices.utf8Slice("340282366920938463463374607431768211455")),
+                        Slices.utf8Slice("00340282366920938463463374607431768211455")),
                 // Short decimals (INT16/INT32/INT64 -> unscaled int64)
                 HashCase("'-12.34'::DECIMAL(4, 2)", dec4, "decimal(4,2)", -1234L),
                 HashCase("'0.00'::DECIMAL(4, 2)", dec4, "decimal(4,2)", 0L),
@@ -494,6 +496,68 @@ class TestDucklakeBucketHashCrossEngine : AbstractDucklakeStatsFilePruningTest()
         finally {
             tryDropTable(u8Table)
             tryDropTable(tsTable)
+        }
+    }
+
+    @Test
+    fun trinoWriteIntoDuckdbUint128BucketTableCanonicalizesLeadingZerosAndRejectsInvalid() {
+        val tableName = "bucket_wr_u128"
+        val full = "test_schema.$tableName"
+        // 2^127 (39 digits, exact in DuckDB's DOUBLE Parquet encoding for UHUGEINT, unlike 2^128-1 which rounds to 2^128).
+        val pow127 = "170141183460469231731687303715884105728"
+        try {
+            duckdb(
+                    "CREATE TABLE ducklake_db.$full (k UHUGEINT, src VARCHAR)",
+                    "CALL ducklake_db.set_option('data_inlining_row_limit', 0, schema => 'test_schema', table_name => '$tableName')",
+                    "ALTER TABLE ducklake_db.$full SET PARTITIONED BY (bucket(8, k))",
+                    "INSERT INTO ducklake_db.$full VALUES (1::UHUGEINT, 'duck_1')",
+                    "INSERT INTO ducklake_db.$full VALUES (0::UHUGEINT, 'duck_0')",
+                    "INSERT INTO ducklake_db.$full VALUES ($pow127::UHUGEINT, 'duck_pow127')",
+                    "INSERT INTO ducklake_db.$full VALUES (NULL, 'duck_null')")
+
+            val duckBucketOne = duckdbRows("SELECT (murmur3_32(1::UHUGEINT) & 2147483647) % 8").single()
+            assertThat(duckBucketOne).isEqualTo("3")
+            val verbatimVarcharBucket = DucklakePartitionComputer.computeBucket(
+                    VARCHAR, singleValueBlock(VARCHAR, Slices.utf8Slice("001")), 0, 8)
+            assertThat(verbatimVarcharBucket.toString()).isEqualTo("0").isNotEqualTo(duckBucketOne)
+
+            val duckByBucket = catalogFilePartitionRows(tableName).map { it.values[0] }.toSet()
+            assertThat(duckByBucket).contains(duckBucketOne, null)
+
+            // Leading-zero text must canonicalize to UHUGEINT buckets (e.g. '001' -> bucket=3, not bucket=0).
+            computeActual("INSERT INTO $full VALUES ('001', 'trino_001')")
+            computeActual("INSERT INTO $full VALUES ('000', 'trino_000')")
+            computeActual("INSERT INTO $full VALUES ('00$pow127', 'trino_pow127')")
+            computeActual("INSERT INTO $full VALUES (NULL, 'trino_null')")
+
+            val allFiles = catalogFilePartitionRows(tableName)
+            assertThat(allFiles).hasSize(8)
+            val trinoFiles = allFiles.drop(4)
+            assertThat(trinoFiles[0].values[0]).isEqualTo(duckBucketOne)
+            assertThat(trinoFiles[0].path).contains("bucket=$duckBucketOne/")
+            assertThat(trinoFiles.map { it.values[0] }.toSet()).isEqualTo(duckByBucket)
+            assertThat(trinoFiles[3].path).contains("bucket=${DucklakeHivePartitionCodec.HIVE_DEFAULT_PARTITION}/")
+
+            // DuckDB bucket-pruned queries must find both DuckDB and Trino rows (including '001' -> 1::UHUGEINT).
+            assertThat(duckdbRows("SELECT src FROM ducklake_db.$full WHERE k = 1::UHUGEINT ORDER BY src"))
+                    .containsExactly("duck_1", "trino_001")
+            assertThat(duckdbRows("SELECT src FROM ducklake_db.$full WHERE k = 0::UHUGEINT ORDER BY src"))
+                    .containsExactly("duck_0", "trino_000")
+            assertThat(duckdbRows("SELECT src FROM ducklake_db.$full WHERE k = $pow127::UHUGEINT ORDER BY src"))
+                    .containsExactly("duck_pow127", "trino_pow127")
+            assertThat(duckdbRows("SELECT src FROM ducklake_db.$full WHERE k IS NULL ORDER BY src"))
+                    .containsExactly("duck_null", "trino_null")
+
+            // Out-of-range and non-canonical-digit uint128 inputs fail loudly without writing files.
+            for (bad in listOf("-1", "340282366920938463463374607431768211456", "+1", " 001 ", "abc", "")) {
+                assertThatThrownBy { computeActual("INSERT INTO $full VALUES ('$bad', 'bad')") }
+                        .`as`("reject invalid uint128 literal '%s'", bad)
+                        .hasMessageContaining("out of range for DuckLake uint128")
+            }
+            assertThat(catalogFilePartitionRows(tableName)).hasSize(8)
+        }
+        finally {
+            tryDropTable(full)
         }
     }
 

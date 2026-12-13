@@ -270,11 +270,12 @@ object DucklakePartitionComputer {
      *   (epoch seconds), `timestamp_ms` (epoch millis), `timestamp` / `timestamptz` (epoch micros),
      *   `timestamp_ns` (epoch nanos), and short `decimal(p, s)` (`p <= 18`, unscaled integer) hash
      *   their stored signed 64-bit integer representation.
-     * - Unsigned integers (`uint8`, `uint16`, `uint32`, `uint64`), `int128`, long `decimal(p, s)`
-     *   (`p > 18`), and `uuid` have non-INT8..64 physical types in DuckDB and fall through to
-     *   `DefaultCast(..., VARCHAR)` before hashing UTF-8 bytes; [ducklakeType] distinguishes widened
-     *   unsigned columns (`uint8 -> SMALLINT`, `uint16 -> INTEGER`, `uint32 -> BIGINT`,
-     *   `uint64 -> DECIMAL(20,0)`) from signed columns.
+     * - Unsigned integers (`uint8`, `uint16`, `uint32`, `uint64`, `uint128`), `int128`, long
+     *   `decimal(p, s)` (`p > 18`), and `uuid` have non-INT8..64 physical types in DuckDB and fall
+     *   through to `DefaultCast(..., VARCHAR)` before hashing UTF-8 bytes; [ducklakeType]
+     *   distinguishes widened unsigned columns (`uint8 -> SMALLINT`, `uint16 -> INTEGER`,
+     *   `uint32 -> BIGINT`, `uint64 -> DECIMAL(20,0)`, `uint128 -> VARCHAR`) from signed/text
+     *   columns and canonicalizes/range-checks `uint128` text before hashing.
      * - `varchar` / `json` hash UTF-8 bytes; `blob` hashes raw bytes.
      *
      * FLOAT / DOUBLE / BOOLEAN are intentionally unsupported, matching Iceberg's spec.
@@ -366,7 +367,24 @@ object DucklakePartitionComputer {
             val value = type.getObject(block, position) as Int128
             hashUtf8(value.toBigInteger().toString())
         }
+        "uint128" -> {
+            require(type is VarcharType) { "Expected VARCHAR for DuckLake uint128 column, got $type" }
+            hashUtf8(canonicalizeUint128(type.getSlice(block, position).toStringUtf8()))
+        }
         else -> null
+    }
+
+    private fun canonicalizeUint128(raw: String): String {
+        if (raw.isEmpty() || !raw.all { it in '0'..'9' }) {
+            throw unsignedOutOfRange(raw, "uint128", UINT128_MAX_LITERAL)
+        }
+        val firstNonZero = raw.indexOfFirst { it != '0' }
+        val canonical = if (firstNonZero < 0) "0" else raw.substring(firstNonZero)
+        if (canonical.length > UINT128_MAX_LITERAL.length
+                || (canonical.length == UINT128_MAX_LITERAL.length && canonical > UINT128_MAX_LITERAL)) {
+            throw unsignedOutOfRange(raw, "uint128", UINT128_MAX_LITERAL)
+        }
+        return canonical
     }
 
     private fun unsignedOutOfRange(value: Any, ducklakeType: String, maxLiteral: String): TrinoException =
@@ -480,4 +498,5 @@ object DucklakePartitionComputer {
     private const val UINT16_MAX = (1L shl 16) - 1
     private const val UINT32_MAX = (1L shl 32) - 1
     private const val UINT64_MAX_LITERAL = "18446744073709551615"
+    private const val UINT128_MAX_LITERAL = "340282366920938463463374607431768211455"
 }

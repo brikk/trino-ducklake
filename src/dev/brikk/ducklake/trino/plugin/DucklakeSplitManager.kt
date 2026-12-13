@@ -299,11 +299,15 @@ class DucklakeSplitManager private constructor(
         else
             emptyMap()
 
+        val activeColumnIds: Set<Long>? =
+                if (partitionNameMapsByMappingId.values.any { it.isNotEmpty() }) storedColumnsProvider().keys else null
+
         val groupedFiles: Map<Long, List<DucklakeDataFile>> = prunedFiles.groupBy { it.dataFileId }
         return groupedFiles.values
                 .map { group ->
                     createMergedSplit(group, tableDataPath, fileStatisticsDomain, activeSpec, partitionValuesByFile,
-                            nameMapsByMappingId, partitionNameMapsByMappingId, inlinedDeletesByFileId, tableHandle.snapshotId)
+                            nameMapsByMappingId, partitionNameMapsByMappingId, inlinedDeletesByFileId,
+                            tableHandle.snapshotId, activeColumnIds)
                 }
     }
 
@@ -497,7 +501,8 @@ class DucklakeSplitManager private constructor(
             nameMapsByMappingId: Map<Long, Map<Long, String>>,
             partitionNameMapsByMappingId: Map<Long, Map<Long, String>>,
             inlinedDeletesByFileId: Map<Long, Set<Long>>,
-            snapshotId: Long): DucklakeSplit {
+            snapshotId: Long,
+            activeColumnIds: Set<Long>?): DucklakeSplit {
         val primary: DucklakeDataFile = dataFileGroup.first()
         val dataFilePath: String = pathResolver.resolveFilePath(primary.path, primary.pathIsRelative, tableDataPath)
 
@@ -530,7 +535,8 @@ class DucklakeSplitManager private constructor(
                 dataFilePath,
                 activePartitionSpec,
                 partitionValuesByFile,
-                partitionNameMapsByMappingId)
+                partitionNameMapsByMappingId,
+                activeColumnIds)
 
         val hasNameMap: Boolean = primary.mappingId != null
         val fieldIdToParquetSourceName: Map<Long, String> = primary.mappingId
@@ -538,7 +544,7 @@ class DucklakeSplitManager private constructor(
                 ?: mapOf()
         val hivePartitionColumnIds: Set<Long> = primary.mappingId
                 ?.let { mid -> partitionNameMapsByMappingId[mid]?.keys }
-                ?.toSet()
+                ?.let { ids -> if (activeColumnIds == null) ids.toSet() else ids.filterTo(linkedSetOf()) { it in activeColumnIds } }
                 ?: emptySet()
 
         @Suppress("UNCHECKED_CAST")
@@ -597,13 +603,15 @@ class DucklakeSplitManager private constructor(
             dataFilePath: String,
             activePartitionSpec: Optional<DucklakePartitionSpec>,
             partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>>,
-            partitionNameMapsByMappingId: Map<Long, Map<Long, String>>): Map<Long, String?> =
+            partitionNameMapsByMappingId: Map<Long, Map<Long, String>>,
+            activeColumnIds: Set<Long>? = null): Map<Long, String?> =
         DucklakePartitionPruner.resolvePartitionValuesByColumnId(
                 primary,
                 dataFilePath,
                 activePartitionSpec,
                 partitionValuesByFile,
-                partitionNameMapsByMappingId)
+                partitionNameMapsByMappingId,
+                activeColumnIds)
 
     companion object {
         private val log: Logger = Logger.get(DucklakeSplitManager::class.java)

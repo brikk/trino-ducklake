@@ -105,12 +105,18 @@ internal sealed class DucklakeReadStrategy {
         override fun missingColumnBlock(column: DucklakeColumnHandle, split: DucklakeSplit): Block
         {
             // Explicit partition values (including SQL NULL) override initialDefault; initialDefault
-            // only applies when the partition value is truly absent from the split.
+            // only applies when the partition value is truly absent from the split. An authoritative
+            // Hive-mapped column whose path lookup failed must fail loudly, never fall back.
             if (column.columnId in split.partitionValuesByColumnId) {
                 val storedValue: String = split.partitionValuesByColumnId[column.columnId]
                         ?: return column.columnType.createNullBlock()
                 val nativeValue = DucklakeReadSupport.parseProjectedValue(column, storedValue, "partition value")
                 return writeNativeValue(column.columnType, nativeValue)
+            }
+            if (split.isHivePartitionColumn(column.columnId)) {
+                throw TrinoException(
+                        GENERIC_INTERNAL_ERROR,
+                        "Failed to resolve Hive partition column '${column.columnName}' from file path '${split.dataFilePath}'")
             }
             val initialDefault: String = column.initialDefault
                     ?: return column.columnType.createNullBlock()
@@ -185,6 +191,11 @@ internal sealed class DucklakeReadStrategy {
                 val stored = split.partitionValuesByColumnId[column.columnId]
                         ?: return column.columnType.createNullBlock()
                 return writeNativeValue(column.columnType, DucklakeReadSupport.parseProjectedValue(column, stored, "partition value"))
+            }
+            if (split.isHivePartitionColumn(column.columnId)) {
+                throw TrinoException(
+                        GENERIC_INTERNAL_ERROR,
+                        "Failed to resolve Hive partition column '${column.columnName}' from file path '${split.dataFilePath}'")
             }
             if (column.initialDefault != null) {
                 throw TrinoException(NOT_SUPPORTED,

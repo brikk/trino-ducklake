@@ -266,4 +266,139 @@ internal class TestDucklakeHivePartitionCodec {
             ),
         )
     }
+
+    @Test
+    fun decodeRecognizesAsciiHexOnlyAndRejectsInvalidUtf8Strictly() {
+        // Fullwidth digits/hex letters are NOT ASCII hex and must be preserved literally (matching DuckDB).
+        assertThat(DucklakeHivePartitionCodec.decode("%４１")).isEqualTo("%４１")
+        assertThat(DucklakeHivePartitionCodec.decode("%Ａ１")).isEqualTo("%Ａ１")
+        assertThat(DucklakeHivePartitionCodec.decode("a%４１b")).isEqualTo("a%４１b")
+        assertThat(DucklakeHivePartitionCodec.decode("%４１%20%41")).isEqualTo("%４１ A")
+
+        // Valid multibyte UTF-8 percent-escapes continue to decode cleanly.
+        assertThat(DucklakeHivePartitionCodec.decode("%C3%A9")).isEqualTo("é")
+        assertThat(DucklakeHivePartitionCodec.decode("%E2%82%AC")).isEqualTo("€")
+        assertThat(DucklakeHivePartitionCodec.decode("%F0%9F%8C%8D")).isEqualTo("🌍")
+        assertThat(DucklakeHivePartitionCodec.decode("🌍%20%C3%A9")).isEqualTo("🌍 é")
+
+        // Invalid UTF-8 sequences must fail loudly (never silently decode to U+FFFD).
+        val invalidUtf8 = listOf(
+            "%FF",            // invalid lead byte
+            "%C0%AF",         // overlong '/'
+            "%ED%A0%80",      // UTF-16 high surrogate U+D800
+            "%ED%BF%BF",      // UTF-16 low surrogate U+DFFF
+            "%C3",            // truncated 2-byte sequence
+            "%E2%82",         // truncated 3-byte sequence
+            "%80",            // stray continuation byte
+            "%F4%90%80%80",   // code point > U+10FFFF
+        )
+        for (bad in invalidUtf8) {
+            org.assertj.core.api.Assertions.assertThatThrownBy { DucklakeHivePartitionCodec.decode(bad) }
+                .`as`("decode must reject invalid UTF-8 %s", bad)
+                .isInstanceOf(IllegalArgumentException::class.java)
+        }
+
+        // Unrelated invalid UTF-8 directory segments must not break lookup of valid mapped columns,
+        // while outermost invalid UTF-8 on the mapped column must never decode to U+FFFD.
+        val unrelatedBad = DucklakeHivePartitionCodec.parsePath("/other=%FF/%FF=val/p=valid/p=%FF/f.parquet")
+        val validMatch = unrelatedBad.lookup("p") as DucklakeHivePartitionCodec.LookupResult.Matched
+        assertThat(validMatch.entry.value).isEqualTo("valid")
+
+        assertThat(
+            DucklakeSplitManager.parseHivePartitionColumnValues("/p=%FF/p=valid/f.parquet", mapOf(1L to "p")),
+        ).isEmpty()
+        val badEntry = (DucklakeHivePartitionCodec.parsePath("/p=%FF/p=valid/f.parquet").lookup("p")
+            as DucklakeHivePartitionCodec.LookupResult.Matched).entry
+        assertThat(badEntry.valueDecodeError).isNotNull()
+        org.assertj.core.api.Assertions.assertThatThrownBy { badEntry.requireDecodedValue() }
+            .isInstanceOf(IllegalArgumentException::class.java)
+    }
+
+    @Test
+    fun authoritativeHiveMappedFieldsFailLoudlyWithoutCatalogOrDefaultFallback() {
+        val config = DucklakeConfig()
+        val spec = dev.brikk.ducklake.catalog.DucklakePartitionSpec(
+            50L,
+            1L,
+            listOf(
+                dev.brikk.ducklake.catalog.DucklakePartitionField(0, 10L, dev.brikk.ducklake.catalog.DucklakePartitionTransform.IDENTITY),
+                dev.brikk.ducklake.catalog.DucklakePartitionField(1, 30L, dev.brikk.ducklake.catalog.DucklakePartitionTransform.IDENTITY),
+            ),
+        )
+        fun fileAt(path: String, mappingId: Long? = 99L) = dev.brikk.ducklake.catalog.DucklakeDataFile(
+            dataFileId = 7L,
+            tableId = 1L,
+            beginSnapshot = 2L,
+            endSnapshot = null,
+            fileOrder = 0L,
+            path = path,
+            pathIsRelative = false,
+            fileFormat = "parquet",
+            recordCount = 1L,
+            fileSizeBytes = 100L,
+            footerSize = 0L,
+            rowIdStart = 0L,
+            partitionId = 50L,
+            deleteFilePath = null,
+            deleteFilePathIsRelative = null,
+            deleteFileFooterSize = null,
+            deleteFileFormat = null,
+            mappingId = mappingId,
+            partialMax = null,
+            deleteFilePartialMax = null,
+        )
+        val catalogValues = mapOf(
+            7L to listOf(
+                dev.brikk.ducklake.catalog.DucklakeFilePartitionValue(7L, 0, "a=b"),
+                dev.brikk.ducklake.catalog.DucklakeFilePartitionValue(7L, 1, "non_hive_catalog"),
+            ),
+        )
+        val hiveNameMaps = mapOf(99L to mapOf(10L to "p"))
+
+        // Malformed-only, missing, ambiguous, and invalid-UTF-8 Hive-mapped fields must all fail loudly.
+        for ((path, maps) in listOf(
+            "file:///warehouse/p=a=b/legacy.parquet" to hiveNameMaps,
+            "file:///warehouse/other=1/legacy.parquet" to hiveNameMaps,
+            "file:///warehouse/%72egion=v1/%72%65gion=v2/legacy.parquet" to mapOf(99L to mapOf(10L to "region")),
+            "file:///warehouse/p=%FF/legacy.parquet" to hiveNameMaps,
+        )) {
+            org.assertj.core.api.Assertions.assertThatThrownBy {
+                DucklakePartitionPruner.resolvePartitionValuesByColumnId(
+                    fileAt(path), path, java.util.Optional.of(spec), catalogValues, maps,
+                )
+            }.`as`("path %s must fail loudly", path)
+                .isInstanceOf(io.trino.spi.TrinoException::class.java)
+        }
+
+        // Non-Hive control: catalog partition values still resolve cleanly when column is not Hive-mapped.
+        val nonHiveResolved = DucklakePartitionPruner.resolvePartitionValuesByColumnId(
+            fileAt("file:///warehouse/p=a=b/native.parquet", mappingId = null),
+            "file:///warehouse/p=a=b/native.parquet",
+            java.util.Optional.of(spec),
+            catalogValues,
+            emptyMap(),
+        )
+        assertThat(nonHiveResolved).containsEntry(10L, "a=b")
+        assertThat(nonHiveResolved).containsEntry(30L, "non_hive_catalog")
+
+        // Worker-side defensive guard: unresolved Hive-mapped column must NEVER fall back to initialDefault/NULL.
+        val unresolvedHiveSplit = testingDucklakeSplit(
+            "file:///warehouse/p=a=b/legacy.parquet", emptyList(), 0L, 1L, 10L, "parquet",
+            io.trino.spi.predicate.TupleDomain.all(),
+            partitionValuesByColumnId = emptyMap(),
+            fieldIdToParquetSourceName = emptyMap(),
+            hasNameMap = true,
+            hivePartitionColumnIds = setOf(10L),
+        )
+        val hiveColWithDefault = DucklakeColumnHandle(10L, "p", io.trino.spi.type.VarcharType.VARCHAR, true, "initial_fallback")
+        val nonHiveColWithDefault = DucklakeColumnHandle(50L, "extra", io.trino.spi.type.VarcharType.VARCHAR, true, "initial_fallback")
+        org.assertj.core.api.Assertions.assertThatThrownBy {
+            DucklakeReadStrategy.Format10.missingColumnBlock(hiveColWithDefault, unresolvedHiveSplit)
+        }.isInstanceOf(io.trino.spi.TrinoException::class.java)
+        org.assertj.core.api.Assertions.assertThatThrownBy {
+            DucklakeReadStrategy.Final11(DucklakeReadWorkLimits(config)).missingColumnBlock(hiveColWithDefault, unresolvedHiveSplit)
+        }.isInstanceOf(io.trino.spi.TrinoException::class.java)
+        val nonHiveBlock = DucklakeReadStrategy.Format10.missingColumnBlock(nonHiveColWithDefault, unresolvedHiveSplit)
+        assertThat(io.trino.spi.type.VarcharType.VARCHAR.getSlice(nonHiveBlock, 0).toStringUtf8()).isEqualTo("initial_fallback")
+    }
 }

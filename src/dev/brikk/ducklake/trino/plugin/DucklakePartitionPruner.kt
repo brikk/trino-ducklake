@@ -19,6 +19,8 @@ import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 import io.airlift.log.Logger
+import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
+import io.trino.spi.TrinoException
 import io.trino.spi.predicate.Domain
 import io.trino.spi.predicate.TupleDomain
 import io.trino.spi.type.TimestampType
@@ -226,7 +228,7 @@ internal class DucklakePartitionPruner(
         val matched = parsedPath.lookupMapped(hiveSourceName, allMappedSourceNames) as? DucklakeHivePartitionCodec.LookupResult.Matched
                 ?: return false
         val hiveEntry = matched.entry
-        if (!hivePathAgreesWithCatalog(column.columnType, hiveEntry, catalogValue)) {
+        if (hiveEntry.valueDecodeError != null || !hivePathAgreesWithCatalog(column.columnType, hiveEntry, catalogValue)) {
             return false
         }
         val decodedValue = hiveEntry.value ?: return !domain.isNullAllowed
@@ -318,21 +320,70 @@ internal class DucklakePartitionPruner(
                 dataFilePath: String,
                 activePartitionSpec: Optional<DucklakePartitionSpec>,
                 partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>>,
-                partitionNameMapsByMappingId: Map<Long, Map<Long, String>>): Map<Long, String?> {
+                partitionNameMapsByMappingId: Map<Long, Map<Long, String>>,
+                activeColumnIds: Set<Long>? = null): Map<Long, String?> {
             val identityPartitionValues: Map<Long, String?> = buildIdentityPartitionValues(
                     primary.dataFileId,
                     primary.partitionId,
                     activePartitionSpec,
                     partitionValuesByFile)
-            val hivePartitionValues: Map<Long, String?> = primary.mappingId
+            val allHiveKeys: Map<Long, String> = primary.mappingId
                     ?.let { mid -> partitionNameMapsByMappingId[mid] }
-                    ?.let { partitionKeysByColumnId -> parseHivePartitionColumnValues(dataFilePath, partitionKeysByColumnId) }
                     ?: mapOf()
-            return when {
-                hivePartitionValues.isEmpty() -> identityPartitionValues
-                identityPartitionValues.isEmpty() -> hivePartitionValues
-                else -> identityPartitionValues + hivePartitionValues
+            if (allHiveKeys.isEmpty()) {
+                return identityPartitionValues
             }
+            // Catalog identity fallback applies ONLY to non-Hive columns. Every authoritative
+            // Hive-mapped (`is_partition = true`) column must resolve from the file path — never
+            // silently falling back to legacy raw catalog text, initialDefault, or NULL.
+            val nonHiveIdentityValues: Map<Long, String?> =
+                    identityPartitionValues.filterKeys { it !in allHiveKeys }
+            val requiredHiveKeys: Map<Long, String> =
+                    if (activeColumnIds == null) allHiveKeys else allHiveKeys.filterKeys { it in activeColumnIds }
+            val hivePartitionValues: Map<Long, String?> =
+                    resolveRequiredHivePartitionValues(dataFilePath, requiredHiveKeys, allHiveKeys.values)
+            return when {
+                hivePartitionValues.isEmpty() -> nonHiveIdentityValues
+                nonHiveIdentityValues.isEmpty() -> hivePartitionValues
+                else -> nonHiveIdentityValues + hivePartitionValues
+            }
+        }
+
+        /**
+         * Strictly resolve every authoritative Hive-mapped column in [partitionKeysByColumnId]
+         * from [dataFilePath]. Fails loudly with [TrinoException] when any mapped key is missing,
+         * malformed, ambiguous, or contains invalid UTF-8 percent-encoding (matching DuckLake).
+         */
+        fun resolveRequiredHivePartitionValues(
+                dataFilePath: String,
+                partitionKeysByColumnId: Map<Long, String>,
+                allMappedSourceNames: Collection<String> = partitionKeysByColumnId.values): Map<Long, String?> {
+            if (partitionKeysByColumnId.isEmpty()) {
+                return mapOf()
+            }
+            val parsedPath: DucklakeHivePartitionCodec.ParsedHivePath =
+                    DucklakeHivePartitionCodec.parsePath(dataFilePath)
+            val claimedRawKeys = parsedPath.claimedRawKeys(allMappedSourceNames)
+            val out: MutableMap<Long, String?> = linkedMapOf()
+            for ((columnId, sourceName) in partitionKeysByColumnId) {
+                val result = parsedPath.lookup(sourceName, claimedRawKeys)
+                val errorMessage: String? = when (result) {
+                    is DucklakeHivePartitionCodec.LookupResult.Matched -> result.entry.valueDecodeError?.let {
+                        "Invalid Hive partition value for key '$sourceName' (column_id $columnId) in file '$dataFilePath': $it"
+                    }
+                    is DucklakeHivePartitionCodec.LookupResult.Ambiguous ->
+                        "Ambiguous Hive partition keys ${result.rawKeys} for mapped key '$sourceName' " +
+                                "(column_id $columnId) in file '$dataFilePath'"
+                    DucklakeHivePartitionCodec.LookupResult.NotFound ->
+                        "Failed to resolve Hive partition key '$sourceName' (column_id $columnId) " +
+                                "from file path '$dataFilePath'"
+                }
+                if (errorMessage != null) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR, errorMessage)
+                }
+                out[columnId] = (result as DucklakeHivePartitionCodec.LookupResult.Matched).entry.value
+            }
+            return out
         }
 
         /**
@@ -346,6 +397,9 @@ internal class DucklakePartitionPruner(
                 columnType: Type,
                 hiveEntry: DucklakeHivePartitionCodec.HivePartitionEntry,
                 catalogValue: String?): Boolean {
+            if (hiveEntry.valueDecodeError != null) {
+                return false
+            }
             if (catalogValue == hiveEntry.value || catalogValue == hiveEntry.rawValue) {
                 return true
             }
@@ -373,8 +427,8 @@ internal class DucklakePartitionPruner(
          * partition column's catalog `column_id` to its path key (the name-map `source_name`
          * recorded at add_files time — rename-safe because it is keyed by `column_id`).
          * Returns `column_id → decoded value`: `__HIVE_DEFAULT_PARTITION__` maps to explicit
-         * `null` (so `initialDefault` never replaces it), empty `key=` maps to `""`, and a key
-         * absent from the path is omitted.
+         * `null` (so `initialDefault` never replaces it), empty `key=` maps to `""`, and keys that
+         * are absent, malformed, ambiguous, or invalid UTF-8 are omitted.
          */
         fun parseHivePartitionColumnValues(
                 dataFilePath: String,
@@ -391,8 +445,9 @@ internal class DucklakePartitionPruner(
             val out: MutableMap<Long, String?> = linkedMapOf()
             for ((columnId, sourceName) in partitionKeysByColumnId) {
                 val matched = parsedPath.lookup(sourceName, claimedRawKeys) as? DucklakeHivePartitionCodec.LookupResult.Matched
-                        ?: continue
-                out[columnId] = matched.entry.value
+                if (matched != null && matched.entry.valueDecodeError == null) {
+                    out[columnId] = matched.entry.value
+                }
             }
             return out
         }

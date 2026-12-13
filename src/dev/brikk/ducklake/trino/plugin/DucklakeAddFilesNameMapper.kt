@@ -178,7 +178,12 @@ internal class DucklakeAddFilesNameMapper(
                             "Type \"%s\" is not supported for hive partitioning (column \"%s\")",
                             targetType.displayName, column.columnName))
                 }
-                val hiveValue: String? = hiveEntry.value
+                val hiveValue: String? = try {
+                    hiveEntry.requireDecodedValue()
+                }
+                catch (e: IllegalArgumentException) {
+                    throw invalidHivePartitionValue(column, targetType, hiveEntry.rawValue, e)
+                }
                 if (hiveValue != null) {
                     validateHivePartitionValue(column, targetType, hiveValue)
                 }

@@ -16,9 +16,11 @@ package dev.brikk.ducklake.trino.plugin
 import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
 import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import java.nio.file.Files
 import java.nio.file.Path
+import java.sql.DriverManager
 import java.sql.SQLException
 
 /**
@@ -230,6 +232,214 @@ class TestDucklakeHiveMalformedAndFloatCrossEngine : AbstractDucklakeCrossEngine
             }
             finally {
                 tryDropTable(duckValidTable)
+            }
+        }
+    }
+
+    @Test
+    fun legacyMalformedOnlyHiveUpgradeFailsLoudlyWhileNonHiveFallbackSucceeds() {
+        val baseDir = getIsolatedCatalog().dataDir.parent.resolve("rv16_legacy_malformed_upgrade")
+        val validSeed = writeParquet(
+            baseDir.resolve("seed").resolve("p=seed_ok").resolve("seed.parquet"),
+            "SELECT 1 AS id",
+        )
+        val malformedOnly = writeParquet(
+            baseDir.resolve("legacy_malformed").resolve("p=a=b").resolve("legacy.parquet"),
+            "SELECT 1 AS id",
+        )
+
+        val legacyName = "rv16_legacy_malformed_only"
+        val legacyTable = "test_schema.$legacyName"
+        computeActual("CREATE TABLE $legacyTable (p VARCHAR, id INTEGER) WITH (partitioned_by = ARRAY['p'])")
+        try {
+            addHiveFiles(legacyName, listOf(validSeed))
+            // Simulate pre-RV-16 legacy import: Hive is_partition mapping for 'p', raw catalog
+            // partition_value = 'a=b', and data-file path containing ONLY malformed p=a=b.
+            rewriteSingleFilePathAndPartitionValue(legacyName, malformedOnly.toAbsolutePath().toString(), "a=b")
+
+            // Both DuckDB and Trino MUST fail loudly (never project 'a=b' from catalog or default/NULL).
+            assertThatThrownBy {
+                queryDuckdb("SELECT id, p FROM ducklake_db.$legacyTable") { it.getInt(1) to it.getString(2) }
+            }.isInstanceOf(SQLException::class.java)
+            assertThatThrownBy { computeActual("SELECT id, p FROM $legacyTable") }
+                .hasMessageContaining("Hive partition")
+            assertThatThrownBy { computeActual("SELECT p FROM $legacyTable") }
+                .hasMessageContaining("Hive partition")
+            assertThatThrownBy { computeActual("SELECT id FROM $legacyTable WHERE p = 'a=b'") }
+                .hasMessageContaining("Hive partition")
+        }
+        finally {
+            tryDropTable(legacyTable)
+        }
+
+        // Control: non-Hive natively partitioned file with value 'a=b' plus an evolved column
+        // with initialDefault continues to use catalog partition values and initialDefault cleanly.
+        val controlName = "rv16_non_hive_fallback_ctrl"
+        val controlTable = "test_schema.$controlName"
+        computeActual("CREATE TABLE $controlTable (p VARCHAR, id INTEGER) WITH (partitioned_by = ARRAY['p'])")
+        try {
+            computeActual("INSERT INTO $controlTable VALUES ('a=b', 10)")
+            createDuckdbConnection().use { duckdb ->
+                duckdb.createStatement().use { stmt ->
+                    stmt.execute("ALTER TABLE ducklake_db.$controlTable ADD COLUMN extra VARCHAR DEFAULT 'non_hive_default'")
+                }
+            }
+            val trinoRows = computeActual("SELECT id, p, extra FROM $controlTable")
+                .materializedRows.map { Triple(it.getField(0) as Int, it.getField(1) as String?, it.getField(2) as String?) }
+            val duckRows = queryDuckdb("SELECT id, p, extra FROM ducklake_db.$controlTable") { rs ->
+                Triple(rs.getInt(1), rs.getString(2), rs.getString(3))
+            }
+            assertThat(trinoRows).containsExactly(Triple(10, "a=b", "non_hive_default"))
+            assertThat(duckRows).containsExactlyElementsOf(trinoRows)
+            assertThat(computeActual("SELECT id FROM $controlTable WHERE p = 'a=b'").onlyColumnAsSet).containsExactly(10)
+        }
+        finally {
+            tryDropTable(controlTable)
+        }
+    }
+
+    @Test
+    fun percentDecodingEnforcesAsciiHexAndStrictUtf8InBothEngines() {
+        val baseDir = getIsolatedCatalog().dataDir.parent.resolve("rv16_strict_pct_utf8")
+        val validCases = listOf(
+            1 to ("%４１" to "%４１"),
+            2 to ("%Ａ１" to "%Ａ１"),
+            3 to ("a%４１b" to "a%４１b"),
+            4 to ("%C3%A9" to "é"),
+            5 to ("%F0%9F%8C%8D" to "🌍"),
+            6 to ("%41" to "A"),
+            7 to ("🌍%20%C3%A9" to "🌍 é"),
+        )
+        val validFiles = validCases.map { (id, pair) ->
+            writeParquet(
+                baseDir.resolve("ok_$id").resolve("p=${pair.first}").resolve("ok.parquet"),
+                "SELECT $id AS id",
+            )
+        }
+        val expectedRows = validCases.map { (id, pair) -> id to pair.second }
+
+        // 1. Fullwidth literal parity and valid multibyte escapes: same files in Trino AND DuckDB.
+        val trinoParityName = "rv16_pct_parity_trino"
+        val trinoParityTable = "test_schema.$trinoParityName"
+        computeActual("CREATE TABLE $trinoParityTable (p VARCHAR, id INTEGER) WITH (partitioned_by = ARRAY['p'])")
+        try {
+            addHiveFiles(trinoParityName, validFiles)
+            assertPercentParityRows(trinoParityTable, expectedRows)
+        }
+        finally {
+            tryDropTable(trinoParityTable)
+        }
+
+        val duckParityName = "rv16_pct_parity_duckdb"
+        val duckParityTable = "test_schema.$duckParityName"
+        computeActual("CREATE TABLE $duckParityTable (p VARCHAR, id INTEGER) WITH (partitioned_by = ARRAY['p'])")
+        try {
+            addDuckdbHiveFiles(duckParityName, validFiles)
+            assertPercentParityRows(duckParityTable, expectedRows)
+        }
+        finally {
+            tryDropTable(duckParityTable)
+        }
+
+        // 2. Invalid UTF-8 percent-escapes (%FF, overlong, surrogate, truncated): refused by DuckDB AND
+        //    refused by Trino add_files BEFORE commit (0 files added).
+        val invalidUtf8Segments = listOf("%FF", "%C0%AF", "%ED%A0%80", "%C3", "%80")
+        val rejectName = "rv16_pct_invalid_utf8_reject"
+        val rejectTable = "test_schema.$rejectName"
+        computeActual("CREATE TABLE $rejectTable (p VARCHAR, id INTEGER) WITH (partitioned_by = ARRAY['p'])")
+        try {
+            for ((idx, bad) in invalidUtf8Segments.withIndex()) {
+                val badFile = writeParquet(
+                    baseDir.resolve("bad_utf8_$idx").resolve("p=$bad").resolve("bad.parquet"),
+                    "SELECT $idx AS id",
+                )
+                // Confirm actual DuckDB rejects the same file.
+                assertThatThrownBy {
+                    queryDuckdb(
+                        "SELECT p FROM read_parquet('${badFile.toAbsolutePath()}', hive_partitioning=true, hive_types={'p': 'VARCHAR'})",
+                    ) { it.getString(1) }
+                }.isInstanceOf(SQLException::class.java)
+
+                // Confirm Trino add_files rejects before commit.
+                assertTrinoExceptionThrownBy {
+                    addHiveFiles(rejectName, listOf(badFile))
+                }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                    .hasMessageContaining("Invalid hive partition value")
+            }
+            assertThat(computeScalar("SELECT count(*) FROM \"$rejectName\$files\"")).isEqualTo(0L)
+        }
+        finally {
+            tryDropTable(rejectTable)
+        }
+
+        // 3. Legacy scan failure: pre-existing catalog row pointing to p=%FF with Hive mapping must
+        //    fail loudly in both Trino and DuckDB (never substitute U+FFFD or catalog raw '%FF').
+        val legacyUtf8Name = "rv16_legacy_invalid_utf8"
+        val legacyUtf8Table = "test_schema.$legacyUtf8Name"
+        val seedFile = writeParquet(
+            baseDir.resolve("legacy_seed").resolve("p=ok").resolve("seed.parquet"),
+            "SELECT 99 AS id",
+        )
+        val legacyBadFile = writeParquet(
+            baseDir.resolve("legacy_bad_utf8").resolve("p=%FF").resolve("legacy_bad.parquet"),
+            "SELECT 99 AS id",
+        )
+        computeActual("CREATE TABLE $legacyUtf8Table (p VARCHAR, id INTEGER) WITH (partitioned_by = ARRAY['p'])")
+        try {
+            addHiveFiles(legacyUtf8Name, listOf(seedFile))
+            rewriteSingleFilePathAndPartitionValue(legacyUtf8Name, legacyBadFile.toAbsolutePath().toString(), "%FF")
+
+            assertThatThrownBy {
+                queryDuckdb("SELECT id, p FROM ducklake_db.$legacyUtf8Table") { it.getInt(1) to it.getString(2) }
+            }.isInstanceOf(SQLException::class.java)
+            assertThatThrownBy { computeActual("SELECT id, p FROM $legacyUtf8Table") }
+                .hasMessageContaining("Invalid UTF-8")
+            assertThatThrownBy { computeActual("SELECT id FROM $legacyUtf8Table WHERE p = '%FF'") }
+                .hasMessageContaining("Invalid UTF-8")
+        }
+        finally {
+            tryDropTable(legacyUtf8Table)
+        }
+    }
+
+    private fun assertPercentParityRows(table: String, expectedRows: List<Pair<Int, String>>) {
+        val trinoRows = computeActual("SELECT id, p FROM $table ORDER BY id")
+            .materializedRows.map { (it.getField(0) as Int) to (it.getField(1) as String) }
+        val duckRows = queryDuckdb("SELECT id, p FROM ducklake_db.$table ORDER BY id") { rs ->
+            rs.getInt(1) to rs.getString(2)
+        }
+        assertThat(trinoRows).containsExactlyElementsOf(expectedRows)
+        assertThat(duckRows).containsExactlyElementsOf(expectedRows)
+
+        assertThat(computeActual("SELECT id FROM $table WHERE p = '%４１'").onlyColumnAsSet).containsExactly(1)
+        assertThat(computeActual("SELECT id FROM $table WHERE p = 'A'").onlyColumnAsSet).containsExactly(6)
+        assertThat(computeActual("SELECT id FROM $table WHERE p = '🌍'").onlyColumnAsSet).containsExactly(5)
+        assertThat(queryDuckdb("SELECT id FROM ducklake_db.$table WHERE p = '%４１'") { it.getInt(1) })
+            .containsExactly(1)
+    }
+
+    private fun rewriteSingleFilePathAndPartitionValue(tableName: String, newPath: String, newPartitionValue: String?) {
+        val isolated = getIsolatedCatalog()
+        DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { conn ->
+            conn.prepareStatement(
+                "UPDATE ducklake_data_file SET path = ?, path_is_relative = false " +
+                    "WHERE end_snapshot IS NULL AND table_id = (" +
+                    "SELECT table_id FROM ducklake_table WHERE table_name = ? AND end_snapshot IS NULL)",
+            ).use { stmt ->
+                stmt.setString(1, newPath)
+                stmt.setString(2, tableName)
+                assertThat(stmt.executeUpdate()).isEqualTo(1)
+            }
+            conn.prepareStatement(
+                "UPDATE ducklake_file_partition_value SET partition_value = ? " +
+                    "WHERE partition_key_index = 0 AND data_file_id = (" +
+                    "SELECT df.data_file_id FROM ducklake_data_file df " +
+                    "JOIN ducklake_table t ON t.table_id = df.table_id " +
+                    "WHERE t.table_name = ? AND t.end_snapshot IS NULL AND df.end_snapshot IS NULL)",
+            ).use { stmt ->
+                stmt.setString(1, newPartitionValue)
+                stmt.setString(2, tableName)
+                assertThat(stmt.executeUpdate()).isEqualTo(1)
             }
         }
     }

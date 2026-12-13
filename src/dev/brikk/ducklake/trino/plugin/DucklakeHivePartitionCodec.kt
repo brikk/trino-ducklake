@@ -1,6 +1,9 @@
 package dev.brikk.ducklake.trino.plugin
 
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.util.Locale
 
 /**
@@ -35,16 +38,28 @@ internal object DucklakeHivePartitionCodec {
      * One parsed Hive `key=value` directory segment in path order (outermost to innermost).
      * [rawKey] preserves the exact on-disk segment key (needed by DuckDB's
      * `ducklake_name_mapping.source_name`, which does not URL-decode keys when matching Hive
-     * paths), [key] is the URL-decoded logical column name, [rawValue] is the raw on-disk segment
-     * value (for legacy pre-RV-16 catalog row matching), and [value] is the URL-decoded value
-     * (`null` for [HIVE_DEFAULT_PARTITION], `""` for `key=`).
+     * paths), [key] is the strictly URL-decoded logical column name (`null` when [rawKey] contains
+     * invalid UTF-8 percent-escapes), [rawValue] is the raw on-disk segment value (for legacy
+     * pre-RV-16 catalog row matching), and [value] is the strictly URL-decoded value (`null` for
+     * [HIVE_DEFAULT_PARTITION], `""` for `key=`). When [rawValue] decodes to invalid UTF-8,
+     * [valueDecodeError] holds the failure message so callers matching this entry fail loudly via
+     * [requireDecodedValue] without breaking unrelated valid segments in the same path.
      */
     data class HivePartitionEntry(
             val rawKey: String,
-            val key: String,
+            val key: String?,
             val rawValue: String,
             val value: String?,
-    )
+            val valueDecodeError: String? = null,
+    ) {
+        /** Returns the strictly decoded [value], throwing [IllegalArgumentException] on invalid UTF-8. */
+        fun requireDecodedValue(): String? {
+            if (valueDecodeError != null) {
+                throw IllegalArgumentException(valueDecodeError)
+            }
+            return value
+        }
+    }
 
     /** Result of resolving a Hive key against [ParsedHivePath]. */
     sealed interface LookupResult {
@@ -91,7 +106,7 @@ internal object DucklakeHivePartitionCodec {
             }
             val targetLower = name.lowercase(Locale.ROOT)
             val decodedMatches = entries.filter { entry ->
-                entry.key.lowercase(Locale.ROOT) == targetLower &&
+                entry.key?.lowercase(Locale.ROOT) == targetLower &&
                         entry.rawKey !in claimedRawKeys
             }
             if (decodedMatches.isEmpty()) {
@@ -138,9 +153,12 @@ internal object DucklakeHivePartitionCodec {
     }
 
     /**
-     * Reverse [encode]: `%XX` byte escapes are decoded as UTF-8 (spaces are written `%20`,
-     * `=` as `%3D`, `/` as `%2F`, etc.). Unlike `java.net.URLDecoder`, a literal `+` is left
-     * as-is. Malformed/short escapes pass through verbatim.
+     * Reverse [encode]: `%XX` byte escapes using ASCII hex digits (`0-9`, `A-F`, `a-f` only —
+     * never fullwidth Unicode digits like `%４１`) are decoded strictly as UTF-8
+     * (`CodingErrorAction.REPORT`), matching DuckDB's `StringUtil::URLDecode(plus_to_space=false)`.
+     * Unlike `java.net.URLDecoder`, a literal `+` is left as-is, and short/non-ASCII-hex escapes
+     * (`%2`, `%zz`, `%４１`) pass through verbatim. Decoded bytes that are not valid UTF-8 (e.g.
+     * `%FF`, overlong `%C0%AF`, UTF-16 surrogates `%ED%A0%80`) throw [IllegalArgumentException].
      */
     fun decode(value: String): String {
         if (value.indexOf('%') < 0) {
@@ -151,8 +169,8 @@ internal object DucklakeHivePartitionCodec {
         var i = 0
         while (i < value.length) {
             if (value[i] == '%' && i + 2 < value.length) {
-                val hi: Int = Character.digit(value[i + 1], 16)
-                val lo: Int = Character.digit(value[i + 2], 16)
+                val hi: Int = asciiHexDigit(value[i + 1])
+                val lo: Int = asciiHexDigit(value[i + 2])
                 if (hi >= 0 && lo >= 0) {
                     if (literalStart < i) {
                         // Encode complete literal spans as UTF-8 so UTF-16 surrogate pairs
@@ -167,11 +185,40 @@ internal object DucklakeHivePartitionCodec {
             }
             i++
         }
+        if (literalStart == 0) {
+            return value
+        }
         if (literalStart < value.length) {
             bytes.write(value.substring(literalStart).toByteArray(Charsets.UTF_8))
         }
-        return String(bytes.toByteArray(), Charsets.UTF_8)
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        return try {
+            decoder.decode(ByteBuffer.wrap(bytes.toByteArray())).toString()
+        }
+        catch (e: CharacterCodingException) {
+            throw IllegalArgumentException(
+                "Invalid UTF-8 percent-encoding in Hive partition segment '$value'",
+                e,
+            )
+        }
     }
+
+    private fun asciiHexDigit(c: Char): Int = when (c) {
+        in '0'..'9' -> c.code - '0'.code
+        in 'A'..'F' -> c.code - 'A'.code + 10
+        in 'a'..'f' -> c.code - 'a'.code + 10
+        else -> -1
+    }
+
+    private fun decodeKeyOrNull(rawKey: String): String? =
+        try {
+            decode(rawKey)
+        }
+        catch (_: IllegalArgumentException) {
+            null
+        }
 
     /**
      * Parse Hive-style `key=value/` directory segments from [path] in path order (outermost to
@@ -180,8 +227,9 @@ internal object DucklakeHivePartitionCodec {
      * (`=val`) are skipped before precedence and raw-key claiming (matching DuckDB's
      * `HivePartitioning::Parse`), while percent-encoded `=` (`p=a%3Db`, `p%3D1=x`) remains valid.
      * Preserves all valid raw segments without collapsing distinct raw keys that decode to the
-     * same logical name. [HIVE_DEFAULT_PARTITION] decodes to SQL `null`, and empty `key=` segments
-     * are preserved as `""`.
+     * same logical name. [HIVE_DEFAULT_PARTITION] decodes to SQL `null`, empty `key=` segments are
+     * preserved as `""`, and invalid UTF-8 value escapes are recorded on the entry so only matched
+     * entries fail loudly.
      */
     fun parsePath(path: String): ParsedHivePath {
         val normalized = path.replace('\\', '/')
@@ -192,11 +240,18 @@ internal object DucklakeHivePartitionCodec {
             val eq = segment.indexOf('=')
             if (eq > 0 && segment.indexOf('=', eq + 1) < 0) {
                 val rawKey = segment.substring(0, eq)
-                val key = decode(rawKey)
-                if (key.isNotEmpty()) {
-                    val rawValue = segment.substring(eq + 1)
-                    val value = if (rawValue == HIVE_DEFAULT_PARTITION) null else decode(rawValue)
-                    out.add(HivePartitionEntry(rawKey, key, rawValue, value))
+                val key = decodeKeyOrNull(rawKey)
+                val rawValue = segment.substring(eq + 1)
+                if (rawValue == HIVE_DEFAULT_PARTITION) {
+                    out.add(HivePartitionEntry(rawKey, key, rawValue, null))
+                }
+                else {
+                    try {
+                        out.add(HivePartitionEntry(rawKey, key, rawValue, decode(rawValue)))
+                    }
+                    catch (e: IllegalArgumentException) {
+                        out.add(HivePartitionEntry(rawKey, key, rawValue, null, e.message ?: "Invalid UTF-8"))
+                    }
                 }
             }
         }

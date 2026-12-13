@@ -322,6 +322,11 @@ internal class DucklakeParquetPageSourceFactory(
             val columnIO: ColumnIO? = resolvedColumnIO[column]
 
             if (columnIO == null) {
+                if (split.isHivePartitionColumn(column.columnId) && column.columnId !in split.partitionValuesByColumnId) {
+                    throw TrinoException(
+                            GENERIC_INTERNAL_ERROR,
+                            "Failed to resolve Hive partition column '${column.columnName}' from file path '${split.dataFilePath}'")
+                }
                 // Missing column in file. Two cases:
                 //   (1) hive-style external file: parquet body omits the partition column,
                 //       but the catalog has a value for it via ducklake_file_partition_value.

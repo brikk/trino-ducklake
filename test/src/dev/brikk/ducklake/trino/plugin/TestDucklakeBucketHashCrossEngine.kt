@@ -561,6 +561,148 @@ class TestDucklakeBucketHashCrossEngine : AbstractDucklakeStatsFilePruningTest()
         }
     }
 
+    @Test
+    fun trinoUint128SameBucketCollisionOmitsUnsafeLexicographicStatsAndPreservesSafeControls() {
+        val u128Name = "bucket_u128_stats_collision"
+        val u128Full = "test_schema.$u128Name"
+        val varcharName = "bucket_varchar_stats_control"
+        val varcharFull = "test_schema.$varcharName"
+        val u8Name = "bucket_u8_stats_control"
+        val u8Full = "test_schema.$u8Name"
+        try {
+            // 1) Same-file uint128 bucket collision: '001', '019', '1' all canonicalize into bucket 3.
+            // Lexicographic VARCHAR min/max ('001'..'1') cast to UHUGEINT would become [1, 1] and
+            // make DuckDB prune WHERE k = 19::UHUGEINT.
+            assertThat(duckdbRows("SELECT (murmur3_32(1::UHUGEINT) & 2147483647) % 8")).containsExactly("3")
+            assertThat(duckdbRows("SELECT (murmur3_32(19::UHUGEINT) & 2147483647) % 8")).containsExactly("3")
+            val otherBucketVal = (2..50).first { v ->
+                duckdbRows("SELECT (murmur3_32($v::UHUGEINT) & 2147483647) % 8").single() != "3"
+            }
+
+            duckdb(
+                    "CREATE TABLE ducklake_db.$u128Full (k UHUGEINT, src VARCHAR)",
+                    "CALL ducklake_db.set_option('data_inlining_row_limit', 0, schema => 'test_schema', table_name => '$u128Name')",
+                    "ALTER TABLE ducklake_db.$u128Full SET PARTITIONED BY (bucket(8, k))")
+
+            computeActual("INSERT INTO $u128Full VALUES ('001', 't_001'), ('019', 't_019'), ('1', 't_1')")
+            computeActual("INSERT INTO $u128Full VALUES ('$otherBucketVal', 't_other'), (NULL, 't_null')")
+
+            val u128Files = catalogFilePartitionRows(u128Name)
+            val bucket3File = u128Files.single { it.values[0] == "3" }
+            assertThat(bucket3File.path).contains("bucket=3/")
+
+            // DuckDB bucket+stats-pruned query must NOT drop 19, while still pruning disjoint bucket files.
+            assertThat(duckdbRows("SELECT src FROM ducklake_db.$u128Full WHERE k = 19::UHUGEINT"))
+                    .containsExactly("t_019")
+            assertThat(duckdbRows("SELECT src FROM ducklake_db.$u128Full WHERE k = 1::UHUGEINT ORDER BY src"))
+                    .containsExactly("t_001", "t_1")
+            assertThat(duckdbRows("SELECT src FROM ducklake_db.$u128Full WHERE k = $otherBucketVal::UHUGEINT"))
+                    .containsExactly("t_other")
+            assertThat(duckdbRows("SELECT src FROM ducklake_db.$u128Full WHERE k IS NULL"))
+                    .containsExactly("t_null")
+            val u128Plan = duckdbRows("EXPLAIN ANALYZE SELECT src FROM ducklake_db.$u128Full WHERE k = 19::UHUGEINT")
+                    .joinToString("\n")
+            assertThat(u128Plan).`as`("DuckDB still prunes non-bucket-3 files").contains("Total Files Read: 1")
+
+            val bucket3Stats = catalogColumnStats(u128Name, "k").getValue(bucket3File.fileId)
+            assertThat(bucket3Stats.columnSizeBytes).isGreaterThan(0L)
+            assertThat(bucket3Stats.valueCount).isEqualTo(3L)
+            assertThat(bucket3Stats.nullCount).isEqualTo(0L)
+            assertThat(bucket3Stats.minValue).`as`("uint128 must omit lexicographic min_value").isNull()
+            assertThat(bucket3Stats.maxValue).`as`("uint128 must omit lexicographic max_value").isNull()
+
+            // 2) Safe control: plain VARCHAR keeps exact lexicographic bounds and disjoint stats pruning.
+            duckdb(
+                    "CREATE TABLE ducklake_db.$varcharFull (k VARCHAR, src VARCHAR)",
+                    "CALL ducklake_db.set_option('data_inlining_row_limit', 0, schema => 'test_schema', table_name => '$varcharName')",
+                    "ALTER TABLE ducklake_db.$varcharFull SET PARTITIONED BY (bucket(2, k))")
+            val b0Strings = (1..30).map { "a_%02d".format(it) }.filter { s ->
+                duckdbRows("SELECT (murmur3_32('$s'::VARCHAR) & 2147483647) % 2").single() == "0"
+            }
+            val lowStr = b0Strings.first()
+            val highStr = (1..30).map { "z_%02d".format(it) }.first { s ->
+                duckdbRows("SELECT (murmur3_32('$s'::VARCHAR) & 2147483647) % 2").single() == "0"
+            }
+            computeActual("INSERT INTO $varcharFull VALUES ('$lowStr', 'v_low')")
+            computeActual("INSERT INTO $varcharFull VALUES ('$highStr', 'v_high')")
+
+            val varcharStats = catalogColumnStats(varcharName, "k").values.map { it.minValue to it.maxValue }
+            assertThat(varcharStats).containsExactlyInAnyOrder(lowStr to lowStr, highStr to highStr)
+            assertThat(duckdbRows("SELECT src FROM ducklake_db.$varcharFull WHERE k = '$lowStr'"))
+                    .containsExactly("v_low")
+            val varcharPlan = duckdbRows("EXPLAIN ANALYZE SELECT src FROM ducklake_db.$varcharFull WHERE k = '$lowStr'")
+                    .joinToString("\n")
+            assertThat(varcharPlan).`as`("plain VARCHAR retains same-bucket disjoint stats pruning")
+                    .contains("Total Files Read: 1")
+            assertScan("SELECT count(*) FROM $varcharFull WHERE k = '$lowStr'", rows = 1, splits = 1)
+
+            // 3) Safe control: Trino-written UTINYINT writes signed INT32 Parquet stats in 0..255,
+            // so numeric bounds remain exact and prune disjoint same-bucket files.
+            val highU8InBucket3 = (100..255).first { v ->
+                duckdbRows("SELECT (murmur3_32($v::UTINYINT) & 2147483647) % 8").single() == "3"
+            }
+            duckdb(
+                    "CREATE TABLE ducklake_db.$u8Full (k UTINYINT, src VARCHAR)",
+                    "CALL ducklake_db.set_option('data_inlining_row_limit', 0, schema => 'test_schema', table_name => '$u8Name')",
+                    "ALTER TABLE ducklake_db.$u8Full SET PARTITIONED BY (bucket(8, k))")
+            computeActual("INSERT INTO $u8Full VALUES (SMALLINT '1', 'u8_1'), (SMALLINT '19', 'u8_19')")
+            computeActual("INSERT INTO $u8Full VALUES (SMALLINT '$highU8InBucket3', 'u8_high')")
+
+            val u8Stats = catalogColumnStats(u8Name, "k").values.map { it.minValue to it.maxValue }
+            assertThat(u8Stats).containsExactlyInAnyOrder(
+                    "1" to "19",
+                    highU8InBucket3.toString() to highU8InBucket3.toString())
+            assertThat(duckdbRows("SELECT src FROM ducklake_db.$u8Full WHERE k = 19::UTINYINT"))
+                    .containsExactly("u8_19")
+            val u8Plan = duckdbRows("EXPLAIN ANALYZE SELECT src FROM ducklake_db.$u8Full WHERE k = 19::UTINYINT")
+                    .joinToString("\n")
+            assertThat(u8Plan).`as`("UTINYINT retains same-bucket disjoint numeric stats pruning")
+                    .contains("Total Files Read: 1")
+        }
+        finally {
+            tryDropTable(u128Full)
+            tryDropTable(varcharFull)
+            tryDropTable(u8Full)
+        }
+    }
+
+    private data class StoredColumnStats(
+            val columnSizeBytes: Long,
+            val valueCount: Long?,
+            val nullCount: Long?,
+            val minValue: String?,
+            val maxValue: String?,
+    )
+
+    private fun catalogColumnStats(tableName: String, columnName: String): Map<Long, StoredColumnStats> {
+        val isolated = getIsolatedCatalog()
+        return DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery(
+                        "SELECT s.data_file_id, s.column_size_bytes, s.value_count, s.null_count, s.min_value, s.max_value " +
+                                "FROM ducklake_file_column_stats s " +
+                                "JOIN ducklake_data_file f ON f.data_file_id = s.data_file_id AND f.end_snapshot IS NULL " +
+                                "JOIN ducklake_column c ON c.column_id = s.column_id AND c.table_id = s.table_id AND c.end_snapshot IS NULL " +
+                                "JOIN ducklake_table t ON t.table_id = s.table_id AND t.end_snapshot IS NULL " +
+                                "WHERE t.table_name = '$tableName' AND c.column_name = '$columnName' " +
+                                "ORDER BY s.data_file_id").use { rs ->
+                    buildMap {
+                        while (rs.next()) {
+                            put(
+                                    rs.getLong(1),
+                                    StoredColumnStats(
+                                            rs.getLong(2),
+                                            rs.getObject(3)?.let { (it as Number).toLong() },
+                                            rs.getObject(4)?.let { (it as Number).toLong() },
+                                            rs.getString(5),
+                                            rs.getString(6)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private data class FilePartitionRow(val fileId: Long, val path: String, val values: Map<Int, String?>)
 
     private fun epochMicros(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, micro: Int): Long =

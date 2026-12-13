@@ -150,6 +150,10 @@ object DucklakeStatsExtractor {
             if (valueCount == 0L) {
                 return
             }
+            if (target.omitBounds) {
+                boundsKnown = false
+                return
+            }
             if (!hasMinMax(columnMeta)) {
                 boundsKnown = false
                 return
@@ -184,6 +188,10 @@ object DucklakeStatsExtractor {
             val physicalType = leafType ?: chunkType
             val timeUnit = temporalUnit(physicalLeaf, target.leafType)
             val unsignedInt = isUnsignedIntLeaf(physicalLeaf)
+            if (unsignedInt) {
+                boundsKnown = false
+                return
+            }
             val groupMin = convertStatValue(minBytes, target.leafType, physicalType, timeUnit, unsignedInt)
             val groupMax = convertStatValue(maxBytes, target.leafType, physicalType, timeUnit, unsignedInt)
             if (groupMin == null || groupMax == null) {
@@ -637,6 +645,21 @@ object DucklakeStatsExtractor {
         }
         return "$base.${value.nano.toString().padStart(9, '0').trimEnd('0')}"
     }
+
+    /**
+     * Non-string DuckLake catalog types degraded to Trino `VARCHAR` (`uint128`, `interval`,
+     * `variant`) produce lexicographic UTF-8 Parquet min/max bounds whose ordering disagrees with
+     * the DuckLake catalog type (e.g., `'001'..'1'` cast to `UHUGEINT` becomes `[1, 1]` and drops
+     * `'019'`). Omit catalog min/max bounds for these leaves while preserving value/null/size counts.
+     */
+    internal fun hasUnsafeCatalogBounds(leafType: Type, ducklakeType: String?): Boolean {
+        if (leafType !is VarcharType || ducklakeType == null) {
+            return false
+        }
+        return ducklakeType.trim().lowercase(Locale.ROOT) in UNSAFE_VARCHAR_CATALOG_STATS_TYPES
+    }
+
+    private val UNSAFE_VARCHAR_CATALOG_STATS_TYPES = setOf("uint128", "interval", "variant")
 
     private const val UUID_BYTES = 16
 

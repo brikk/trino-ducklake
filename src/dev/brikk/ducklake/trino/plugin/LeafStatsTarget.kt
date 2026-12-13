@@ -31,4 +31,5 @@ import io.trino.spi.type.Type
 data class LeafStatsTarget(
         @get:JvmName("fieldId") val fieldId: Long,
         @get:JvmName("leafType") val leafType: Type,
-        @get:JvmName("parquetColumnIndex") val parquetColumnIndex: Int)
+        @get:JvmName("parquetColumnIndex") val parquetColumnIndex: Int,
+        @get:JvmName("omitBounds") val omitBounds: Boolean = false)

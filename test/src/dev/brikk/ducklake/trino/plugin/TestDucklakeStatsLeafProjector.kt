@@ -190,6 +190,106 @@ internal class TestDucklakeStatsLeafProjector {
         assertThat(leaves).containsExactly(LeafStatsTarget(10L, INTEGER, 0))
     }
 
+    @Test
+    fun degradedVarcharCatalogTypesMarkBoundsOmittedWhilePlainVarcharAndUnsignedKeepBounds() {
+        val rowType = RowType.from(listOf(
+                RowType.field("u128", VARCHAR),
+                RowType.field("txt", VARCHAR)))
+        val handles = listOf(
+                handle(10L, "u128_top", VARCHAR),
+                handle(11L, "iv", VARCHAR),
+                handle(12L, "var", VARCHAR),
+                handle(13L, "plain", VARCHAR),
+                handle(14L, "u8", io.trino.spi.type.SmallintType.SMALLINT),
+                handle(20L, "nested", rowType))
+        val all = listOf(
+                catalogCol(10L, "u128_top", "uint128", null),
+                catalogCol(11L, "iv", "interval", null),
+                catalogCol(12L, "var", "variant", null),
+                catalogCol(13L, "plain", "varchar", null),
+                catalogCol(14L, "u8", "uint8", null),
+                catalogCol(20L, "nested", "struct", null),
+                catalogCol(21L, "u128", "uint128", 20L),
+                catalogCol(22L, "txt", "varchar", 20L))
+
+        val leaves = DucklakeStatsLeafProjector.projectFromCatalogTree(handles, all)
+
+        assertThat(leaves).containsExactly(
+                LeafStatsTarget(10L, VARCHAR, 0, omitBounds = true),
+                LeafStatsTarget(11L, VARCHAR, 1, omitBounds = true),
+                LeafStatsTarget(12L, VARCHAR, 2, omitBounds = true),
+                LeafStatsTarget(13L, VARCHAR, 3, omitBounds = false),
+                LeafStatsTarget(14L, io.trino.spi.type.SmallintType.SMALLINT, 4, omitBounds = false),
+                LeafStatsTarget(21L, VARCHAR, 5, omitBounds = true),
+                LeafStatsTarget(22L, VARCHAR, 6, omitBounds = false))
+    }
+
+    @Test
+    fun omitBoundsDropsMinMaxWhilePreservingCountsAndUnsignedUint64DecimalLeafOmitsBounds() {
+        val schema = org.apache.parquet.schema.Types.buildMessage()
+                .addField(org.apache.parquet.schema.Types.optional(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
+                        .`as`(org.apache.parquet.schema.LogicalTypeAnnotation.stringType()).named("u128"))
+                .addField(org.apache.parquet.schema.Types.optional(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64)
+                        .`as`(org.apache.parquet.schema.LogicalTypeAnnotation.intType(64, false)).named("u64"))
+                .named("root")
+
+        fun chunk(
+                type: org.apache.parquet.format.Type,
+                minBytes: ByteArray,
+                maxBytes: ByteArray,
+                nullCount: Long,
+                sizeBytes: Long): org.apache.parquet.format.ColumnChunk {
+            val stats = org.apache.parquet.format.Statistics().apply {
+                setMin_value(minBytes)
+                setMax_value(maxBytes)
+                setNull_count(nullCount)
+            }
+            val meta = org.apache.parquet.format.ColumnMetaData().apply {
+                setType(type)
+                setNum_values(4L)
+                setTotal_compressed_size(sizeBytes)
+                setStatistics(stats)
+            }
+            return org.apache.parquet.format.ColumnChunk().apply { setMeta_data(meta) }
+        }
+
+        val longBytes = { v: Long ->
+            java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(v).array()
+        }
+        val rg = org.apache.parquet.format.RowGroup().apply {
+            setNum_rows(4L)
+            setTotal_byte_size(0L)
+            setColumns(listOf(
+                    chunk(org.apache.parquet.format.Type.BYTE_ARRAY, "001".toByteArray(), "1".toByteArray(), 1L, 64L),
+                    chunk(org.apache.parquet.format.Type.INT64, longBytes(1L), longBytes(-1L), 0L, 32L)))
+        }
+        val file = org.apache.parquet.format.FileMetaData().apply {
+            setVersion(1)
+            setSchema(listOf(org.apache.parquet.format.SchemaElement("root")))
+            setNum_rows(4L)
+            setRow_groups(listOf(rg))
+        }
+
+        val extracted = DucklakeStatsExtractor.extractStats(
+                file,
+                listOf(
+                        LeafStatsTarget(1L, VARCHAR, 0, omitBounds = true),
+                        LeafStatsTarget(2L, io.trino.spi.type.DecimalType.createDecimalType(20, 0), 1)),
+                schema)
+
+        assertThat(extracted[0].columnSizeBytes).isEqualTo(64L)
+        assertThat(extracted[0].valueCount).isEqualTo(3L)
+        assertThat(extracted[0].nullCount).isEqualTo(1L)
+        assertThat(extracted[0].minValue).isNull()
+        assertThat(extracted[0].maxValue).isNull()
+
+        assertThat(extracted[1].columnSizeBytes).isEqualTo(32L)
+        assertThat(extracted[1].valueCount).isEqualTo(4L)
+        assertThat(extracted[1].nullCount).isEqualTo(0L)
+        assertThat(extracted[1].minValue).isNull()
+        assertThat(extracted[1].maxValue).isNull()
+    }
+
     companion object {
         private val TYPE_OPERATORS = TypeOperators()
 
@@ -197,9 +297,14 @@ internal class TestDucklakeStatsLeafProjector {
             return DucklakeColumnHandle(id, name, type, true)
         }
 
-        private fun child(columnId: Long, name: String, parentColumnId: Long): DucklakeColumn {
-            // The other DucklakeColumn fields are not consulted by the projector — only
-            // columnId, columnName, and parentColumn are read. Pad with placeholders.
+        private fun child(columnId: Long, name: String, parentColumnId: Long): DucklakeColumn =
+                catalogCol(columnId, name, "", parentColumnId)
+
+        private fun catalogCol(
+                columnId: Long,
+                name: String,
+                columnType: String,
+                parentColumnId: Long?): DucklakeColumn {
             return DucklakeColumn(
                     columnId,
                     0L,
@@ -207,7 +312,7 @@ internal class TestDucklakeStatsLeafProjector {
                     1L,
                     0L,
                     name,
-                    "",
+                    columnType,
                     true,
                     parentColumnId)
         }

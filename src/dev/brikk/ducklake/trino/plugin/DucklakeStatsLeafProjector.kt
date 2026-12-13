@@ -40,6 +40,7 @@ object DucklakeStatsLeafProjector {
             topLevelColumns: List<DucklakeColumnHandle>,
             allCatalogColumns: List<DucklakeColumn>): List<LeafStatsTarget> {
         val childrenByParent = buildChildrenByParent(allCatalogColumns)
+        val catalogTypeById = allCatalogColumns.associate { it.columnId to it.columnType }
 
         val leaves = ImmutableList.builder<LeafStatsTarget>()
         val runningIndex = intArrayOf(0)
@@ -47,7 +48,7 @@ object DucklakeStatsLeafProjector {
             if (top.isRowIdColumn()) {
                 continue
             }
-            collect(top.columnId, top.columnType, childrenByParent, leaves, runningIndex)
+            collect(top.columnId, top.columnType, catalogTypeById[top.columnId], childrenByParent, leaves, runningIndex)
         }
         return leaves.build()
     }
@@ -66,6 +67,7 @@ object DucklakeStatsLeafProjector {
     private fun collect(
             fieldId: Long,
             type: Type,
+            ducklakeType: String?,
             childrenByParent: Map<Long, MutableMap<String, DucklakeColumn>>,
             out: ImmutableList.Builder<LeafStatsTarget>,
             runningIndex: IntArray) {
@@ -78,7 +80,7 @@ object DucklakeStatsLeafProjector {
                 val child = children[childName] ?: throw IllegalStateException(
                     "Catalog tree missing ROW child '$childName' for parent field_id=$fieldId"
                 )
-                collect(child.columnId, field.type, childrenByParent, out, runningIndex)
+                collect(child.columnId, field.type, child.columnType, childrenByParent, out, runningIndex)
             }
             return
         }
@@ -89,7 +91,7 @@ object DucklakeStatsLeafProjector {
                         "Catalog tree expected one ARRAY child for field_id=$fieldId, found ${children.size}")
             }
             val element = children.values.first()
-            collect(element.columnId, type.elementType, childrenByParent, out, runningIndex)
+            collect(element.columnId, type.elementType, element.columnType, childrenByParent, out, runningIndex)
             return
         }
         if (type is MapType) {
@@ -100,11 +102,15 @@ object DucklakeStatsLeafProjector {
                 throw IllegalStateException(
                         "Catalog tree missing MAP key/value children for field_id=$fieldId")
             }
-            collect(keyChild.columnId, type.keyType, childrenByParent, out, runningIndex)
-            collect(valueChild.columnId, type.valueType, childrenByParent, out, runningIndex)
+            collect(keyChild.columnId, type.keyType, keyChild.columnType, childrenByParent, out, runningIndex)
+            collect(valueChild.columnId, type.valueType, valueChild.columnType, childrenByParent, out, runningIndex)
             return
         }
-        out.add(LeafStatsTarget(fieldId, type, runningIndex[0]))
+        out.add(LeafStatsTarget(
+                fieldId,
+                type,
+                runningIndex[0],
+                DucklakeStatsExtractor.hasUnsafeCatalogBounds(type, ducklakeType)))
         runningIndex[0]++
     }
 }

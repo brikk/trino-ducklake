@@ -23,6 +23,7 @@ import io.trino.spi.type.BooleanType
 import io.trino.spi.type.DateType
 import io.trino.spi.type.DecimalType
 import io.trino.spi.type.DoubleType
+import io.trino.spi.type.Int128
 import io.trino.spi.type.IntegerType
 import io.trino.spi.type.MapType
 import io.trino.spi.type.RealType
@@ -47,6 +48,7 @@ import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnot
 import org.apache.parquet.schema.LogicalTypeAnnotation.UUIDLogicalTypeAnnotation
 import org.apache.parquet.schema.MessageType
 import org.apache.parquet.schema.PrimitiveType
+import java.time.DateTimeException
 import java.util.Locale
 import java.util.Optional
 
@@ -74,13 +76,13 @@ internal class DucklakeAddFilesNameMapper(
         private val typeConverter: DucklakeTypeConverter,
         private val allowMissing: Boolean,
         private val ignoreExtraColumns: Boolean,
-        private val hivePartitionValues: Map<String, String>,
+        private val hivePartitionValues: Map<String, DucklakeHivePartitionCodec.HivePartitionEntry>,
         private val fileName: String,
         private val tableName: String,
 ) {
     private val resultEntries: MutableList<DucklakeNameMapEntry> = mutableListOf()
     private val topLevelMatches: MutableList<TopLevelMatch> = mutableListOf()
-    private val partitionValues: MutableMap<Int, Any?> = linkedMapOf()
+    private val partitionValues: MutableMap<Int, String?> = linkedMapOf()
     private val leafStatsTargets: MutableList<LeafStatsTarget> = mutableListOf()
     private val leafCounter: IntArray = intArrayOf(0)
 
@@ -95,7 +97,7 @@ internal class DucklakeAddFilesNameMapper(
     data class Result(
             val nameMap: DucklakeNameMap,
             val topLevelMatches: List<TopLevelMatch>,
-            val partitionValues: Map<Int, String>,
+            val partitionValues: Map<Int, String?>,
             val leafStatsTargets: List<LeafStatsTarget>,
     )
 
@@ -123,10 +125,6 @@ internal class DucklakeAddFilesNameMapper(
 
         val topByName: Map<String, DucklakeColumn> =
                 topLevelColumns.associateBy { it.columnName.lowercase(Locale.ROOT) }
-        val hivePartitionKeyLower: MutableMap<String, Long?> = hashMapOf()
-        for (key in hivePartitionValues.keys) {
-            hivePartitionKeyLower[key.lowercase(Locale.ROOT)] = null
-        }
 
         val parquetFields: List<org.apache.parquet.schema.Type> = parquetSchema.fields
         val tableColumnsMatched: MutableMap<String, Int> = hashMapOf()
@@ -151,7 +149,7 @@ internal class DucklakeAddFilesNameMapper(
             // If the matched column is also named in the hive path, the path value takes
             // precedence (upstream behavior — a file under part=10/foo.parquet wins over
             // any 'part' column inside the parquet itself).
-            if (hivePartitionKeyLower.containsKey(parquetNameLower)) {
+            if (parquetNameLower in hivePartitionValues) {
                 // Hive value replaces the parquet column entirely — no leaf stats from
                 // the parquet column chunks. Advance the counter so later leaves stay
                 // aligned with the row group.
@@ -170,27 +168,21 @@ internal class DucklakeAddFilesNameMapper(
             if (tableColumnsMatched.containsKey(columnNameLower)) {
                 continue
             }
-            if (hivePartitionValues.containsKey(column.columnName)
-                    || hivePartitionKeyLower.containsKey(columnNameLower)) {
-                var pathKey = column.columnName
-                if (!hivePartitionValues.containsKey(pathKey)) {
-                    for (k in hivePartitionValues.keys) {
-                        if (k.equals(column.columnName, ignoreCase = true)) {
-                            pathKey = k
-                            break
-                        }
-                    }
-                }
-                val stringValue = hivePartitionValues[pathKey]
+            val hiveEntry = hivePartitionValues[columnNameLower]
+            if (hiveEntry != null) {
                 val targetType: Type = typeConverter.toTrinoType(column, allColumns)
-                if (isNestedType(targetType)) {
+                if (isNestedType(targetType) || !DucklakePartitionComputer.isIdentityPartitionable(targetType)) {
                     throw DucklakeAddFilesException(String.format(
                             "Type \"%s\" is not supported for hive partitioning (column \"%s\")",
                             targetType.displayName, column.columnName))
                 }
+                val hiveValue: String? = hiveEntry.value
+                if (hiveValue != null) {
+                    validateHivePartitionValue(column, targetType, hiveValue)
+                }
                 resultEntries.add(DucklakeNameMapEntry(
-                        column.columnName, column.columnId, true, listOf()))
-                partitionValues[toIntFieldIndex(column.columnId)] = stringValue
+                        hiveEntry.rawKey, column.columnId, true, listOf()))
+                partitionValues[toIntFieldIndex(column.columnId)] = hiveValue
                 continue
             }
             if (!allowMissing) {
@@ -201,17 +193,58 @@ internal class DucklakeAddFilesNameMapper(
             }
         }
 
-        val partitionValuesOut: MutableMap<Int, String> = linkedMapOf()
-        for (entry in partitionValues.entries) {
-            partitionValuesOut[entry.key] = entry.value as String
-        }
-
         return Result(
                 DucklakeNameMap(ImmutableList.copyOf(resultEntries)),
                 ImmutableList.copyOf(topLevelMatches),
-                partitionValuesOut,
+                LinkedHashMap(partitionValues),
                 ImmutableList.copyOf(leafStatsTargets))
     }
+
+    private fun validateHivePartitionValue(column: DucklakeColumn, targetType: Type, value: String) {
+        val parsed = parseHivePartitionValue(column, targetType, value)
+        validateUnsignedHiveRange(column, targetType, parsed, value)
+    }
+
+    private fun parseHivePartitionValue(column: DucklakeColumn, targetType: Type, value: String): Any {
+        val failure: RuntimeException = try {
+            return DucklakePartitionValueParser.parseIdentity(targetType, value)
+        }
+        catch (e: IllegalArgumentException) {
+            e
+        }
+        catch (e: ArithmeticException) {
+            e
+        }
+        catch (e: DateTimeException) {
+            e
+        }
+        throw invalidHivePartitionValue(column, targetType, value, failure)
+    }
+
+    private fun validateUnsignedHiveRange(column: DucklakeColumn, targetType: Type, parsed: Any, value: String) {
+        val outOfRange = when (column.columnType.trim().lowercase(Locale.ROOT)) {
+            "uint8" -> (parsed as Long) !in 0L..UINT8_MAX
+            "uint16" -> (parsed as Long) !in 0L..UINT16_MAX
+            "uint32" -> (parsed as Long) !in 0L..UINT32_MAX
+            "uint64" -> (parsed as Int128).high != 0L
+            else -> false
+        }
+        if (outOfRange) {
+            throw DucklakeAddFilesException(String.format(
+                    "Invalid hive partition value \"%s\" for column \"%s\" (%s) in file \"%s\": out of range for %s",
+                    value, column.columnName, targetType.displayName, fileName, column.columnType))
+        }
+    }
+
+    private fun invalidHivePartitionValue(
+            column: DucklakeColumn,
+            targetType: Type,
+            value: String,
+            cause: RuntimeException,
+    ): DucklakeAddFilesException =
+        DucklakeAddFilesException(String.format(
+                "Invalid hive partition value \"%s\" for column \"%s\" (%s) in file \"%s\"",
+                value, column.columnName, targetType.displayName, fileName), cause)
 
     private fun mapField(
             parquetField: org.apache.parquet.schema.Type,
@@ -452,6 +485,10 @@ internal class DucklakeAddFilesNameMapper(
     }
 
     companion object {
+        private const val UINT8_MAX: Long = (1L shl 8) - 1
+        private const val UINT16_MAX: Long = (1L shl 16) - 1
+        private const val UINT32_MAX: Long = (1L shl 32) - 1
+
         /**
          * Number of primitive leaves in a parquet schema subtree — i.e., the number
          * of `RowGroup.columns` entries this subtree contributes. Used to

@@ -20,4 +20,4 @@ package dev.brikk.ducklake.trino.plugin
  * a plain runtime exception internally so the name-mapper can throw without
  * tying every helper to a Trino error code.
  */
-class DucklakeAddFilesException(message: String) : RuntimeException(message)
+class DucklakeAddFilesException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)

@@ -1,15 +1,16 @@
 package dev.brikk.ducklake.trino.plugin
 
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 
 /**
  * Hive/DuckDB-compatible percent-encoding for `key=value/` partition path segments.
  *
  * This is the single source of truth for BOTH directions so the connector's write path
- * (`DucklakePageSink.buildRelativePath`) and read path
- * (`DucklakeSplitManager.parseHivePartitionColumnValues`) can never drift apart, and so a
- * Trino-written partitioned table round-trips through Trino AND matches what DuckDB/DuckLake
- * would have written.
+ * (`DucklakePageSink.buildRelativePath`), registration path (`DucklakeAddFilesProcedure`),
+ * and read path (`DucklakeSplitManager.parseHivePartitionColumnValues`) can never drift apart,
+ * and so a Trino-written or imported partitioned table round-trips through Trino AND matches
+ * what DuckDB/DuckLake would have written.
  *
  * The rules mirror DuckDB's `StringUtil::URLEncode(encode_slash = true)` /
  * `URLDecode(plus_to_space = false)`, which DuckLake's `HivePartitioning::Escape` /
@@ -29,6 +30,14 @@ import java.io.ByteArrayOutputStream
  * and is therefore indistinguishable from a NULL partition on disk — it reads back as NULL.
  */
 internal object DucklakeHivePartitionCodec {
+
+    /**
+     * One decoded Hive `key=value` directory segment. [rawKey] preserves the exact on-disk
+     * segment key (needed by DuckDB's `ducklake_name_mapping.source_name`, which does not
+     * URL-decode keys when matching Hive paths), [key] is the URL-decoded logical column name,
+     * and [value] is the URL-decoded value (`null` for [HIVE_DEFAULT_PARTITION], `""` for `key=`).
+     */
+    data class HivePartitionEntry(val rawKey: String, val key: String, val value: String?)
 
     /** DuckDB's sentinel directory value for a NULL hive partition (`col=__HIVE_DEFAULT_PARTITION__/`). */
     const val HIVE_DEFAULT_PARTITION: String = "__HIVE_DEFAULT_PARTITION__"
@@ -81,5 +90,32 @@ internal object DucklakeHivePartitionCodec {
             i++
         }
         return String(bytes.toByteArray(), Charsets.UTF_8)
+    }
+
+    /**
+     * Parse Hive-style `key=value/` directory segments from [path], stripping the basename so
+     * a stray `=` in the filename is ignored. Both keys and values are unescaped with [decode],
+     * [HIVE_DEFAULT_PARTITION] decodes to SQL `null`, and empty `key=` segments are preserved
+     * as `""`. Returned map is keyed by `decodedKey.lowercase(Locale.ROOT)` so callers share one
+     * case-insensitive lookup rule (innermost directory wins on duplicate keys).
+     */
+    fun parsePath(path: String): Map<String, HivePartitionEntry> {
+        val normalized = path.replace('\\', '/')
+        val lastSlash = normalized.lastIndexOf('/')
+        val dirs = if (lastSlash < 0) "" else normalized.substring(0, lastSlash)
+        val out: MutableMap<String, HivePartitionEntry> = linkedMapOf()
+        for (segment in dirs.split('/')) {
+            val eq = segment.indexOf('=')
+            if (eq > 0) {
+                val rawKey = segment.substring(0, eq)
+                val key = decode(rawKey)
+                if (key.isNotEmpty()) {
+                    val rawValue = segment.substring(eq + 1)
+                    val value = if (rawValue == HIVE_DEFAULT_PARTITION) null else decode(rawValue)
+                    out[key.lowercase(Locale.ROOT)] = HivePartitionEntry(rawKey, key, value)
+                }
+            }
+        }
+        return out
     }
 }

@@ -25,6 +25,7 @@ import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.DecimalType
+import io.trino.spi.type.Decimals
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.Int128
 import io.trino.spi.type.IntegerType.INTEGER
@@ -72,13 +73,17 @@ object DucklakePartitionValueParser
             else -> throw IllegalArgumentException("Unsupported partition value type: $type")
         }
 
-    // Reject scale mismatches instead of rounding catalog values.
+    // Reject scale mismatches and precision overflows instead of rounding or truncating catalog values.
     private fun parseDecimal(type: DecimalType, value: String): Any {
         val decimal: BigDecimal = BigDecimal(value.trim()).setScale(type.scale, RoundingMode.UNNECESSARY)
+        val unscaled = decimal.unscaledValue()
+        if (Decimals.overflows(unscaled, type.precision)) {
+            throw ArithmeticException("Decimal partition value '$value' overflows $type")
+        }
         return if (type.isShort) {
-            decimal.unscaledValue().longValueExact()
+            unscaled.longValueExact()
         } else {
-            Int128.valueOf(decimal.unscaledValue())
+            Int128.valueOf(unscaled)
         }
     }
 

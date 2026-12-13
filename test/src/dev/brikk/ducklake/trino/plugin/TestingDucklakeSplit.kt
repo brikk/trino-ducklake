@@ -26,7 +26,7 @@ internal fun testingDucklakeSplit(
     fileStatisticsDomain: TupleDomain<DucklakeColumnHandle>,
     footerSize: Long = 0L,
     deleteFileFooterSizes: Map<String, Long> = emptyMap(),
-    partitionValuesByColumnId: Map<Long, String> = emptyMap(),
+    partitionValuesByColumnId: Map<Long, String?> = emptyMap(),
     fieldIdToParquetSourceName: Map<Long, String> = emptyMap(),
     inlinedDeletedRowPositions: Set<Long> = emptySet(),
     affinityKey: Optional<String> = Optional.empty(),

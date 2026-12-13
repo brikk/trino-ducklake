@@ -204,8 +204,8 @@ class DucklakeAddFilesProcedure @Inject constructor(
     ): dev.brikk.ducklake.catalog.DucklakeWriteFragment {
         val (inputFile: TrinoInputFile, fileSize: Long) = openExistingFile(fileSystem, filePath)
 
-        val hivePartitionValues: Map<String, String> = if (hivePartitioning)
-            parseHivePartitions(filePath)
+        val hivePartitionValues: Map<String, DucklakeHivePartitionCodec.HivePartitionEntry> = if (hivePartitioning)
+            DucklakeHivePartitionCodec.parsePath(filePath)
         else
             mapOf()
 
@@ -361,9 +361,9 @@ class DucklakeAddFilesProcedure @Inject constructor(
         }
 
     private fun remapPartitionValuesToPartitionKeyIndex(
-            byFieldId: Map<Int, String>,
+            byFieldId: Map<Int, String?>,
             activePartitionSpec: Optional<DucklakePartitionSpec>,
-    ): Map<Int, String> {
+    ): Map<Int, String?> {
         if (byFieldId.isEmpty()) {
             return mapOf()
         }
@@ -373,11 +373,11 @@ class DucklakeAddFilesProcedure @Inject constructor(
             // happen to lay parquet under key=value/ without a partition spec.
             return mapOf()
         }
-        val out: MutableMap<Int, String> = linkedMapOf()
+        val out: MutableMap<Int, String?> = linkedMapOf()
         for (field in activePartitionSpec.get().fields) {
-            val value = byFieldId[field.columnId.toInt()]
-            if (value != null) {
-                out[field.partitionKeyIndex] = value
+            val fieldId = field.columnId.toInt()
+            if (fieldId in byFieldId) {
+                out[field.partitionKeyIndex] = byFieldId[fieldId]
             }
         }
         return out
@@ -393,7 +393,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
     private fun validatePartitionCoverage(
             filePath: String,
             activePartitionSpec: Optional<DucklakePartitionSpec>,
-            valuesByFieldId: Map<Int, String>,
+            valuesByFieldId: Map<Int, String?>,
             topLevelColumns: List<DucklakeColumn>,
             hivePartitioning: Boolean) {
         if (activePartitionSpec.isEmpty) {
@@ -477,25 +477,6 @@ class DucklakeAddFilesProcedure @Inject constructor(
             catch (_: RuntimeException) {
                 return 0
             }
-        }
-
-        private fun parseHivePartitions(path: String): Map<String, String> {
-            val out: MutableMap<String, String> = linkedMapOf()
-            val normalized = path.replace('\\', '/')
-            // Strip filename so we don't accidentally split on a "=" in the basename.
-            val lastSlash = normalized.lastIndexOf('/')
-            val dirs = if (lastSlash < 0) "" else normalized.substring(0, lastSlash)
-            for (segment in dirs.split("/")) {
-                val eq = segment.indexOf('=')
-                if (eq > 0 && eq < segment.length - 1) {
-                    val key = segment.substring(0, eq)
-                    val value = segment.substring(eq + 1)
-                    if (!key.isEmpty()) {
-                        out[key] = value
-                    }
-                }
-            }
-            return out
         }
 
         private fun extractStringArray(values: List<*>): List<String> {

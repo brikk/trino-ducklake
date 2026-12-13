@@ -104,6 +104,10 @@ class TestDucklakeProjectionFailures {
         assertThat(fixture.read(fixture.split, fixture.column.copy(initialDefault = "42"))).containsExactly(42L)
         assertThat(fixture.read(fixture.split.copy(partitionValuesByColumnId = mapOf(2L to "7")),
             fixture.column.copy(initialDefault = "invalid-but-overridden"))).containsExactly(7L)
+        assertThat(fixture.read(fixture.split.copy(partitionValuesByColumnId = mapOf(2L to null)),
+            fixture.column.copy(initialDefault = "42"))).containsExactly(null)
+        assertThat(fixture.read(fixture.split.copy(partitionValuesByColumnId = mapOf(2L to null)),
+            fixture.column.copy(initialDefault = "invalid-but-overridden"))).containsExactly(null)
         assertThat(fixture.read(DucklakeInlinedSplit(1, 1, 2), fixture.column.copy(initialDefault = "42"))).containsExactly(42L)
     }
 

@@ -104,14 +104,17 @@ internal sealed class DucklakeReadStrategy {
 
         override fun missingColumnBlock(column: DucklakeColumnHandle, split: DucklakeSplit): Block
         {
-            // Imported identity partitions override defaults for rows predating the column.
-            val storedValue: String? = split.partitionValuesByColumnId[column.columnId]
-                    ?: column.initialDefault
-            if (storedValue == null) {
-                return column.columnType.createNullBlock()
+            // Explicit partition values (including SQL NULL) override initialDefault; initialDefault
+            // only applies when the partition value is truly absent from the split.
+            if (column.columnId in split.partitionValuesByColumnId) {
+                val storedValue: String = split.partitionValuesByColumnId[column.columnId]
+                        ?: return column.columnType.createNullBlock()
+                val nativeValue = DucklakeReadSupport.parseProjectedValue(column, storedValue, "partition value")
+                return writeNativeValue(column.columnType, nativeValue)
             }
-            val origin = if (column.columnId in split.partitionValuesByColumnId) "partition value" else "initial_default"
-            val nativeValue = DucklakeReadSupport.parseProjectedValue(column, storedValue, origin)
+            val initialDefault: String = column.initialDefault
+                    ?: return column.columnType.createNullBlock()
+            val nativeValue = DucklakeReadSupport.parseProjectedValue(column, initialDefault, "initial_default")
             return writeNativeValue(column.columnType, nativeValue)
         }
 
@@ -178,13 +181,17 @@ internal sealed class DucklakeReadStrategy {
         }
 
         override fun missingColumnBlock(column: DucklakeColumnHandle, split: DucklakeSplit): Block {
-            if (column.initialDefault != null && column.columnId !in split.partitionValuesByColumnId) {
+            if (column.columnId in split.partitionValuesByColumnId) {
+                val stored = split.partitionValuesByColumnId[column.columnId]
+                        ?: return column.columnType.createNullBlock()
+                return writeNativeValue(column.columnType, DucklakeReadSupport.parseProjectedValue(column, stored, "partition value"))
+            }
+            if (column.initialDefault != null) {
                 throw TrinoException(NOT_SUPPORTED,
                     "Unqualified final-1.1 missing-file-column initial default: ${column.columnName}; " +
                         "requires decoded catalog default projection")
             }
-            val stored = split.partitionValuesByColumnId[column.columnId] ?: return column.columnType.createNullBlock()
-            return writeNativeValue(column.columnType, DucklakeReadSupport.parseProjectedValue(column, stored, "partition value"))
+            return column.columnType.createNullBlock()
         }
 
         override fun rejectUnsupportedPhysicalField(columnName: String) {

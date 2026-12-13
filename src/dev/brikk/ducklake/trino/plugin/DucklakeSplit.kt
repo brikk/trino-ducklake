@@ -14,6 +14,7 @@
 package dev.brikk.ducklake.trino.plugin
 
 import com.fasterxml.jackson.annotation.JsonCreator
+import com.fasterxml.jackson.annotation.JsonInclude
 import com.fasterxml.jackson.annotation.JsonProperty
 import io.airlift.slice.SizeOf
 import io.airlift.slice.SizeOf.SIZE_OF_LONG
@@ -57,11 +58,13 @@ data class DucklakeSplit @JsonCreator constructor(
         // Catalog-recorded partition values for this file (keyed by the partition
         // column's catalog column_id). Only populated for IDENTITY-transform partition
         // fields — temporal/bucket transforms produce derived values that can't be
-        // projected back as the original column. The page source provider consults this
-        // map to constant-fill partition columns missing from the parquet body
-        // (hive-style external file imports).
+        // projected back as the original column. Preserves three distinct states:
+        // key absent = no partition value (initialDefault may apply), key -> null =
+        // explicit SQL NULL (never replaced by initialDefault), key -> "" = empty string.
+        // JsonInclude(ALWAYS, ALWAYS) ensures null map values survive coordinator->worker JSON.
         @get:JvmName("partitionValuesByColumnId")
-        @param:JsonProperty("partitionValuesByColumnId") val partitionValuesByColumnId: Map<Long, String>,
+        @get:JsonInclude(value = JsonInclude.Include.ALWAYS, content = JsonInclude.Include.ALWAYS)
+        @param:JsonProperty("partitionValuesByColumnId") val partitionValuesByColumnId: Map<Long, String?>,
         // Per-file source-name override: maps each top-level field_id to the parquet
         // column name to look up in this file's schema, when that differs from the
         // table column name. Populated from `ducklake_name_mapping` when the data
@@ -116,7 +119,7 @@ data class DucklakeSplit @JsonCreator constructor(
         // and only the value-slots here so they aren't double-counted.
         val deleteFooterSizesRetained: Long = deleteFileFooterSizes.size.toLong() * SIZE_OF_LONG
         val partitionValuesRetained: Long = partitionValuesByColumnId.entries.stream()
-                .mapToLong { entry -> SIZE_OF_LONG + estimatedSizeOf(entry.value) }
+                .mapToLong { entry -> SIZE_OF_LONG + (entry.value?.let(::estimatedSizeOf) ?: 0L) }
                 .sum()
         val sourceNameRetained: Long = fieldIdToParquetSourceName.entries.stream()
                 .mapToLong { entry -> SIZE_OF_LONG + estimatedSizeOf(entry.value) }

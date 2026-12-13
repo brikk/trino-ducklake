@@ -704,7 +704,7 @@ class DucklakeSplitManager private constructor(
         }
         val deleteFilePaths: List<String> = deleteFileFooterSizes.keys.toList()
 
-        val partitionValuesByColumnId: Map<Long, String> = resolvePartitionValuesByColumnId(
+        val partitionValuesByColumnId: Map<Long, String?> = resolvePartitionValuesByColumnId(
                 primary,
                 dataFilePath,
                 activePartitionSpec,
@@ -766,31 +766,33 @@ class DucklakeSplitManager private constructor(
 
     /**
      * The `column_id → partition value` map used to constant-fill partition columns absent from a
-     * file's parquet body. Two disjoint sources, merged: IDENTITY-transform partition-spec values
-     * (from `ducklake_file_partition_value`) and hive-partition columns of an add_files-registered
-     * file (DuckDB `ducklake_add_data_files(..., hive_partitioning => true)`), whose value lives in
-     * the file PATH via `is_partition` name-map entries. A hive-partitioned add_files table has no
-     * partition spec, so the two never overlap.
+     * file's parquet body. Two sources, merged with active-spec catalog values authoritative:
+     * IDENTITY-transform partition-spec values (from `ducklake_file_partition_value`) and
+     * hive-partition columns of an add_files-registered file (`is_partition` name-map entries),
+     * whose values live in the file PATH. Both sources preserve three distinct states:
+     * absent key (eligible for `initialDefault`), key -> `null` (explicit SQL NULL), and
+     * key -> `""` (empty string).
      */
     private fun resolvePartitionValuesByColumnId(
             primary: DucklakeDataFile,
             dataFilePath: String,
             activePartitionSpec: Optional<DucklakePartitionSpec>,
             partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>>,
-            partitionNameMapsByMappingId: Map<Long, Map<Long, String>>): Map<Long, String> {
-        val identityPartitionValues: Map<Long, String> = buildIdentityPartitionValues(
+            partitionNameMapsByMappingId: Map<Long, Map<Long, String>>): Map<Long, String?> {
+        val identityPartitionValues: Map<Long, String?> = buildIdentityPartitionValues(
                 primary.dataFileId,
                 primary.partitionId,
                 activePartitionSpec,
                 partitionValuesByFile)
-        val hivePartitionValues: Map<Long, String> = primary.mappingId
+        val hivePartitionValues: Map<Long, String?> = primary.mappingId
                 ?.let { mid -> partitionNameMapsByMappingId[mid] }
                 ?.let { partitionKeysByColumnId -> parseHivePartitionColumnValues(dataFilePath, partitionKeysByColumnId) }
                 ?: mapOf()
-        return if (hivePartitionValues.isEmpty())
-            identityPartitionValues
-        else
-            identityPartitionValues + hivePartitionValues
+        return when {
+            hivePartitionValues.isEmpty() -> identityPartitionValues
+            identityPartitionValues.isEmpty() -> hivePartitionValues
+            else -> hivePartitionValues + identityPartitionValues
+        }
     }
 
     companion object {
@@ -840,57 +842,33 @@ class DucklakeSplitManager private constructor(
         private fun parsePartitionValue(type: Type, value: String): Any =
             DucklakePartitionValueParser.parseIdentity(type, value)
 
-        // DuckDB's sentinel for a NULL hive partition value (`col=__HIVE_DEFAULT_PARTITION__/`).
-        private const val HIVE_DEFAULT_PARTITION: String = DucklakeHivePartitionCodec.HIVE_DEFAULT_PARTITION
-
         /**
-         * Extract this file's hive-partition column values from its PATH. [partitionKeysByColumnId]
-         * maps each partition column's catalog `column_id` to its path key (the name-map
-         * `source_name` DuckDB recorded at add_files time — rename-safe because it is keyed by
-         * column_id). Returns `column_id → decoded value`; a key whose value is the
-         * `__HIVE_DEFAULT_PARTITION__` sentinel is OMITTED so the column projects NULL through the
-         * missing-column path, and a key absent from the path is skipped likewise.
+         * Extract this file's hive-partition column values from its PATH using the shared
+         * [DucklakeHivePartitionCodec.parsePath] contract. [partitionKeysByColumnId] maps each
+         * partition column's catalog `column_id` to its path key (the name-map `source_name`
+         * recorded at add_files time — rename-safe because it is keyed by `column_id`).
+         * Returns `column_id → decoded value`: `__HIVE_DEFAULT_PARTITION__` maps to explicit
+         * `null` (so `initialDefault` never replaces it), empty `key=` maps to `""`, and a key
+         * absent from the path is omitted.
          */
         internal fun parseHivePartitionColumnValues(
                 dataFilePath: String,
-                partitionKeysByColumnId: Map<Long, String>): Map<Long, String> {
+                partitionKeysByColumnId: Map<Long, String>): Map<Long, String?> {
             if (partitionKeysByColumnId.isEmpty()) {
                 return mapOf()
             }
-            val pathValues: Map<String, String> = parseHivePartitionsFromPath(dataFilePath)
+            val pathValues: Map<String, DucklakeHivePartitionCodec.HivePartitionEntry> =
+                    DucklakeHivePartitionCodec.parsePath(dataFilePath)
             if (pathValues.isEmpty()) {
                 return mapOf()
             }
-            val out: MutableMap<Long, String> = linkedMapOf()
+            val out: MutableMap<Long, String?> = linkedMapOf()
+            val byRawKey = pathValues.values.associateBy { it.rawKey.lowercase(Locale.ROOT) }
             for ((columnId, sourceName) in partitionKeysByColumnId) {
-                val raw: String = pathValues[sourceName.lowercase(Locale.ROOT)] ?: continue
-                // NULL partition — leave unset so the read path yields NULL.
-                if (raw != HIVE_DEFAULT_PARTITION) {
-                    out[columnId] = DucklakeHivePartitionCodec.decode(raw)
-                }
-            }
-            return out
-        }
-
-        /**
-         * Parse `key=value` segments out of a file path (hive-style `key=value/` layout). Keys are
-         * URL-decoded (DuckDB/DuckLake escape the key too — see [DucklakeHivePartitionCodec]) and
-         * lower-cased for case-insensitive matching; values are returned still-encoded (decoded
-         * lazily by the caller). The filename is stripped so a stray `=` in the basename is not
-         * split on.
-         */
-        private fun parseHivePartitionsFromPath(path: String): Map<String, String> {
-            val normalized: String = path.replace('\\', '/')
-            val lastSlash: Int = normalized.lastIndexOf('/')
-            val dirs: String = if (lastSlash < 0) "" else normalized.substring(0, lastSlash)
-            val out: MutableMap<String, String> = linkedMapOf()
-            for (segment in dirs.split('/')) {
-                val eq: Int = segment.indexOf('=')
-                if (eq > 0 && eq < segment.length - 1) {
-                    val key: String = segment.substring(0, eq)
-                    val value: String = segment.substring(eq + 1)
-                    out[DucklakeHivePartitionCodec.decode(key).lowercase(Locale.ROOT)] = value
-                }
+                val entry = byRawKey[sourceName.lowercase(Locale.ROOT)]
+                        ?: pathValues[DucklakeHivePartitionCodec.decode(sourceName).lowercase(Locale.ROOT)]
+                        ?: continue
+                out[columnId] = entry.value
             }
             return out
         }
@@ -898,15 +876,15 @@ class DucklakeSplitManager private constructor(
         /**
          * Build the per-file `columnId -> partitionValue` map for IDENTITY-transform
          * partition fields. Skip non-identity transforms — their stored value is derived
-         * (e.g. `year(date)` = 2024) and can't be projected back as the original
-         * column. The page source provider uses this map to constant-fill partition
-         * columns that don't appear in the parquet body.
+         * (e.g. `year(date)` = 2024 or `bucket(N, x)` = 3) and can't be projected back as
+         * the original column. Explicit SQL NULL entries are preserved as `columnId -> null`
+         * (distinct from absent keys) so projection never substitutes `initialDefault`.
          */
         internal fun buildIdentityPartitionValues(
                 dataFileId: Long,
                 filePartitionId: Long?,
                 activePartitionSpec: Optional<DucklakePartitionSpec>,
-                partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>>): Map<Long, String> {
+                partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>>): Map<Long, String?> {
             if (activePartitionSpec.isEmpty) {
                 return mapOf()
             }
@@ -931,14 +909,13 @@ class DucklakeSplitManager private constructor(
             for (v in values) {
                 byKeyIndex[v.partitionKeyIndex] = v.partitionValue
             }
-            val out: MutableMap<Long, String> = mutableMapOf()
+            val out: MutableMap<Long, String?> = linkedMapOf()
             for (field in spec.fields) {
                 if (field.transform != DucklakePartitionTransform.IDENTITY) {
                     continue
                 }
-                val value: String? = byKeyIndex[field.partitionKeyIndex]
-                if (value != null) {
-                    out[field.columnId] = value
+                if (field.partitionKeyIndex in byKeyIndex) {
+                    out[field.columnId] = byKeyIndex[field.partitionKeyIndex]
                 }
             }
             return out

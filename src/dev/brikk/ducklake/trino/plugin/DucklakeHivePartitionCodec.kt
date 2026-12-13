@@ -35,9 +35,15 @@ internal object DucklakeHivePartitionCodec {
      * One decoded Hive `key=value` directory segment. [rawKey] preserves the exact on-disk
      * segment key (needed by DuckDB's `ducklake_name_mapping.source_name`, which does not
      * URL-decode keys when matching Hive paths), [key] is the URL-decoded logical column name,
+     * [rawValue] is the raw on-disk segment value (for legacy pre-RV-16 catalog row matching),
      * and [value] is the URL-decoded value (`null` for [HIVE_DEFAULT_PARTITION], `""` for `key=`).
      */
-    data class HivePartitionEntry(val rawKey: String, val key: String, val value: String?)
+    data class HivePartitionEntry(
+            val rawKey: String,
+            val key: String,
+            val rawValue: String,
+            val value: String?,
+    )
 
     /** DuckDB's sentinel directory value for a NULL hive partition (`col=__HIVE_DEFAULT_PARTITION__/`). */
     const val HIVE_DEFAULT_PARTITION: String = "__HIVE_DEFAULT_PARTITION__"
@@ -112,10 +118,24 @@ internal object DucklakeHivePartitionCodec {
                 if (key.isNotEmpty()) {
                     val rawValue = segment.substring(eq + 1)
                     val value = if (rawValue == HIVE_DEFAULT_PARTITION) null else decode(rawValue)
-                    out[key.lowercase(Locale.ROOT)] = HivePartitionEntry(rawKey, key, value)
+                    out[key.lowercase(Locale.ROOT)] = HivePartitionEntry(rawKey, key, rawValue, value)
                 }
             }
         }
         return out
+    }
+
+    /**
+     * Look up [sourceName] in a [parsePath] result, matching either the raw on-disk segment key
+     * (case-insensitively) or its URL-decoded logical name so both Trino-written raw keys and
+     * DuckDB-written decoded keys resolve identically.
+     */
+    fun findEntry(pathValues: Map<String, HivePartitionEntry>, sourceName: String): HivePartitionEntry? {
+        if (pathValues.isEmpty()) {
+            return null
+        }
+        val sourceLower = sourceName.lowercase(Locale.ROOT)
+        pathValues.values.firstOrNull { it.rawKey.lowercase(Locale.ROOT) == sourceLower }?.let { return it }
+        return pathValues[decode(sourceName).lowercase(Locale.ROOT)]
     }
 }

@@ -14,12 +14,15 @@
 package dev.brikk.ducklake.trino.plugin
 
 import com.fasterxml.jackson.databind.JsonDeserializer
+import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
 import dev.brikk.ducklake.catalog.DucklakePartitionField
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 import io.airlift.json.ObjectMapperProvider
 import io.airlift.slice.Slices
+import io.trino.filesystem.cache.NoopSplitAffinityProvider
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
@@ -42,6 +45,7 @@ import io.trino.type.TypeDeserializer
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import java.lang.reflect.Proxy
 import java.util.Optional
 
 /**
@@ -61,13 +65,15 @@ internal class TestDucklakePartitionValueContract {
         val parsed = DucklakeHivePartitionCodec.parsePath(path)
 
         assertThat(parsed.keys).containsExactly("region", "my col", "empty", "sentinel", "a=b", "café", "plus")
-        assertThat(parsed["region"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("region", "region", "us east"))
-        assertThat(parsed["my col"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("my%20col", "my col", "a/b"))
-        assertThat(parsed["empty"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("empty", "empty", ""))
-        assertThat(parsed["sentinel"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("sentinel", "sentinel", null))
-        assertThat(parsed["a=b"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("a%3Db", "a=b", "c=d"))
-        assertThat(parsed["café"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("caf%C3%A9", "café", "naïve"))
-        assertThat(parsed["plus"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("plus", "plus", "a+b"))
+        assertThat(parsed["region"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("region", "region", "us%20east", "us east"))
+        assertThat(parsed["my col"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("my%20col", "my col", "a%2Fb", "a/b"))
+        assertThat(parsed["empty"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("empty", "empty", "", ""))
+        assertThat(parsed["sentinel"]).isEqualTo(
+            DucklakeHivePartitionCodec.HivePartitionEntry("sentinel", "sentinel", "__HIVE_DEFAULT_PARTITION__", null),
+        )
+        assertThat(parsed["a=b"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("a%3Db", "a=b", "c%3Dd", "c=d"))
+        assertThat(parsed["café"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("caf%C3%A9", "café", "na%C3%AFve", "naïve"))
+        assertThat(parsed["plus"]).isEqualTo(DucklakeHivePartitionCodec.HivePartitionEntry("plus", "plus", "a+b", "a+b"))
     }
 
     @Test
@@ -291,5 +297,106 @@ internal class TestDucklakePartitionValueContract {
                 .`as`("empty string must be rejected for %s", type)
                 .isInstanceOf(RuntimeException::class.java)
         }
+    }
+
+    @Test
+    fun hivePathAgreesWithCatalogAcceptsDecodedLegacyRawAndTypedEquivalentAndRejectsConflict() {
+        val escapedEntry = DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "us%20east", "us east")
+        assertThat(DucklakeSplitManager.hivePathAgreesWithCatalog(VARCHAR, escapedEntry, "us east")).isTrue()
+        assertThat(DucklakeSplitManager.hivePathAgreesWithCatalog(VARCHAR, escapedEntry, "us%20east")).isTrue()
+        assertThat(DucklakeSplitManager.hivePathAgreesWithCatalog(VARCHAR, escapedEntry, "eu")).isFalse()
+        assertThat(DucklakeSplitManager.hivePathAgreesWithCatalog(VARCHAR, escapedEntry, null)).isFalse()
+
+        val sentinelEntry = DucklakeHivePartitionCodec.HivePartitionEntry(
+            "p", "p", DucklakeHivePartitionCodec.HIVE_DEFAULT_PARTITION, null,
+        )
+        assertThat(DucklakeSplitManager.hivePathAgreesWithCatalog(VARCHAR, sentinelEntry, null)).isTrue()
+        assertThat(
+            DucklakeSplitManager.hivePathAgreesWithCatalog(
+                VARCHAR, sentinelEntry, DucklakeHivePartitionCodec.HIVE_DEFAULT_PARTITION,
+            ),
+        ).isTrue()
+        assertThat(DucklakeSplitManager.hivePathAgreesWithCatalog(VARCHAR, sentinelEntry, "fallback")).isFalse()
+
+        val decimalEntry = DucklakeHivePartitionCodec.HivePartitionEntry("amt", "amt", "12.5", "12.5")
+        val decType = DecimalType.createDecimalType(10, 2)
+        assertThat(DucklakeSplitManager.hivePathAgreesWithCatalog(decType, decimalEntry, "12.50")).isTrue()
+        assertThat(DucklakeSplitManager.hivePathAgreesWithCatalog(decType, decimalEntry, "12.51")).isFalse()
+        assertThat(DucklakeSplitManager.hivePathAgreesWithCatalog(decType, decimalEntry, "not-a-decimal")).isFalse()
+    }
+
+    @Test
+    fun resolvePartitionValuesPrefersDecodedHivePathAndPreservesNonHiveActiveSpecStates() {
+        val dummyCatalog = Proxy.newProxyInstance(
+            DucklakeCatalog::class.java.classLoader,
+            arrayOf(DucklakeCatalog::class.java),
+        ) { _, method, _ -> error("Unexpected catalog call ${method.name}") } as DucklakeCatalog
+        val config = DucklakeConfig()
+        val splitManager = DucklakeSplitManager(
+            dummyCatalog,
+            config,
+            DucklakePathResolver(dummyCatalog, config),
+            NoopSplitAffinityProvider(),
+        )
+
+        val spec = DucklakePartitionSpec(
+            50L,
+            1L,
+            listOf(
+                DucklakePartitionField(0, 10L, DucklakePartitionTransform.IDENTITY), // Hive-mapped escaped
+                DucklakePartitionField(1, 20L, DucklakePartitionTransform.IDENTITY), // Hive-mapped NULL sentinel
+                DucklakePartitionField(2, 30L, DucklakePartitionTransform.IDENTITY), // Non-Hive explicit NULL
+                DucklakePartitionField(3, 40L, DucklakePartitionTransform.IDENTITY), // Non-Hive empty string
+                DucklakePartitionField(4, 50L, DucklakePartitionTransform.IDENTITY), // Non-Hive absent
+            ),
+        )
+        val dataFile = DucklakeDataFile(
+            dataFileId = 7L,
+            tableId = 1L,
+            beginSnapshot = 2L,
+            endSnapshot = null,
+            fileOrder = 0L,
+            path = "/warehouse/p=us%20east/q=__HIVE_DEFAULT_PARTITION__/part.parquet",
+            pathIsRelative = false,
+            fileFormat = "parquet",
+            recordCount = 1L,
+            fileSizeBytes = 100L,
+            footerSize = 0L,
+            rowIdStart = 0L,
+            partitionId = 50L,
+            deleteFilePath = null,
+            deleteFilePathIsRelative = null,
+            deleteFileFooterSize = null,
+            deleteFileFormat = null,
+            mappingId = 99L,
+            partialMax = null,
+            deleteFilePartialMax = null,
+        )
+        val catalogValues = mapOf(
+            7L to listOf(
+                DucklakeFilePartitionValue(7L, 0, "us%20east"),                    // legacy raw escaped
+                DucklakeFilePartitionValue(7L, 1, "__HIVE_DEFAULT_PARTITION__"),   // legacy raw sentinel
+                DucklakeFilePartitionValue(7L, 2, null),                           // non-Hive explicit NULL
+                DucklakeFilePartitionValue(7L, 3, ""),                             // non-Hive empty string
+                // key 4 intentionally absent
+            ),
+        )
+        val hiveNameMaps = mapOf(99L to mapOf(10L to "p", 20L to "q"))
+
+        val resolved = splitManager.resolvePartitionValuesByColumnId(
+            dataFile,
+            dataFile.path,
+            Optional.of(spec),
+            catalogValues,
+            hiveNameMaps,
+        )
+
+        assertThat(resolved).containsEntry(10L, "us east")
+        assertThat(resolved).containsKey(20L)
+        assertThat(resolved[20L]).isNull()
+        assertThat(resolved).containsKey(30L)
+        assertThat(resolved[30L]).isNull()
+        assertThat(resolved).containsEntry(40L, "")
+        assertThat(resolved).doesNotContainKey(50L)
     }
 }

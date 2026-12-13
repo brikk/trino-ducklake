@@ -37,12 +37,17 @@ import io.trino.plugin.base.metrics.FileFormatDataSourceStats
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.connector.ConnectorTransactionHandle
 import io.trino.spi.security.AccessDeniedException
+import io.trino.spi.type.BigintType
 import io.trino.spi.type.DecimalType
 import io.trino.spi.type.DoubleType
+import io.trino.spi.type.IntegerType
 import io.trino.spi.type.RealType
+import io.trino.spi.type.SmallintType
+import io.trino.spi.type.Type
 import org.apache.parquet.ParquetRuntimeException
 import org.apache.parquet.format.FileMetaData
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
 import org.apache.parquet.schema.MessageType
 import org.apache.parquet.schema.PrimitiveType
 import java.io.EOFException
@@ -73,9 +78,14 @@ internal data class DucklakeCatalogStatsGuardPolicy(val footerInspectionEnabled:
  * Compatibility guard for coordinator catalog-stats pruning on columns whose legacy persisted
  * statistics may be unsound:
  *  - `DECIMAL` on `add_files`-imported files (`mappingId != null`), where pre-RV-20b imports
- *    decoded bounds using target scale instead of physical `DecimalLogicalTypeAnnotation.scale`
- *    (native `mappingId == null` decimal files written at the current schema version bypass this
- *    guard with zero I/O);
+ *    decoded bounds using target scale instead of physical `DecimalLogicalTypeAnnotation.scale`,
+ *    or where legacy imports of unsigned integer leaves (`UINT64`/`UINT32`) persisted signed
+ *    bounds (native `mappingId == null` decimal files written at the current schema version
+ *    bypass this guard with zero I/O);
+ *  - `SMALLINT`, `INTEGER`, and `BIGINT` on `add_files`-imported files (`mappingId != null`),
+ *    where legacy imports of unsigned Parquet integer leaves (`UINT8`/`UINT16`/`UINT32`) could
+ *    persist signed bounds that disagree with unsigned decoding (native `mappingId == null`
+ *    integer files bypass this guard with zero I/O);
  *  - `REAL` and `DOUBLE` on BOTH native (`mappingId == null`) and imported (`mappingId != null`)
  *    files, where pre-RV-20a lexical bound merging could drop `-Infinity` across row groups and
  *    persist a finite lower bound (e.g. `-1.0`) that falsely prunes finite predicates like `v < -3`.
@@ -207,6 +217,7 @@ internal class DucklakeCatalogStatsGuard(
             val verdicts = verdictsByFileId[file.dataFileId] ?: inspectFile(file) ?: return false
             return when (val verdict = verdicts[column.columnId]) {
                 is Verdict.VerifiedDecimalBounds -> rangesDisjointDecimal(range, verdict.minValue, verdict.maxValue)
+                is Verdict.VerifiedLongBounds -> rangesDisjointLong(range, verdict.minValue, verdict.maxValue)
                 is Verdict.VerifiedDoubleBounds -> rangesDisjointDouble(range, verdict.minValue, verdict.maxValue)
                 is Verdict.VerifiedRealBounds -> rangesDisjointReal(range, verdict.minValue, verdict.maxValue)
                 Verdict.Unknown, null -> false
@@ -530,6 +541,7 @@ internal class DucklakeCatalogStatsGuard(
 
     private sealed interface Verdict {
         data class VerifiedDecimalBounds(val minValue: BigDecimal, val maxValue: BigDecimal) : Verdict
+        data class VerifiedLongBounds(val minValue: Long, val maxValue: Long) : Verdict
         data class VerifiedDoubleBounds(val minValue: Double?, val maxValue: Double?) : Verdict
         data class VerifiedRealBounds(val minValue: Float?, val maxValue: Float?) : Verdict
         data object Unknown : Verdict
@@ -554,11 +566,14 @@ internal class DucklakeCatalogStatsGuard(
         private val log: Logger = Logger.get(DucklakeCatalogStatsGuard::class.java)
 
         fun requiresGuard(column: DucklakeColumnHandle): Boolean =
-            column.columnType is DecimalType || column.columnType is RealType || column.columnType is DoubleType
+            when (column.columnType) {
+                is DecimalType, is SmallintType, is IntegerType, is BigintType, is RealType, is DoubleType -> true
+                else -> false
+            }
 
         fun requiresFooterCheck(file: DucklakeDataFile, column: DucklakeColumnHandle): Boolean =
             when (column.columnType) {
-                is DecimalType -> file.mappingId != null
+                is DecimalType, is SmallintType, is IntegerType, is BigintType -> file.mappingId != null
                 is RealType, is DoubleType -> true
                 else -> false
             }
@@ -596,6 +611,8 @@ internal class DucklakeCatalogStatsGuard(
                 footerNanCounts: List<List<Long?>>?): Verdict =
             when (val targetType = column.columnType) {
                 is DecimalType -> evaluateDecimalLeaf(thriftMetadata, parquetSchema, leaf, leafIndex, column.columnId, targetType)
+                is SmallintType, is IntegerType, is BigintType ->
+                    evaluateSignedIntegerLeaf(thriftMetadata, parquetSchema, leaf, leafIndex, column.columnId, targetType)
                 is DoubleType -> evaluateDoubleLeaf(thriftMetadata, parquetSchema, leafIndex, column.columnId, targetType, footerNanCounts)
                 is RealType -> evaluateRealLeaf(thriftMetadata, parquetSchema, leafIndex, column.columnId, targetType, footerNanCounts)
                 else -> Verdict.Unknown
@@ -622,6 +639,59 @@ internal class DucklakeCatalogStatsGuard(
             }
             return Verdict.VerifiedDecimalBounds(minVal, maxVal)
         }
+
+        private fun evaluateSignedIntegerLeaf(
+                thriftMetadata: FileMetaData,
+                parquetSchema: MessageType,
+                leaf: PrimitiveType,
+                leafIndex: Int,
+                columnId: Long,
+                targetType: Type): Verdict {
+            if (!isSignedCompatibleIntegerLeaf(leaf, targetType)) {
+                return Verdict.Unknown
+            }
+            val stat = DucklakeStatsExtractor.extractStats(
+                    thriftMetadata,
+                    listOf(LeafStatsTarget(columnId, targetType, leafIndex)),
+                    parquetSchema).single()
+            val minVal = stat.minValue?.toLongOrNull()
+            val maxVal = stat.maxValue?.toLongOrNull()
+            if (minVal == null || maxVal == null || minVal > maxVal) {
+                return Verdict.Unknown
+            }
+            if (!isWithinSignedTargetRange(targetType, minVal, maxVal)) {
+                return Verdict.Unknown
+            }
+            return Verdict.VerifiedLongBounds(minVal, maxVal)
+        }
+
+        private fun isSignedCompatibleIntegerLeaf(leaf: PrimitiveType, targetType: Type): Boolean {
+            val annotation = leaf.logicalTypeAnnotation
+            val intAnnotation = when (annotation) {
+                null -> null
+                is IntLogicalTypeAnnotation -> if (annotation.isSigned) annotation else return false
+                else -> return false
+            }
+            return when (leaf.primitiveTypeName) {
+                PrimitiveType.PrimitiveTypeName.INT32 -> when (targetType) {
+                    is SmallintType -> intAnnotation != null && intAnnotation.bitWidth in setOf(8, 16)
+                    is IntegerType, is BigintType ->
+                        intAnnotation == null || intAnnotation.bitWidth in setOf(8, 16, 32)
+                    else -> false
+                }
+                PrimitiveType.PrimitiveTypeName.INT64 ->
+                    targetType is BigintType && (intAnnotation == null || intAnnotation.bitWidth == 64)
+                else -> false
+            }
+        }
+
+        private fun isWithinSignedTargetRange(targetType: Type, minVal: Long, maxVal: Long): Boolean =
+            when (targetType) {
+                is SmallintType -> minVal >= Short.MIN_VALUE && maxVal <= Short.MAX_VALUE
+                is IntegerType -> minVal >= Int.MIN_VALUE && maxVal <= Int.MAX_VALUE
+                is BigintType -> true
+                else -> false
+            }
 
         private fun evaluateDoubleLeaf(
                 thriftMetadata: FileMetaData,
@@ -725,6 +795,18 @@ internal class DucklakeCatalogStatsGuard(
         private fun rangesDisjointDecimal(range: ColumnRangePredicate, fileMin: BigDecimal, fileMax: BigDecimal): Boolean {
             val predMin = range.minValue?.let(::parseBigDecimalOrNull)
             val predMax = range.maxValue?.let(::parseBigDecimalOrNull)
+            if (range.minValue != null && predMin == null) {
+                return false
+            }
+            if (range.maxValue != null && predMax == null) {
+                return false
+            }
+            return (predMin != null && predMin > fileMax) || (predMax != null && predMax < fileMin)
+        }
+
+        private fun rangesDisjointLong(range: ColumnRangePredicate, fileMin: Long, fileMax: Long): Boolean {
+            val predMin = range.minValue?.toLongOrNull()
+            val predMax = range.maxValue?.toLongOrNull()
             if (range.minValue != null && predMin == null) {
                 return false
             }

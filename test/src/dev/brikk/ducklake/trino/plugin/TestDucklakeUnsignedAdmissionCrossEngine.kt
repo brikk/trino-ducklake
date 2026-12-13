@@ -17,7 +17,6 @@ import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import org.assertj.core.api.Assertions.assertThat
-import org.junit.jupiter.api.Disabled
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import org.junit.jupiter.api.parallel.Execution
@@ -184,29 +183,107 @@ internal class TestDucklakeUnsignedAdmissionCrossEngine : AbstractDucklakeCrossE
         }
     }
 
-    @Disabled("Pending bounded physical-footer stats verification guard from parallel stats branch (Sol blocker 1)")
     @Test
     fun legacyAddFilesUint64SignedStatsUnderDecimalDoesNotPrunePositiveMax() {
         val dir = outputDir("legacy_signed_u64_stats")
         val uint64File = writeDuckdbParquet(
                 dir.resolve("u64_legacy_max.parquet"),
                 "SELECT 18446744073709551614::UBIGINT AS v UNION ALL SELECT 18446744073709551615::UBIGINT")
+        val signedControl = writeDuckdbParquet(
+                dir.resolve("dec20_control.parquet"),
+                "SELECT 10::DECIMAL(20, 0) AS v UNION ALL SELECT 20::DECIMAL(20, 0)")
         val tableName = "legacy_u64_signed_stats"
         val table = "test_schema.$tableName"
         try {
             computeActual("CREATE TABLE $table (v DECIMAL(20, 0))")
-            addFiles(tableName, uint64File)
+            addFiles(tableName, uint64File, signedControl)
             // Simulate legacy add_files catalog stats persisted before f275d54:
             // raw UINT64 bytes (2^64-2, 2^64-1) decoded as signed INT64 -> [-2, -1].
-            overrideFileColumnStatsBounds(tableName, "v", "-2", "-1")
+            overrideFileColumnStatsBounds(tableName, "v", uint64File, "-2", "-1")
 
-            assertThat(computeScalar("SELECT count(*) FROM $table WHERE v = DECIMAL '18446744073709551615'"))
-                    .`as`("legacy [-2,-1] stats must not falsely prune unsigned max 2^64-1")
-                    .isEqualTo(1L)
+            // Bounded footer guard retains the unsigned UINT64 file while pruning the disjoint DECIMAL(20,0) control.
+            assertScan(
+                    "SELECT count(*) FROM $table WHERE v = DECIMAL '18446744073709551615'",
+                    expectedScalar = 1L,
+                    expectedSplits = 1L)
+            assertScan(
+                    "SELECT count(*) FROM $table WHERE v = DECIMAL '18446744073709551614'",
+                    expectedScalar = 1L,
+                    expectedSplits = 1L)
+            assertScan(
+                    "SELECT count(*) FROM $table WHERE v = DECIMAL '10'",
+                    expectedScalar = 1L,
+                    expectedSplits = 2L)
+            assertThat(computeScalar("SELECT count(*) FROM $table")).isEqualTo(4L)
         }
         finally {
             tryDropTable(table)
         }
+    }
+
+    @Test
+    fun legacyAddFilesUint32SignedStatsUnderBigintDoesNotPruneHighValuesAndPrunesSignedControls() {
+        val dir = outputDir("legacy_signed_u32_stats")
+        val uint32File = writeDuckdbParquet(
+                dir.resolve("u32_legacy_high.parquet"),
+                "SELECT 3000000000::UINTEGER AS v UNION ALL SELECT 4294967295::UINTEGER")
+        val bigintControl = writeDuckdbParquet(
+                dir.resolve("bigint_control.parquet"),
+                "SELECT 10::BIGINT AS v UNION ALL SELECT 20::BIGINT")
+        val int32Control = writeDuckdbParquet(
+                dir.resolve("int32_control.parquet"),
+                "SELECT 100::INTEGER AS v UNION ALL SELECT 200::INTEGER")
+        val tableName = "legacy_u32_signed_stats"
+        val table = "test_schema.$tableName"
+        try {
+            computeActual("CREATE TABLE $table (v BIGINT)")
+            addFiles(tableName, uint32File, bigintControl, int32Control)
+            // Simulate legacy add_files signed INT32 bounds for [3000000000u, 4294967295u] -> [-1294967296, -1].
+            overrideFileColumnStatsBounds(tableName, "v", uint32File, "-1294967296", "-1")
+
+            // Unsigned UINT32 file is retained despite legacy negative catalog bounds, while BOTH disjoint
+            // signed import controls (INT64 [10,20] and widened INT32 [100,200]) still prune cleanly.
+            assertScan(
+                    "SELECT count(*) FROM $table WHERE v = BIGINT '4294967295'",
+                    expectedScalar = 1L,
+                    expectedSplits = 1L)
+            assertScan(
+                    "SELECT count(*) FROM $table WHERE v = BIGINT '3000000000'",
+                    expectedScalar = 1L,
+                    expectedSplits = 1L)
+            // Matching signed control [10, 20] + retained unsigned file = 2 splits (disjoint [100, 200] pruned).
+            assertScan(
+                    "SELECT count(*) FROM $table WHERE v = BIGINT '10'",
+                    expectedScalar = 1L,
+                    expectedSplits = 2L)
+            // Disjoint signed control [100, 200] + retained unsigned file = 2 splits (disjoint [10, 20] pruned).
+            assertScan(
+                    "SELECT count(*) FROM $table WHERE v = BIGINT '100'",
+                    expectedScalar = 1L,
+                    expectedSplits = 2L)
+            assertScan(
+                    "SELECT count(*) FROM $table WHERE v < BIGINT '0'",
+                    expectedScalar = 0L,
+                    expectedSplits = 1L)
+            assertThat(computeScalar("SELECT count(*) FROM $table")).isEqualTo(6L)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    private fun assertScan(sql: String, expectedScalar: Long, expectedSplits: Long) {
+        val runner = distributedQueryRunner
+        val result = runner.executeWithPlan(session, sql)
+        assertThat(result.result().onlyColumnAsSet).`as`("result of %s", sql).containsExactly(expectedScalar)
+        val scans = runner.coordinator.queryManager.getFullQueryInfo(result.queryId())
+                .queryStats
+                .operatorSummaries
+                .filter { it.operatorType == "ScanFilterAndProjectOperator" || it.operatorType == "TableScanOperator" }
+        val drivers = scans.sumOf { it.totalDrivers }
+        val bytesRead = scans.sumOf { it.physicalInputDataSize.toBytes() }
+        val scanned = if (drivers == 1L && bytesRead == 0L) 0L else drivers
+        assertThat(scanned).`as`("splits scanned by %s", sql).isEqualTo(expectedSplits)
     }
 
     private fun outputDir(name: String): Path {
@@ -254,21 +331,25 @@ internal class TestDucklakeUnsignedAdmissionCrossEngine : AbstractDucklakeCrossE
     private fun overrideFileColumnStatsBounds(
             tableName: String,
             columnName: String,
+            filePath: Path,
             minValue: String,
             maxValue: String) {
         val isolated = getIsolatedCatalog()
         DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { connection ->
             connection.prepareStatement(
                     "UPDATE ducklake_file_column_stats s SET min_value = ?, max_value = ? " +
-                            "FROM ducklake_column c, ducklake_table t " +
+                            "FROM ducklake_column c, ducklake_table t, ducklake_data_file f " +
                             "WHERE s.table_id = t.table_id AND s.column_id = c.column_id " +
+                            "AND s.data_file_id = f.data_file_id " +
                             "AND c.table_id = t.table_id AND t.table_name = ? AND c.column_name = ? " +
-                            "AND t.end_snapshot IS NULL AND c.end_snapshot IS NULL")
+                            "AND f.path = ? " +
+                            "AND t.end_snapshot IS NULL AND c.end_snapshot IS NULL AND f.end_snapshot IS NULL")
                     .use { statement ->
                         statement.setString(1, minValue)
                         statement.setString(2, maxValue)
                         statement.setString(3, tableName)
                         statement.setString(4, columnName)
+                        statement.setString(5, filePath.toAbsolutePath().toString())
                         assertThat(statement.executeUpdate()).isEqualTo(1)
                     }
         }

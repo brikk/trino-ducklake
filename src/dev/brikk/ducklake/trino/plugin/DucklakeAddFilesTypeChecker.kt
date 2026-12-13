@@ -115,8 +115,8 @@ class DucklakeAddFilesTypeChecker private constructor() {
                 return source.precision <= target.precision
             }
             if (target is DecimalType && source is DecimalType) {
-                return source.scale <= target.scale
-                        && (source.precision - source.scale) <= (target.precision - target.scale)
+                return source.precision <= target.precision
+                        && source.scale <= target.scale
             }
             if (target is VarcharType && source is VarcharType) {
                 // Trino VARCHAR(N) — unbounded target accepts any bounded source.

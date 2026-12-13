@@ -13,7 +13,13 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import dev.brikk.ducklake.catalog.ColumnRangePredicate
+import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeColumn
+import dev.brikk.ducklake.catalog.DucklakeDataFile
+import io.trino.filesystem.local.LocalFileSystemFactory
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import io.trino.spi.type.ArrayType
@@ -26,6 +32,7 @@ import io.trino.spi.type.SmallintType.SMALLINT
 import io.trino.spi.type.TinyintType.TINYINT
 import io.trino.spi.type.Type
 import io.trino.spi.type.TypeOperators
+import io.trino.testing.connector.TestingConnectorSession.SESSION
 import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
 import org.apache.parquet.io.ColumnIOFactory
 import org.apache.parquet.schema.LogicalTypeAnnotation
@@ -35,6 +42,11 @@ import org.apache.parquet.schema.Types
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.lang.reflect.Proxy
+import java.nio.file.Files
+import java.nio.file.Path
+import java.sql.DriverManager
 import java.util.Optional
 
 /**
@@ -189,11 +201,11 @@ class TestDucklakeUnsignedAdmissionAndCoercion {
         assertAddFilesRejected(u8Schema, "decimal(2,0)")
         assertAddFilesRejected(u8Schema, "decimal(3,1)")
 
-        // Direct DecimalType -> DecimalType compatibility also checks integer digits (not just precision).
+        // Unsigned decimal admission helper directly rejects narrow integer-digit targets.
         assertThatThrownBy {
-            DucklakeAddFilesTypeChecker.checkCompatible(
+            DucklakeAddFilesTypeChecker.checkUnsignedDecimalCompatible(
                     DecimalType.createDecimalType(20, 2),
-                    DecimalType.createDecimalType(20, 0),
+                    20,
                     "v",
                     "f.parquet",
                     "t")
@@ -237,5 +249,116 @@ class TestDucklakeUnsignedAdmissionAndCoercion {
         assertThatThrownBy { mapper.map(schema, listOf(column), listOf(column)) }
                 .`as`("add_files %s -> %s", schema, ducklakeColumnType)
                 .isInstanceOf(DucklakeAddFilesException::class.java)
+    }
+
+    @Test
+    fun catalogStatsGuardRetainsImportedUnsignedLeavesAndPrunesDisjointSignedImports(@TempDir tempDir: Path) {
+        val u64File = writeDuckdbParquet(
+                tempDir.resolve("u64.parquet"),
+                "SELECT 18446744073709551614::UBIGINT AS v UNION ALL SELECT 18446744073709551615::UBIGINT")
+        val decControl = writeDuckdbParquet(
+                tempDir.resolve("dec.parquet"),
+                "SELECT 10::DECIMAL(20, 0) AS v UNION ALL SELECT 20::DECIMAL(20, 0)")
+        val u32File = writeDuckdbParquet(
+                tempDir.resolve("u32.parquet"),
+                "SELECT 3000000000::UINTEGER AS v UNION ALL SELECT 4294967295::UINTEGER")
+        val u16File = writeDuckdbParquet(
+                tempDir.resolve("u16.parquet"),
+                "SELECT 40000::USMALLINT AS v UNION ALL SELECT 65535::USMALLINT")
+        val u8File = writeDuckdbParquet(
+                tempDir.resolve("u8.parquet"),
+                "SELECT 200::UTINYINT AS v UNION ALL SELECT 255::UTINYINT")
+        val i64Control = writeDuckdbParquet(
+                tempDir.resolve("i64.parquet"),
+                "SELECT 10::BIGINT AS v UNION ALL SELECT 20::BIGINT")
+        val i32Control = writeDuckdbParquet(
+                tempDir.resolve("i32.parquet"),
+                "SELECT 100::INTEGER AS v UNION ALL SELECT 200::INTEGER")
+        val i16Control = writeDuckdbParquet(
+                tempDir.resolve("i16.parquet"),
+                "SELECT 10::SMALLINT AS v UNION ALL SELECT 20::SMALLINT")
+
+        val decCol = DucklakeColumnHandle(1L, "v", DecimalType.createDecimalType(20, 0), true)
+        val bigintCol = DucklakeColumnHandle(1L, "v", BIGINT, true)
+        val intCol = DucklakeColumnHandle(1L, "v", INTEGER, true)
+        val smallintCol = DucklakeColumnHandle(1L, "v", SMALLINT, true)
+        val tinyintCol = DucklakeColumnHandle(1L, "v", TINYINT, true)
+
+        // Native (mappingId == null) integer files bypass the footer guard completely.
+        val nativeFile = dataFile(1L, i64Control, mappingId = null)
+        assertThat(DucklakeCatalogStatsGuard.requiresFooterCheck(nativeFile, bigintCol)).isFalse()
+        assertThat(DucklakeCatalogStatsGuard.requiresFooterCheck(nativeFile, intCol)).isFalse()
+        assertThat(DucklakeCatalogStatsGuard.requiresFooterCheck(nativeFile, smallintCol)).isFalse()
+        assertThat(DucklakeCatalogStatsGuard.requiresGuard(tinyintCol)).isFalse()
+
+        val guard = newStatsGuard(footerInspectionEnabled = true)
+        val nameMaps = mapOf(10L to mapOf(1L to "v"))
+
+        // DECIMAL(20,0): retain imported UINT64/UINT32, prune disjoint genuine DECIMAL(20,0).
+        val decSession = guard.newSession(SESSION, tempDir.toString(), listOf(decCol), nameMaps)
+        val u64Pred = ColumnRangePredicate(1L, "18446744073709551615", "18446744073709551615")
+        assertThat(decSession.canSafelyExclude(dataFile(10L, u64File, 10L), decCol, u64Pred)).isFalse()
+        assertThat(decSession.canSafelyExclude(dataFile(11L, u32File, 10L), decCol, u64Pred)).isFalse()
+        assertThat(decSession.canSafelyExclude(dataFile(12L, decControl, 10L), decCol, u64Pred)).isTrue()
+        assertThat(decSession.canSafelyExclude(dataFile(12L, decControl, 10L), decCol, ColumnRangePredicate(1L, "15", "15")))
+                .isFalse()
+
+        // BIGINT: retain imported UINT32/UINT16/UINT8, prune disjoint signed INT64 and widened INT32.
+        val bigintSession = guard.newSession(SESSION, tempDir.toString(), listOf(bigintCol), nameMaps)
+        val u32Pred = ColumnRangePredicate(1L, "4294967295", "4294967295")
+        assertThat(bigintSession.canSafelyExclude(dataFile(20L, u32File, 10L), bigintCol, u32Pred)).isFalse()
+        assertThat(bigintSession.canSafelyExclude(dataFile(21L, u16File, 10L), bigintCol, u32Pred)).isFalse()
+        assertThat(bigintSession.canSafelyExclude(dataFile(22L, u8File, 10L), bigintCol, u32Pred)).isFalse()
+        assertThat(bigintSession.canSafelyExclude(dataFile(23L, i64Control, 10L), bigintCol, u32Pred)).isTrue()
+        assertThat(bigintSession.canSafelyExclude(dataFile(24L, i32Control, 10L), bigintCol, u32Pred)).isTrue()
+        assertThat(bigintSession.canSafelyExclude(dataFile(23L, i64Control, 10L), bigintCol, ColumnRangePredicate(1L, "15", "15")))
+                .isFalse()
+
+        // INTEGER: retain imported UINT16/UINT8, prune disjoint signed INT32/INT16.
+        val intSession = guard.newSession(SESSION, tempDir.toString(), listOf(intCol), nameMaps)
+        val intPred = ColumnRangePredicate(1L, "50000", "50000")
+        assertThat(intSession.canSafelyExclude(dataFile(30L, u16File, 10L), intCol, intPred)).isFalse()
+        assertThat(intSession.canSafelyExclude(dataFile(31L, u8File, 10L), intCol, intPred)).isFalse()
+        assertThat(intSession.canSafelyExclude(dataFile(32L, i32Control, 10L), intCol, intPred)).isTrue()
+
+        // SMALLINT: retain imported UINT8 and unannotated INT32, prune disjoint signed INT16.
+        val smallSession = guard.newSession(SESSION, tempDir.toString(), listOf(smallintCol), nameMaps)
+        val smallPred = ColumnRangePredicate(1L, "250", "250")
+        assertThat(smallSession.canSafelyExclude(dataFile(40L, u8File, 10L), smallintCol, smallPred)).isFalse()
+        assertThat(smallSession.canSafelyExclude(dataFile(41L, i32Control, 10L), smallintCol, smallPred)).isFalse()
+        assertThat(smallSession.canSafelyExclude(dataFile(42L, i16Control, 10L), smallintCol, smallPred)).isTrue()
+
+        // Cache-safe policy (footerInspectionEnabled = false) retains imported BIGINT exclusion with zero I/O.
+        val disabledGuard = newStatsGuard(footerInspectionEnabled = false)
+        val disabledSession = disabledGuard.newSession(SESSION, tempDir.toString(), listOf(bigintCol), nameMaps)
+        assertThat(disabledSession.canSafelyExclude(dataFile(50L, i64Control, 10L), bigintCol, u32Pred)).isFalse()
+    }
+
+    private fun newStatsGuard(footerInspectionEnabled: Boolean): DucklakeCatalogStatsGuard {
+        val config = DucklakeConfig().setDataPath("/tmp")
+        val catalog = Proxy.newProxyInstance(
+                DucklakeCatalog::class.java.classLoader,
+                arrayOf(DucklakeCatalog::class.java)) { _, _, _ -> null } as DucklakeCatalog
+        return DucklakeCatalogStatsGuard(
+                DefaultDucklakeFileSystemFactory(LocalFileSystemFactory(Path.of("/"))),
+                DucklakePathResolver(catalog, config),
+                ParquetReaderConfig().toParquetReaderOptions(),
+                FileFormatDataSourceStats(),
+                footerInspectionEnabled = footerInspectionEnabled)
+    }
+
+    private fun dataFile(id: Long, path: Path, mappingId: Long?): DucklakeDataFile =
+        DucklakeDataFile(
+                id, 1L, 1L, null, 0L, path.toAbsolutePath().toString(), false, "parquet",
+                2L, Files.size(path), 0L, 0L, null, null, null, null, null, mappingId)
+
+    private fun writeDuckdbParquet(path: Path, query: String): Path {
+        val absolute = path.toAbsolutePath()
+        DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.execute("COPY ($query) TO '$absolute' (FORMAT PARQUET)")
+            }
+        }
+        return absolute
     }
 }

@@ -102,9 +102,27 @@ data class DucklakeSplit @JsonCreator constructor(
         // Physical file identity for DELETE/UPDATE/MERGE. Ordinary read-only synthetic splits
         // need not carry it; mutation scans require it rather than inventing an identity.
         @get:JvmName("dataFileId")
-        @param:JsonProperty("dataFileId") val dataFileId: Long? = null)
+        @param:JsonProperty("dataFileId") val dataFileId: Long? = null,
+        // True when the data file carries an authoritative registered name mapping
+        // (`ducklake_data_file.mapping_id != null`), even when the map has zero physical
+        // (`is_partition = false`) entries (e.g. a Hive-only add_files import or an
+        // allow_missing import with zero matched physical columns). Distinguishes a
+        // registered empty mapping from an unmapped file (`mapping_id == null`).
+        @get:JvmName("hasNameMap")
+        @param:JsonProperty("hasNameMap") val hasNameMap: Boolean = fieldIdToParquetSourceName.isNotEmpty(),
+        // Catalog column IDs mapped via `is_partition = true` in `ducklake_name_mapping`
+        // (Hive-partitioned imports). These fields are sourced strictly from the Hive path
+        // and must NEVER bind to a Parquet body column or its row-group statistics.
+        // Nullable for backward-compatible deserialization of legacy split payloads omitting it.
+        @get:JvmName("hivePartitionColumnIds")
+        @param:JsonProperty("hivePartitionColumnIds") val hivePartitionColumnIds: Set<Long>? = emptySet())
         : ConnectorSplit
 {
+    /** True when [fieldIdToParquetSourceName] is an authoritative registered mapping (even if empty). */
+    fun hasAuthoritativeNameMap(): Boolean = hasNameMap || fieldIdToParquetSourceName.isNotEmpty()
+
+    /** True when [columnId] is mapped as a Hive path partition (`is_partition = true`) on this split. */
+    fun isHivePartitionColumn(columnId: Long): Boolean = hivePartitionColumnIds?.contains(columnId) == true
     override fun isRemotelyAccessible(): Boolean {
         return true
     }
@@ -125,6 +143,7 @@ data class DucklakeSplit @JsonCreator constructor(
                 .mapToLong { entry -> SIZE_OF_LONG + estimatedSizeOf(entry.value) }
                 .sum()
         val inlinedDeletesRetained: Long = inlinedDeletedRowPositions.size.toLong() * SIZE_OF_LONG
+        val hiveColumnIdsRetained: Long = (hivePartitionColumnIds?.size?.toLong() ?: 0L) * SIZE_OF_LONG
         // INSTANCE_SIZE accounts for the primitive long fields (recordCount,
         // fileSizeBytes, footerSize), so no extra SIZE_OF_LONG additions are needed for them.
         return (INSTANCE_SIZE
@@ -138,6 +157,7 @@ data class DucklakeSplit @JsonCreator constructor(
                 + partitionValuesRetained
                 + sourceNameRetained
                 + inlinedDeletesRetained
+                + hiveColumnIdsRetained
                 + sizeOf(affinityKey) { s -> estimatedSizeOf(s) })
     }
 

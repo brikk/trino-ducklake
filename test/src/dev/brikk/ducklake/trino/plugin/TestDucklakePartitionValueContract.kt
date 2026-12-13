@@ -14,18 +14,33 @@
 package dev.brikk.ducklake.trino.plugin
 
 import com.fasterxml.jackson.databind.JsonDeserializer
+import com.fasterxml.jackson.databind.node.ObjectNode
 import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
 import dev.brikk.ducklake.catalog.DucklakePartitionField
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakePartitionTransform
+import dev.brikk.ducklake.catalog.DucklakeSnapshot
 import io.airlift.json.ObjectMapperProvider
 import io.airlift.slice.Slices
+import io.airlift.units.DataSize
+import io.trino.filesystem.Location
+import io.trino.filesystem.TrinoFileSystemFactory
 import io.trino.filesystem.cache.NoopSplitAffinityProvider
+import io.trino.filesystem.memory.MemoryFileSystem
+import io.trino.parquet.ParquetReaderOptions
+import io.trino.parquet.writer.ParquetSchemaConverter
+import io.trino.parquet.writer.ParquetWriter
+import io.trino.parquet.writer.ParquetWriterOptions
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.spi.Page
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.DynamicFilter
+import io.trino.spi.predicate.Domain
 import io.trino.spi.predicate.TupleDomain
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.BooleanType.BOOLEAN
@@ -39,14 +54,23 @@ import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
 import io.trino.spi.type.TinyintType.TINYINT
 import io.trino.spi.type.Type
+import io.trino.spi.type.TypeUtils.writeNativeValue
 import io.trino.spi.type.VarcharType.VARCHAR
+import io.trino.testing.connector.TestingConnectorSession.SESSION
 import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
 import io.trino.type.TypeDeserializer
+import org.apache.parquet.format.CompressionCodec
+import org.apache.parquet.schema.LogicalTypeAnnotation
+import org.apache.parquet.schema.MessageType
+import org.apache.parquet.schema.PrimitiveType
+import org.apache.parquet.schema.Types
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
+import java.time.Instant
 import java.util.Optional
+import java.util.function.Supplier
 
 /**
  * Unit contracts for RV-16a-e: Hive path decoding, three-state partition values
@@ -398,5 +422,167 @@ internal class TestDucklakePartitionValueContract {
         assertThat(resolved[30L]).isNull()
         assertThat(resolved).containsEntry(40L, "")
         assertThat(resolved).doesNotContainKey(50L)
+    }
+
+    @Test
+    fun splitWireFormatDistinguishesMissingMappingRegisteredEmptyAndHiveOnly() {
+        val unmapped = testingDucklakeSplit(
+            "file:///unmapped.parquet", emptyList(), 0L, 1L, 10L, "parquet", TupleDomain.all(),
+            fieldIdToParquetSourceName = emptyMap(),
+            hasNameMap = false,
+            hivePartitionColumnIds = emptySet(),
+        )
+        val registeredEmpty = testingDucklakeSplit(
+            "file:///empty.parquet", emptyList(), 0L, 1L, 10L, "parquet", TupleDomain.all(),
+            fieldIdToParquetSourceName = emptyMap(),
+            hasNameMap = true,
+            hivePartitionColumnIds = emptySet(),
+        )
+        val hiveOnly = testingDucklakeSplit(
+            "file:///region=us%20east/hive.parquet", emptyList(), 0L, 1L, 10L, "parquet", TupleDomain.all(),
+            partitionValuesByColumnId = mapOf(1L to "us east"),
+            fieldIdToParquetSourceName = emptyMap(),
+            hasNameMap = true,
+            hivePartitionColumnIds = setOf(1L),
+        )
+        val mappedPhysical = testingDucklakeSplit(
+            "file:///mapped.parquet", emptyList(), 0L, 1L, 10L, "parquet", TupleDomain.all(),
+            fieldIdToParquetSourceName = mapOf(1L to "SRC_REGION"),
+            hasNameMap = true,
+            hivePartitionColumnIds = setOf(2L),
+        )
+
+        for (split in listOf(unmapped, registeredEmpty, hiveOnly, mappedPhysical)) {
+            val decoded = mapper.readValue(mapper.writeValueAsBytes(split), DucklakeSplit::class.java)
+            assertThat(decoded).isEqualTo(split)
+            assertThat(decoded.hasAuthoritativeNameMap()).isEqualTo(split.hasAuthoritativeNameMap())
+            assertThat(decoded.isHivePartitionColumn(1L)).isEqualTo(split.isHivePartitionColumn(1L))
+            assertThat(decoded.isHivePartitionColumn(2L)).isEqualTo(split.isHivePartitionColumn(2L))
+            assertThat(decoded.retainedSizeInBytes).isGreaterThan(0L)
+        }
+
+        // Legacy wire payloads omitting hasNameMap / hivePartitionColumnIds stay backward-compatible.
+        val legacyMappedJson = mapper.valueToTree<ObjectNode>(mappedPhysical).apply {
+            remove("hasNameMap")
+            remove("hivePartitionColumnIds")
+        }
+        val legacyMapped = mapper.treeToValue(legacyMappedJson, DucklakeSplit::class.java)
+        assertThat(legacyMapped.hasAuthoritativeNameMap()).isTrue()
+        assertThat(legacyMapped.isHivePartitionColumn(2L)).isFalse()
+
+        val legacyUnmappedJson = mapper.valueToTree<ObjectNode>(unmapped).apply {
+            remove("hasNameMap")
+            remove("hivePartitionColumnIds")
+        }
+        val legacyUnmapped = mapper.treeToValue(legacyUnmappedJson, DucklakeSplit::class.java)
+        assertThat(legacyUnmapped.hasAuthoritativeNameMap()).isFalse()
+        assertThat(legacyUnmapped.isHivePartitionColumn(1L)).isFalse()
+    }
+
+    @Test
+    fun workerDistinguishesUnmappedRegisteredEmptyAndHiveOnlyWithFieldIdsAndConflictingStats() {
+        val fs = MemoryFileSystem()
+        val location = Location.of("memory:///region=us%20east/id_and_name_conflict.parquet")
+        // Write a 1-column Parquet file with BOTH matching column name ("region") AND matching
+        // Parquet field_id (1) whose physical body and row-group min/max stats are "body".
+        val fieldWithId = Types.optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .`as`(LogicalTypeAnnotation.stringType())
+            .id(1)
+            .named("region")
+        val schema = MessageType("root", fieldWithId)
+        val primitiveTypes = ParquetSchemaConverter(listOf(VARCHAR), listOf("region"), false, false).primitiveTypes
+        ParquetWriter(
+            fs.newOutputFile(location).create(),
+            schema,
+            primitiveTypes,
+            ParquetWriterOptions.builder().build(),
+            CompressionCodec.UNCOMPRESSED,
+            "test",
+            Optional.empty(),
+            Optional.empty(),
+        ).use { writer ->
+            writer.write(Page(writeNativeValue(VARCHAR, Slices.utf8Slice("body"))))
+        }
+        val fileLength = fs.newInputFile(location).length()
+
+        val regionCol = DucklakeColumnHandle(1L, "region", VARCHAR, true, "fallback")
+        val catalog = Proxy.newProxyInstance(
+            DucklakeCatalog::class.java.classLoader,
+            arrayOf(DucklakeCatalog::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "readSession" -> (args[0] as Supplier<*>).get()
+                "getSnapshot" -> DucklakeSnapshot(args[0] as Long, Instant.EPOCH, 1L, 10L, 10L)
+                "getSpecVersion" -> "1.0"
+                "getAllColumnsWithParentage" -> listOf(DucklakeColumn(1L, 1L, null, 1, 1, "region", "VARCHAR", true, null))
+                else -> error("Unexpected catalog call ${method.name}")
+            }
+        } as DucklakeCatalog
+        val provider = DucklakePageSourceProvider(
+            TrinoFileSystemFactory { fs },
+            FileFormatDataSourceStats(),
+            ParquetReaderOptions.builder().withSmallFileThreshold(DataSize.ofBytes(0)).build(),
+            catalog,
+            DucklakeConfig(),
+            DucklakeTypeConverter(TESTING_TYPE_MANAGER),
+        )
+
+        fun readRegion(split: DucklakeSplit): List<String?> =
+            provider.createPageSource(
+                null,
+                SESSION,
+                split,
+                DucklakeTableHandle("main", "t", 1L, 2L),
+                Optional.empty(),
+                listOf(regionCol),
+                DynamicFilter.EMPTY,
+            ).use { source ->
+                buildList {
+                    while (!source.isFinished) {
+                        val block = source.nextSourcePage?.getBlock(0) ?: continue
+                        for (pos in 0 until block.positionCount) {
+                            add(if (block.isNull(pos)) null else VARCHAR.getSlice(block, pos).toStringUtf8())
+                        }
+                    }
+                }
+            }
+
+        val usEastPredicate = TupleDomain.withColumnDomains(
+            mapOf(regionCol to Domain.singleValue(VARCHAR, Slices.utf8Slice("us east"))),
+        )
+
+        // 1) Unmapped control (hasNameMap = false): binds body by field_id/name and prunes on body stats.
+        val unmappedSplit = testingDucklakeSplit(
+            location.toString(), emptyList(), 0L, 1L, fileLength, "parquet", TupleDomain.all(),
+            hasNameMap = false,
+            hivePartitionColumnIds = emptySet(),
+        )
+        assertThat(readRegion(unmappedSplit)).containsExactly("body")
+        assertThat(readRegion(unmappedSplit.copy(fileStatisticsDomain = usEastPredicate))).isEmpty()
+
+        // 2) Registered empty name map (hasNameMap = true, empty physical map): never binds body
+        //    by field_id or name, projects initialDefault, and ignores conflicting body row-group stats.
+        val registeredEmptySplit = testingDucklakeSplit(
+            location.toString(), emptyList(), 0L, 1L, fileLength, "parquet", usEastPredicate,
+            fieldIdToParquetSourceName = emptyMap(),
+            hasNameMap = true,
+            hivePartitionColumnIds = emptySet(),
+        )
+        assertThat(readRegion(registeredEmptySplit)).containsExactly("fallback")
+
+        // 3) Hive-only mapping (hasNameMap = true, empty physical map, hivePartitionColumnIds = {1L}):
+        //    never binds body or body stats; projects decoded "us east" even under region='us east' stats predicate.
+        val hiveOnlySplit = testingDucklakeSplit(
+            location.toString(), emptyList(), 0L, 1L, fileLength, "parquet", usEastPredicate,
+            partitionValuesByColumnId = mapOf(1L to "us east"),
+            fieldIdToParquetSourceName = emptyMap(),
+            hasNameMap = true,
+            hivePartitionColumnIds = setOf(1L),
+        )
+        assertThat(readRegion(hiveOnlySplit)).containsExactly("us east")
+
+        // 4) Explicit Hive guard blocks body binding even if a conflicting physical entry is present.
+        val hiveGuardSplit = hiveOnlySplit.copy(fieldIdToParquetSourceName = mapOf(1L to "region"))
+        assertThat(readRegion(hiveGuardSplit)).containsExactly("us east")
     }
 }

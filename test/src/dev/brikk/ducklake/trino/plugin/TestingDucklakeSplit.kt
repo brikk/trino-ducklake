@@ -34,9 +34,11 @@ internal fun testingDucklakeSplit(
     snapshotFilterMax: Long? = null,
     deleteFileSnapshotFilters: Map<String, Long> = emptyMap(),
     dataFileId: Long? = null,
+    hasNameMap: Boolean = fieldIdToParquetSourceName.isNotEmpty(),
+    hivePartitionColumnIds: Set<Long>? = emptySet(),
 ): DucklakeSplit = DucklakeSplit(
     dataFilePath, deleteFilePaths, rowIdStart, recordCount, fileSizeBytes, fileFormat,
     fileStatisticsDomain, footerSize, deleteFileFooterSizes, partitionValuesByColumnId,
     fieldIdToParquetSourceName, inlinedDeletedRowPositions, affinityKey, beginSnapshot,
-    snapshotFilterMax, deleteFileSnapshotFilters, dataFileId,
+    snapshotFilterMax, deleteFileSnapshotFilters, dataFileId, hasNameMap, hivePartitionColumnIds,
 )

@@ -768,9 +768,14 @@ class DucklakeSplitManager private constructor(
                 partitionValuesByFile,
                 partitionNameMapsByMappingId)
 
+        val hasNameMap: Boolean = primary.mappingId != null
         val fieldIdToParquetSourceName: Map<Long, String> = primary.mappingId
                 ?.let { mid -> nameMapsByMappingId.getOrDefault(mid, mapOf()) }
                 ?: mapOf()
+        val hivePartitionColumnIds: Set<Long> = primary.mappingId
+                ?.let { mid -> partitionNameMapsByMappingId[mid]?.keys }
+                ?.toSet()
+                ?: emptySet()
 
         @Suppress("UNCHECKED_CAST")
         val inlinedDeletedRowPositions: Set<Long> = inlinedDeletesByFileId.getOrDefault(primary.dataFileId, emptySet<Long>()) as Set<Long>
@@ -800,7 +805,9 @@ class DucklakeSplitManager private constructor(
                 primary.beginSnapshot,
                 snapshotFilterMax,
                 deleteFileSnapshotFilters,
-                primary.dataFileId)
+                primary.dataFileId,
+                hasNameMap,
+                hivePartitionColumnIds)
     }
 
     /**

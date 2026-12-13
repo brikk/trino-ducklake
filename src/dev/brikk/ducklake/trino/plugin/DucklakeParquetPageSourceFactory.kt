@@ -237,7 +237,7 @@ internal class DucklakeParquetPageSourceFactory(
             }
         }
 
-        fun hasNameMap(split: DucklakeSplit): Boolean = split.fieldIdToParquetSourceName.isNotEmpty()
+        fun hasNameMap(split: DucklakeSplit): Boolean = split.hasAuthoritativeNameMap()
     }
 
     private fun resolveColumns(
@@ -503,6 +503,11 @@ internal class DucklakeParquetPageSourceFactory(
                 eraColumns: List<DucklakeColumn>,
                 authoritativeIds: Boolean = false): ColumnIO?
         {
+            // Hive-mapped partition columns (`is_partition = true`) come strictly from the file
+            // path and must never bind to a same-named/same-ID Parquet body column or its stats.
+            if (split.isHivePartitionColumn(column.columnId)) {
+                return null
+            }
             if (hasNameMap) {
                 return split.fieldIdToParquetSourceName[column.columnId]
                         ?.let { DucklakeParquetTypeUtils.childByName(messageColumnIO, it) }

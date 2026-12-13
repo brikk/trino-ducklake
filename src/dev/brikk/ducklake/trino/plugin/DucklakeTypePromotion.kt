@@ -21,8 +21,10 @@ import io.trino.spi.type.RealType.REAL
 import io.trino.spi.type.SmallintType.SMALLINT
 import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
+import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS
 import io.trino.spi.type.TinyintType.TINYINT
 import io.trino.spi.type.Type
+import java.util.Locale
 
 /**
  * Widening-only type-promotion rules for `ALTER TABLE … ALTER COLUMN … SET DATA TYPE`, expressed in
@@ -33,10 +35,14 @@ import io.trino.spi.type.Type
  *
  * The rules are the Trino projection of DuckLake's promotion set (see
  * `ducklake/test/sql/alter/promote_type_all.test`): the signed-integer widening chain, integer → floating,
- * `REAL → DOUBLE`, `DATE → TIMESTAMP`, and `TIMESTAMP → TIMESTAMP WITH TIME ZONE`. Unsigned/HUGEINT
- * rungs of DuckDB's chain have no distinct Trino type (they surface as the next-larger signed /
- * decimal), so they are not separately enumerated. When in doubt we are conservative — declining a
- * promotion is safe (the user can rewrite the data); allowing a narrowing is not.
+ * `REAL → DOUBLE`, `DATE → TIMESTAMP`, and lossless `TIMESTAMP(p) → TIMESTAMP(q) WITH TIME ZONE`
+ * where `p <= q <= 6` (DuckLake stores `timestamptz` exclusively at microsecond precision 6, so
+ * sub-microsecond sources such as `TIMESTAMP(9)` would truncate stored nanoseconds, narrowing
+ * targets `q < p` violate widening semantics, and targets `q > 6` have no DuckLake representation).
+ * Unsigned/HUGEINT rungs of DuckDB's chain have no distinct Trino type (they surface as the
+ * next-larger signed / decimal), so they are not separately enumerated. When in doubt we are
+ * conservative — declining a promotion is safe (the user can rewrite the data); allowing a
+ * narrowing is not.
  */
 object DucklakeTypePromotion {
 
@@ -52,9 +58,33 @@ object DucklakeTypePromotion {
             sourceRank != null && (target == REAL || target == DOUBLE) -> true
             source == REAL && target == DOUBLE -> true
             source == DATE && target is TimestampType -> true
-            source is TimestampType && target is TimestampWithTimeZoneType -> true
+            source is TimestampType && target is TimestampWithTimeZoneType ->
+                source.precision <= target.precision && target.precision <= TIMESTAMP_TZ_MICROS.precision
             else -> false
         }
+    }
+
+    internal fun unsupportedMessage(
+            source: Type,
+            target: Type,
+            targetKind: String,
+            targetName: String): String {
+        val base = String.format(
+                Locale.ROOT,
+                "ALTER COLUMN SET DATA TYPE supports only widening type promotions; %s -> %s is not allowed for %s \"%s\"",
+                source.displayName, target.displayName, targetKind, targetName)
+        if (exceedsMicrosecondTimestampTz(source, target)) {
+            return "$base (DuckLake timestamptz stores microsecond precision 6)"
+        }
+        return base
+    }
+
+    private fun exceedsMicrosecondTimestampTz(source: Type, target: Type): Boolean {
+        if (source !is TimestampType || target !is TimestampWithTimeZoneType) {
+            return false
+        }
+        return source.precision > TIMESTAMP_TZ_MICROS.precision ||
+                target.precision > TIMESTAMP_TZ_MICROS.precision
     }
 
     private fun integerRank(type: Type): Int? =

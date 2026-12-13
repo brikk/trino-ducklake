@@ -26,11 +26,14 @@ import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.spi.type.LongTimestamp
+import io.trino.spi.type.LongTimestampWithTimeZone
 import io.trino.spi.type.MapType
 import io.trino.spi.type.RealType.REAL
 import io.trino.spi.type.RowType
+import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS
+import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS
 import io.trino.spi.type.TypeOperators
 import io.trino.spi.type.VarcharType.VARCHAR
 import org.apache.parquet.format.ColumnChunk
@@ -219,6 +222,8 @@ class TestDucklakeParquetPromotedCoercion {
                 .`as`(LogicalTypeAnnotation.dateType()).named("v")
         val tsLeaf = Types.optional(PrimitiveTypeName.INT64)
                 .`as`(LogicalTypeAnnotation.timestampType(false, LogicalTypeAnnotation.TimeUnit.MICROS)).named("v")
+        val tsMillisLeaf = Types.optional(PrimitiveTypeName.INT64)
+                .`as`(LogicalTypeAnnotation.timestampType(false, LogicalTypeAnnotation.TimeUnit.MILLIS)).named("v")
 
         val noStatsInt32 = singleChunkFile(org.apache.parquet.format.Type.INT32, null, null)
         val noStatsInt64 = singleChunkFile(org.apache.parquet.format.Type.INT64, null, null)
@@ -239,12 +244,71 @@ class TestDucklakeParquetPromotedCoercion {
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt64, int64Leaf, 0, REAL)).isFalse()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, dateLeaf, 0, TimestampType.TIMESTAMP_MICROS)).isFalse()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, dateLeaf, 0, TIMESTAMP_TZ_MICROS)).isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt64, tsMillisLeaf, 0, TIMESTAMP_TZ_MICROS)).isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsTs, tsMillisLeaf, 0, TIMESTAMP_TZ_MICROS)).isFalse()
 
         // Same-physical-type post-promotion files and safe INT32 -> BIGINT (no bloom filter) stay prunable.
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsDouble, doubleLeaf, 0, DOUBLE)).isTrue()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsFloat, floatLeaf, 0, REAL)).isTrue()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsTs, tsLeaf, 0, TimestampType.TIMESTAMP_MICROS)).isTrue()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsTs, tsLeaf, 0, TIMESTAMP_TZ_MICROS)).isTrue()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, int32Leaf, 0, BIGINT)).isTrue()
+    }
+
+    @Test
+    fun timestampMillisToLongTimestampTzPlansAndCoercesTopLevelAndNested() {
+        val millisLeaf = Types.optional(PrimitiveTypeName.INT64)
+                .`as`(LogicalTypeAnnotation.timestampType(false, LogicalTypeAnnotation.TimeUnit.MILLIS)).named("ts")
+        val microsLeaf = Types.optional(PrimitiveTypeName.INT64)
+                .`as`(LogicalTypeAnnotation.timestampType(false, LogicalTypeAnnotation.TimeUnit.MICROS)).named("ts")
+
+        // INT64 TIMESTAMP(MICROS) -> TIMESTAMP(6) WITH TIME ZONE and MILLIS -> short TIMESTAMPTZ(3)
+        // are decoded natively by trino-parquet (no coercion needed).
+        assertThat(DucklakeParquetPromotedCoercion.primitiveCoercion(TIMESTAMP_TZ_MICROS, microsLeaf)).isNull()
+        assertThat(DucklakeParquetPromotedCoercion.primitiveCoercion(TIMESTAMP_TZ_MILLIS, millisLeaf)).isNull()
+
+        // INT64 TIMESTAMP(MILLIS) -> TIMESTAMP(6) WITH TIME ZONE reads raw epoch millis via BIGINT.
+        val topSchema = Types.buildMessage().addField(millisLeaf).named("root")
+        val topPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                TIMESTAMP_TZ_MICROS, ColumnIOFactory().getColumnIO(topSchema).getChild(0)).orElseThrow()
+        assertThat((topPlan.field as PrimitiveField).type).isEqualTo(BIGINT)
+        val topCoercion = topPlan.coercion!!
+
+        val readBuilder = BIGINT.createBlockBuilder(null, 5)
+        BIGINT.writeLong(readBuilder, -999L)
+        BIGINT.writeLong(readBuilder, -1L)
+        BIGINT.writeLong(readBuilder, 0L)
+        BIGINT.writeLong(readBuilder, 1_709_210_096_789L)
+        readBuilder.appendNull()
+        val coerced = topCoercion.coerce(readBuilder.build())
+        assertThat(TIMESTAMP_TZ_MICROS.getObject(coerced, 0))
+                .isEqualTo(LongTimestampWithTimeZone.fromEpochMillisAndFraction(-999L, 0, UTC_KEY))
+        assertThat(TIMESTAMP_TZ_MICROS.getObject(coerced, 1))
+                .isEqualTo(LongTimestampWithTimeZone.fromEpochMillisAndFraction(-1L, 0, UTC_KEY))
+        assertThat(TIMESTAMP_TZ_MICROS.getObject(coerced, 2))
+                .isEqualTo(LongTimestampWithTimeZone.fromEpochMillisAndFraction(0L, 0, UTC_KEY))
+        assertThat(TIMESTAMP_TZ_MICROS.getObject(coerced, 3))
+                .isEqualTo(LongTimestampWithTimeZone.fromEpochMillisAndFraction(1_709_210_096_789L, 0, UTC_KEY))
+        assertThat(coerced.isNull(4)).isTrue()
+
+        // Nested ROW(ts TIMESTAMP(MILLIS)) -> ROW(ts TIMESTAMP(6) WITH TIME ZONE)
+        val rowSchema = Types.buildMessage()
+                .addField(Types.optionalGroup().addField(millisLeaf).named("r"))
+                .named("root")
+        val targetRow = RowType.from(listOf(RowType.Field(Optional.of("ts"), TIMESTAMP_TZ_MICROS)))
+        val rowPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                targetRow, ColumnIOFactory().getColumnIO(rowSchema).getChild(0)).orElseThrow()
+        val readRowType = (rowPlan.field as GroupField).type as RowType
+        assertThat(readRowType.fields[0].type).isEqualTo(BIGINT)
+        val readRowBuilder = readRowType.createBlockBuilder(null, 2) as RowBlockBuilder
+        readRowBuilder.buildEntry<RuntimeException> { fields -> BIGINT.writeLong(fields[0], -1L) }
+        readRowBuilder.appendNull()
+        val coercedRow = rowPlan.coercion!!.coerce(readRowBuilder.build())
+        assertThat(coercedRow.isNull(0)).isFalse()
+        assertThat(coercedRow.isNull(1)).isTrue()
+        val sqlRow = targetRow.getObject(coercedRow, 0)
+        assertThat(TIMESTAMP_TZ_MICROS.getObject(sqlRow.getRawFieldBlock(0), sqlRow.rawIndex))
+                .isEqualTo(LongTimestampWithTimeZone.fromEpochMillisAndFraction(-1L, 0, UTC_KEY))
     }
 
     private fun singleChunkFile(

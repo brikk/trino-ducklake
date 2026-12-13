@@ -308,10 +308,21 @@ object DucklakeStatsExtractor {
     private fun hasUnsafePhysicalPromotion(leaf: PrimitiveType, targetType: Type): Boolean = when (targetType) {
         is DoubleType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.DOUBLE
         is RealType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.FLOAT
-        is TimestampType, is TimestampWithTimeZoneType ->
-            leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT64 &&
-                    leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT96
+        is TimestampType -> isNonTimestampPhysicalLeaf(leaf)
+        is TimestampWithTimeZoneType -> isUnsafeTimestampTzPromotion(leaf, targetType)
         else -> false
+    }
+
+    private fun isNonTimestampPhysicalLeaf(leaf: PrimitiveType): Boolean =
+        leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT64 &&
+                leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.INT96
+
+    private fun isUnsafeTimestampTzPromotion(leaf: PrimitiveType, targetType: TimestampWithTimeZoneType): Boolean {
+        if (isNonTimestampPhysicalLeaf(leaf)) {
+            return true
+        }
+        val unit = (leaf.logicalTypeAnnotation as? TimestampLogicalTypeAnnotation)?.unit
+        return !targetType.isShort && unit == TimeUnit.MILLIS
     }
 
     private fun hasPositiveNullCount(columnMeta: org.apache.parquet.format.ColumnMetaData): Boolean =

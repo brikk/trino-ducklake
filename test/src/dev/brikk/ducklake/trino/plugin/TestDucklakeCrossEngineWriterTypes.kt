@@ -13,12 +13,14 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.airlift.units.Duration
 import io.trino.spi.type.TimeType.TIME_MICROS
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS
 import io.trino.spi.type.Type
 import io.trino.spi.type.UuidType.UUID
 import io.trino.spi.type.UuidType.javaUuidToTrinoUuid
 import io.trino.testing.MaterializedRow
+import io.trino.testing.assertions.Assert.assertEventually
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -28,6 +30,7 @@ import org.junit.jupiter.api.parallel.ExecutionMode
 import java.sql.DriverManager
 import java.time.LocalTime
 import java.time.OffsetDateTime
+import java.util.concurrent.TimeUnit.SECONDS
 
 /**
  * `time(6)`, `timestamp(6) with time zone` and `uuid` written by Trino and by DuckDB for the same
@@ -300,7 +303,10 @@ class TestDucklakeCrossEngineWriterTypes : AbstractDucklakeCrossEngineTest() {
                     "SELECT CAST(ROW(TIMESTAMP '2024-01-01 00:00:00.123456789 UTC') AS ROW(x TIMESTAMP(9) WITH TIME ZONE)) AS c")) {
                 assertThatThrownBy { computeActual("CREATE TABLE test_schema.xw_ts9 AS $select") }
                         .hasMessageContaining("DuckLake stores this type with microsecond precision")
-                assertThat(computeActual("SHOW TABLES FROM test_schema LIKE 'xw_ts9'").rowCount).isZero()
+                // Trino reports the sink failure before the transaction-finishing thread drops the CTAS table.
+                assertEventually<RuntimeException>(Duration(30.0, SECONDS)) {
+                    assertThat(computeActual("SHOW TABLES FROM test_schema LIKE 'xw_ts9'").rowCount).isZero()
+                }
             }
             for ((name, type) in listOf("u" to "UUID", "t" to "TIME(6)")) {
                 assertThatThrownBy {

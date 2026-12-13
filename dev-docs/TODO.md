@@ -19,8 +19,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
   `rewrite_data_files` reads data before the catalog's write gate. Refuse before reading data.
 - [ ] RV-14e: change-feed functions skip the same encrypted-catalog refusal
   (`AbstractChangeFeedTableFunction.analyze`).
-- [ ] RV-26a: `cleanup_old_files` returns success after a delete `IOException` (the entry stays
-  queued). Treat not-found as reclaimed; report other failures to the caller.
 
 ### Values, history and transactions
 

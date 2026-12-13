@@ -32,6 +32,7 @@ import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.local.LocalFileSystemFactory
 import io.trino.filesystem.manager.FileSystemConfig
+import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.TrinoException
 import io.trino.spi.security.ConnectorIdentity
@@ -434,7 +435,11 @@ class TestDucklakeCleanupOldFiles {
         val before = queued()
         failDeleteAt = Location.of("local:///warehouse/failed.parquet")
 
-        cleanup()
+        assertThatThrownBy { cleanup() }.isInstanceOfSatisfying(TrinoException::class.java) { failure ->
+            assertThat(failure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
+            assertThat(failure.message).contains("failed to delete 1 of 2", "local:///warehouse/failed.parquet")
+            assertThat(failure.cause).isInstanceOf(IOException::class.java).hasMessage("injected delete failure")
+        }
 
         assertThat(failed).exists()
         assertThat(successful).doesNotExist()

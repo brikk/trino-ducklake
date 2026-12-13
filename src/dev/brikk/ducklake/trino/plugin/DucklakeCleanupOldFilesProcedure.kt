@@ -37,7 +37,9 @@ import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.procedure.Procedure
 import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.VarcharType.VARCHAR
+import java.io.FileNotFoundException
 import java.io.IOException
+import java.nio.file.NoSuchFileException
 import java.time.Instant
 import java.util.TreeMap
 
@@ -116,24 +118,63 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
 
         // Do not leave a known-obsolete deletion request for another engine to consume later.
         catalog.removeSelectedScheduledFiles(protected)
-        val deleted = mutableListOf<DucklakeScheduledFileEntry>()
+        val reclaimed = mutableListOf<DucklakeScheduledFileEntry>()
+        val failures = mutableListOf<DeleteFailure>()
         for (candidate in deletable) {
             try {
                 if (candidate.directory) fileSystem.deleteDirectory(candidate.location)
                 else fileSystem.deleteFile(candidate.location)
-                deleted += candidate.entry
+                reclaimed += candidate.entry
             }
             catch (e: IOException) {
-                log.warn(e, "cleanup_old_files: failed to delete %s — leaving its selected request scheduled", candidate.location)
+                if (isReclaimedNotFound(fileSystem, candidate, e)) {
+                    log.info("cleanup_old_files: %s is already absent (%s) — treating as reclaimed",
+                            candidate.location, e.message)
+                    reclaimed += candidate.entry
+                }
+                else {
+                    failures += DeleteFailure(candidate.location, e)
+                    log.warn(e, "cleanup_old_files: failed to delete %s — leaving its selected request scheduled",
+                            candidate.location)
+                }
             }
         }
-        catalog.removeSelectedScheduledFiles(deleted)
-        log.info("cleanup_old_files: deleted %d, cancelled %d obsolete requests, deferred %d overlaps, failed %d; batch_full=%s",
-                deleted.size, protected.size, deferred, deletable.size - deleted.size, plan.batchFull)
+        catalog.removeSelectedScheduledFiles(reclaimed)
+        log.info("cleanup_old_files: reclaimed %d, cancelled %d obsolete requests, deferred %d overlaps, failed %d; batch_full=%s",
+                reclaimed.size, protected.size, deferred, failures.size, plan.batchFull)
         if (deferred > 0) {
             log.warn("cleanup_old_files: overlapping or retention-protected requests remain scheduled and were deferred")
         }
+        if (failures.isNotEmpty()) {
+            val first = failures.first()
+            val message = "cleanup_old_files failed to delete ${failures.size} of ${deletable.size} file(s) " +
+                    "(reclaimed ${reclaimed.size}, cancelled ${protected.size}, deferred $deferred; " +
+                    "failed entries remain scheduled). First failure at ${first.location}: ${first.cause.message}"
+            val exception = TrinoException(GENERIC_INTERNAL_ERROR, message, first.cause)
+            failures.drop(1).forEach { exception.addSuppressed(it.cause) }
+            throw exception
+        }
         if (plan.batchFull) log.info("cleanup_old_files: batch limit reached; repeat the call to process further eligible requests")
+    }
+
+    private fun isReclaimedNotFound(
+            fileSystem: TrinoFileSystem,
+            candidate: CleanupCandidate,
+            error: IOException,
+    ): Boolean {
+        if (error !is FileNotFoundException && error !is NoSuchFileException) {
+            return false
+        }
+        if (!candidate.directory) {
+            return true
+        }
+        return try {
+            fileSystem.directoryExists(candidate.location).map { exists -> !exists }.orElse(false)
+        }
+        catch (probeError: IOException) {
+            error.addSuppressed(probeError)
+            false
+        }
     }
 
     private fun planCleanup(fileSystem: TrinoFileSystem, cutoff: Instant): CleanupPlan = catalog.readSession {
@@ -283,6 +324,8 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
     )
 
     private data class CleanupPlan(val candidates: List<CleanupCandidate>, val batchFull: Boolean)
+
+    private data class DeleteFailure(val location: Location, val cause: IOException)
 
     private data class CleanupCandidate(
             val entry: DucklakeScheduledFileEntry,

@@ -682,9 +682,10 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
         assertThat(deletions).isEmpty()
         assertThat(orphan).exists()
 
-        // Missing root at start of listing (NoSuchFileException before any entry) is treated as empty.
+        // A missing root is empty only when a separate probe confirms its absence.
         customFileSystem = object : TrinoFileSystem by baseFs {
             override fun listFiles(location: Location): FileIterator = throw NoSuchFileException(location.toString())
+            override fun directoryExists(location: Location): Optional<Boolean> = Optional.of(false)
         }
         removeOrphans(schema = "test_schema", table = "t", allowCustomLocalIterator = true)
         assertThat(deletions).isEmpty()

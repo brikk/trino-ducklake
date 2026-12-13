@@ -178,6 +178,9 @@ class TestDucklakeSnapshotPinMutationContract {
             "finishMerge")
 
     private val readOnlySpiMethods: Set<String> = setOf(
+            // These callbacks manage the process-local read budget and cancellation controls only.
+            "beginQuery",
+            "cleanupQuery",
             "listSchemaNames",
             "getTableHandle",
             "getTableMetadata",

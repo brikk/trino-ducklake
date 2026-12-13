@@ -392,21 +392,21 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             cutoff: Instant,
     ): OrphanBatch {
         val collector = OrphanCollector(plan, cutoff)
-        var listed = 0L
+        var entriesSeen = false
         try {
             val files = fileSystem.listFiles(scanLocation)
             while (files.hasNext()) {
+                // Even if next() fails, the iterator already observed a non-empty root.
+                entriesSeen = true
                 checkNotCancelled()
                 if (!plan.budget.tryConsumeItem()) {
                     throw budgetExceeded()
                 }
-                val entry = files.next()
-                listed++
-                collector.inspect(entry)
+                collector.inspect(files.next())
             }
         }
         catch (e: IOException) {
-            if (listed == 0L && (e is NoSuchFileException || e is FileNotFoundException)) {
+            if (isProvenMissingRoot(fileSystem, scanLocation, e, entriesSeen)) {
                 // A missing data path (table never written, or already cleaned) means no orphans.
                 log.info("remove_orphan_files: %s does not exist (%s) — treating as no orphans",
                         plan.scanRoot, e.message)
@@ -608,6 +608,27 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
 
         fun toBatch(): OrphanBatch = OrphanBatch(orphans, limitReached)
     }
+
+    private fun isProvenMissingRoot(
+            fileSystem: TrinoFileSystem,
+            rootLocation: Location,
+            error: IOException,
+            entriesSeen: Boolean,
+    ): Boolean {
+        if (entriesSeen || !isNotFoundException(error)) {
+            return false
+        }
+        return try {
+            fileSystem.directoryExists(rootLocation).map { exists -> !exists }.orElse(false)
+        }
+        catch (probeError: IOException) {
+            error.addSuppressed(probeError)
+            false
+        }
+    }
+
+    private fun isNotFoundException(error: IOException): Boolean =
+            error is FileNotFoundException || error is NoSuchFileException
 
     /**
      * An entry is a deletable orphan iff it is (a) not a known catalog path, (b) not inside a

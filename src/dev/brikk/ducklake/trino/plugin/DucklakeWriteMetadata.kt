@@ -46,7 +46,6 @@ import io.trino.spi.connector.SchemaTableName
 import io.trino.spi.type.ArrayType
 import io.trino.spi.type.MapType
 import io.trino.spi.type.RowType
-import io.trino.spi.type.TimestampWithTimeZoneType
 import io.trino.spi.type.Type
 import java.util.Locale
 import java.util.Optional
@@ -70,6 +69,11 @@ internal class DucklakeWriteMetadata(
 
     fun createTable(tableMetadata: ConnectorTableMetadata)
     {
+        createTable(tableMetadata, validateParquetWriteSchema = false)
+    }
+
+    private fun createTable(tableMetadata: ConnectorTableMetadata, validateParquetWriteSchema: Boolean)
+    {
         val tableName: SchemaTableName = tableMetadata.table
 
         val columnSpecs: List<TableColumnSpec> = tableMetadata.columns
@@ -82,6 +86,15 @@ internal class DucklakeWriteMetadata(
         val location: TableLocationSpec? = DucklakeTableProperties.getLocation(tableMetadata.properties).orElse(null)
 
         val declaredFormat: String? = DucklakeTableProperties.getDataFileFormat(tableMetadata.properties)
+
+        // CTAS streams rows immediately through DucklakePageSink's Parquet writer; validate every
+        // top-level and nested output type against the real write schema before creating the
+        // catalog table so rejected types leave no transient table or snapshot residue.
+        if (validateParquetWriteSchema && tableMetadata.columns.isNotEmpty()) {
+            DucklakeParquetWriteSchema(
+                    tableMetadata.columns.map(ColumnMetadata::getType),
+                    tableMetadata.columns.map(ColumnMetadata::getName))
+        }
 
         translateCatalogExceptions {
             catalog.createTable(
@@ -228,7 +241,7 @@ internal class DucklakeWriteMetadata(
     {
         val tableName: SchemaTableName = tableMetadata.table
 
-        createTable(tableMetadata)
+        createTable(tableMetadata, validateParquetWriteSchema = true)
 
         return catalog.queryReadSession(queryId) {
             val snapshotId: Long = catalog.currentSnapshotId
@@ -236,19 +249,12 @@ internal class DucklakeWriteMetadata(
                 ?: throw TrinoException(GENERIC_INTERNAL_ERROR, "Table was not created: $tableName")
             unpublishedCreatedTables[table.tableId] = tableName
 
-            // The write handle carries the types of the blocks the CTAS streams. getSupportedType
-            // widens TIMESTAMP WITH TIME ZONE below precision 6 to the stored micros, but a longer
-            // precision keeps its declared type although the catalog reports timestamptz as precision
-            // 6; the Parquet writer then refuses it instead of rounding the streamed values.
-            val declaredTstzByName: Map<String, Type> = tableMetadata.columns
-                    .filter { containsTimestampWithTimeZone(it.type) }
-                    .associate { it.name to it.type }
             val (catalogColumns, allCatalogColumns) = DucklakeTableColumns.load(catalog, table.tableId, snapshotId)
             val columnHandles: List<DucklakeColumnHandle> = catalogColumns
                     .map { col -> DucklakeColumnHandle(
                             col.columnId,
                             col.columnName,
-                            declaredTstzByName[col.columnName] ?: typeConverter.toTrinoType(col, allCatalogColumns),
+                            typeConverter.toTrinoType(col, allCatalogColumns),
                             col.nullsAllowed) }
 
             val partitionSpecs: List<DucklakePartitionSpec> = catalog.getPartitionSpecs(table.tableId, snapshotId)
@@ -275,14 +281,6 @@ internal class DucklakeWriteMetadata(
                     resolveWriteSortColumns(
                             table.tableId, snapshotId, columnHandles, activePartitionSpec, fileFormat))
         }
-    }
-
-    private fun containsTimestampWithTimeZone(type: Type): Boolean = when (type) {
-        is TimestampWithTimeZoneType -> true
-        is ArrayType -> containsTimestampWithTimeZone(type.elementType)
-        is MapType -> containsTimestampWithTimeZone(type.keyType) || containsTimestampWithTimeZone(type.valueType)
-        is RowType -> type.fields.any { containsTimestampWithTimeZone(it.type) }
-        else -> false
     }
 
     fun finishCreateTable(handle: DucklakeWritableTableHandle, fragments: Collection<Slice>)

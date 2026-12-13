@@ -40,7 +40,14 @@ class TestDucklakeSplitManager {
         val config = DucklakeTestCatalogEnvironment.createDucklakeConfig()
 
         catalog = JdbcDucklakeCatalog(config.toCatalogConfig())
-        splitManager = DucklakeSplitManager(catalog!!, config, DucklakePathResolver(catalog!!, config), io.trino.filesystem.cache.NoopSplitAffinityProvider())
+        splitManager = DucklakeSplitManager(
+                catalog!!,
+                config,
+                DucklakePathResolver(catalog!!, config),
+                io.trino.filesystem.cache.NoopSplitAffinityProvider(),
+                DefaultDucklakeFileSystemFactory(io.trino.filesystem.local.LocalFileSystemFactory(java.nio.file.Path.of("/"))),
+                io.trino.plugin.hive.parquet.ParquetReaderConfig(),
+                io.trino.plugin.base.metrics.FileFormatDataSourceStats())
     }
 
     @AfterEach

@@ -30,6 +30,8 @@ import io.trino.spi.type.TinyintType.TINYINT
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import java.math.BigDecimal
+import java.sql.DriverManager
 import java.time.LocalDateTime
 import java.time.ZoneOffset
 
@@ -73,9 +75,19 @@ class TestDucklakePartitionValueParser {
     }
 
     @Test
-    fun decimalScaleMismatchThrows() {
+    fun decimalRoundsHalfAwayFromZeroAndRejectsOverflowMatchingDuckdb() {
+        val dec10 = DecimalType.createDecimalType(10, 2)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec10, "1.234")).isEqualTo(123L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec10, "1.235")).isEqualTo(124L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec10, "1.225")).isEqualTo(123L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec10, "-1.234")).isEqualTo(-123L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec10, "-1.235")).isEqualTo(-124L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec10, "-1.225")).isEqualTo(-123L)
         assertThatThrownBy {
-            DucklakePartitionValueParser.parseIdentity(DecimalType.createDecimalType(10, 2), "1.234")
+            DucklakePartitionValueParser.parseIdentity(dec10, "99999999.995")
+        }.isInstanceOf(ArithmeticException::class.java)
+        assertThatThrownBy {
+            DucklakePartitionValueParser.parseIdentity(dec10, "-99999999.995")
         }.isInstanceOf(ArithmeticException::class.java)
     }
 
@@ -240,12 +252,14 @@ class TestDucklakePartitionValueParser {
     }
 
     @Test
-    fun signedIntegersEnforceAsciiGrammarAndUnderscorePlacement() {
+    fun signedIntegersEnforceAsciiGrammarAndDuckdbSemantics() {
         val unicodeAndMalformed = listOf(
             "４２", "٤٢", "१२", "+４２", "-٤٢",
-            "1__000", "_1", "1_", "+_1", "-_1",
-            "++1", "--1", "+-1", "-+1", "+", "-", "", " ",
-            "\u000142", "\u00A042", "12.5", "1e2", "12a",
+            "1__000", "_1", "1_", "+_1", "-_1", "1_.0", "1._0",
+            "++1", "--1", "+-1", "-+1", "+", "-", "+ ", "- ", "", " ",
+            ".", "+.", "-.", "e2", ".e2", "1e", "1e+", "1e-", "1 e2", "1e 2", "1. 2",
+            "0x", "0b", "0x_1", "0x1_", "0b_1", "0b1_", "0x10 ", "0b10 ", "-0x10", "+0x10",
+            "\u000142", "\u00A042", "12a", "0e32768", "1e-32769",
         )
         for (type in listOf(TINYINT, SMALLINT, INTEGER, BIGINT)) {
             for (bad in unicodeAndMalformed) {
@@ -257,6 +271,13 @@ class TestDucklakePartitionValueParser {
                 "0" to 0L, "-0" to 0L, "+0" to 0L, "42" to 42L, "+42" to 42L, "-42" to -42L,
                 "0042" to 42L, "+0042" to 42L, "-0042" to -42L, "1_2_3" to 123L,
                 " 42 " to 42L, "\t42\n" to 42L,
+                "1e2" to 100L, "1E2" to 100L, "1e+2" to 100L, "1e0_2" to 100L,
+                "12.4" to 12L, "12.5" to 13L, "-12.4" to -12L, "-12.5" to -13L,
+                ".5" to 1L, "-.5" to -1L, ".4" to 0L, "-.4" to 0L, "12." to 12L,
+                "1.25e1" to 13L, "-1.25e1" to -13L, "15e-1" to 2L, "-15e-1" to -2L,
+                "15.9e-1" to 2L, "14.9e-1" to 1L, "1.10" to 1L, "1.05" to 1L, "1.50" to 2L,
+                "0e32767" to 0L, "1e-32768" to 0L,
+                "0x10" to 16L, "0x1_0" to 16L, " 0x10" to 16L, "0b10_10" to 10L, " 0b1010" to 10L,
             )) {
                 assertThat(DucklakePartitionValueParser.parseIdentity(type, raw))
                     .`as`("%s %s", type, raw)
@@ -264,29 +285,35 @@ class TestDucklakePartitionValueParser {
             }
         }
 
-        // Exact width bounds and underscore thousands on wider signed widths.
-        assertThat(DucklakePartitionValueParser.parseIdentity(TINYINT, "-128")).isEqualTo(-128L)
-        assertThat(DucklakePartitionValueParser.parseIdentity(TINYINT, "127")).isEqualTo(127L)
-        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(TINYINT, "128") }
+        // Exact width bounds and rounding overflow on all signed widths.
+        assertThat(DucklakePartitionValueParser.parseIdentity(TINYINT, "-128.4")).isEqualTo(-128L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(TINYINT, "127.4")).isEqualTo(127L)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(TINYINT, "127.5") }
+            .isInstanceOf(NumberFormatException::class.java)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(TINYINT, "-128.5") }
             .isInstanceOf(NumberFormatException::class.java)
         assertThat(DucklakePartitionValueParser.parseIdentity(SMALLINT, "-1_000")).isEqualTo(-1000L)
-        assertThat(DucklakePartitionValueParser.parseIdentity(SMALLINT, "32767")).isEqualTo(32767L)
-        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(SMALLINT, "32768") }
+        assertThat(DucklakePartitionValueParser.parseIdentity(SMALLINT, "32767.4")).isEqualTo(32767L)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(SMALLINT, "32767.5") }
             .isInstanceOf(NumberFormatException::class.java)
         assertThat(DucklakePartitionValueParser.parseIdentity(INTEGER, "+1_000")).isEqualTo(1000L)
-        assertThat(DucklakePartitionValueParser.parseIdentity(INTEGER, "-2147483648")).isEqualTo(-2147483648L)
-        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(INTEGER, "2147483648") }
+        assertThat(DucklakePartitionValueParser.parseIdentity(INTEGER, "-2147483648.4")).isEqualTo(-2147483648L)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(INTEGER, "2147483647.5") }
             .isInstanceOf(NumberFormatException::class.java)
         assertThat(DucklakePartitionValueParser.parseIdentity(BIGINT, "9_223_372_036_854_775_807"))
             .isEqualTo(Long.MAX_VALUE)
-        assertThat(DucklakePartitionValueParser.parseIdentity(BIGINT, "-9223372036854775808"))
+        assertThat(DucklakePartitionValueParser.parseIdentity(BIGINT, "-9.223372036854775808e18"))
             .isEqualTo(Long.MIN_VALUE)
-        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(BIGINT, "9223372036854775808") }
+        assertThat(DucklakePartitionValueParser.parseIdentity(BIGINT, "0.0000000000000000001e19"))
+            .isEqualTo(1L)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(BIGINT, "9223372036854775807.5") }
             .isInstanceOf(NumberFormatException::class.java)
     }
 
     @Test
-    fun decimalsEnforceAsciiGrammarUnderscoresExponentsAndBounds() {
+    fun decimalsEnforceAsciiGrammarAndDuckdbStoreWidthExponentSemantics() {
+        val dec4 = DecimalType.createDecimalType(4, 2)
+        val dec9 = DecimalType.createDecimalType(9, 2)
         val shortDec = DecimalType.createDecimalType(10, 2)
         val longDec = DecimalType.createDecimalType(30, 2)
 
@@ -294,9 +321,10 @@ class TestDucklakePartitionValueParser {
             "٤٢.٥", "４２.５", "４２", "٤٢", "१२.५",
             "1__000.00", "_1.00", "1_.00", "1._0", "1.0_", "1e_2", "1e2_", "1_e2",
             "++1.0", "--1.0", "+-1.0", "-+1.0", ".", "+.", "-.", "e1", "1e", "1e+", "", " ",
-            "\u000112.50", "\u00A012.50", "1d", "1f", "0x1.0p0", "inf", "nan",
+            "\u000112.50", "\u00A012.50", "1d", "1f", "0x1.0p0", "0x10", "0b10", "inf", "nan",
+            "0e32768", "1e-32769",
         )
-        for (type in listOf(shortDec, longDec)) {
+        for (type in listOf(dec4, dec9, shortDec, longDec)) {
             for (bad in unicodeAndMalformed) {
                 assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(type, bad) }
                     .`as`("%s must reject %s", type, bad)
@@ -304,34 +332,156 @@ class TestDucklakePartitionValueParser {
             }
         }
 
-        val validShort = listOf(
-            "0" to 0L, "-0" to 0L, "+0" to 0L, "0.00" to 0L, "-0.00" to 0L,
-            "12" to 1200L, "12.5" to 1250L, "12.50" to 1250L, "12.500" to 1250L,
-            "+12.50" to 1250L, "-12.50" to -1250L, ".5" to 50L, "5." to 500L,
-            "1_000.50" to 100050L, "1_000.0_5" to 100005L, ".5_0" to 50L, "5_0." to 5000L,
-            "1e2" to 10000L, "1.25e2" to 12500L, "125e-2" to 125L, "1.25E+2" to 12500L,
-            "125_0e-2" to 1250L, " 12.50 " to 1250L, "\t12.50\n" to 1250L,
-            "0e100000000" to 0L, "99999999.99" to 9999999999L, "-99999999.99" to -9999999999L,
-        )
-        for ((raw, expected) in validShort) {
-            assertThat(DucklakePartitionValueParser.parseIdentity(shortDec, raw))
-                .`as`("DECIMAL(10,2) %s", raw)
-                .isEqualTo(expected)
-            assertThat(DucklakePartitionValueParser.parseIdentity(longDec, raw))
-                .`as`("DECIMAL(30,2) %s", raw)
-                .isEqualTo(Int128.valueOf(expected))
-        }
+        // DuckDB physical decimal store-width cutoffs & rounding semantics.
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec4, "0.0001e4")).isEqualTo(100L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec4, "0.00001e5")).isEqualTo(0L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec4, "1.2345e1")).isEqualTo(1234L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec9, "0.000000001e9")).isEqualTo(100L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec9, "0.0000000001e10")).isEqualTo(0L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec9, "1.2345e1")).isEqualTo(1235L)
 
-        // Long decimal exponent & 30-digit precision, plus overflow/huge-exponent rejection without OOM.
+        // Sol's (a) and (b) on DECIMAL(10, 2).
+        assertThat(DucklakePartitionValueParser.parseIdentity(shortDec, "0.0000000000000000001e1_9")).isEqualTo(0L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(shortDec, "0.000000000000000001e1_8")).isEqualTo(100L)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(shortDec, "9_999_999_999e-2") }
+            .isInstanceOf(ArithmeticException::class.java)
+        assertThat(DucklakePartitionValueParser.parseIdentity(shortDec, "9.999999999e7")).isEqualTo(9999999999L)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(shortDec, "9.9999999999e7") }
+            .isInstanceOf(ArithmeticException::class.java)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(shortDec, "0.123456789e9") }
+            .isInstanceOf(ArithmeticException::class.java)
+        assertThat(DucklakePartitionValueParser.parseIdentity(shortDec, "0.0123456789e9")).isEqualTo(1234567890L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(shortDec, "0e32767")).isEqualTo(0L)
+        assertThat(DucklakePartitionValueParser.parseIdentity(shortDec, "1e-32768")).isEqualTo(0L)
+
+        // DECIMAL(2, 2): width == scale edge case.
+        val dec2 = DecimalType.createDecimalType(2, 2)
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec2, "0.050e1")).isEqualTo(50L)
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(dec2, "0.05e1") }
+            .isInstanceOf(ArithmeticException::class.java)
+
+        // Long DECIMAL(30, 2): 38-digit store cap and wide values.
+        assertThat(DucklakePartitionValueParser.parseIdentity(longDec, "0.0000000000000000001e19"))
+            .isEqualTo(Int128.valueOf(100L))
+        assertThat(DucklakePartitionValueParser.parseIdentity(longDec, "0.${"0".repeat(38)}1e39"))
+            .isEqualTo(Int128.valueOf(0L))
+        assertThat(DucklakePartitionValueParser.parseIdentity(longDec, "9_999_999_999e-2"))
+            .isEqualTo(Int128.valueOf(9999999999L))
         assertThat(DucklakePartitionValueParser.parseIdentity(longDec, "1e1_2"))
             .isEqualTo(Int128.valueOf(100_000_000_000_000L))
         assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(shortDec, "100000000.00") }
             .isInstanceOf(ArithmeticException::class.java)
         assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(shortDec, "1e100000000") }
-            .isInstanceOf(ArithmeticException::class.java)
+            .isInstanceOf(NumberFormatException::class.java)
         assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(longDec, "1e100000000") }
-            .isInstanceOf(ArithmeticException::class.java)
+            .isInstanceOf(NumberFormatException::class.java)
         assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(longDec, "1e-100000000") }
-            .isInstanceOf(ArithmeticException::class.java)
+            .isInstanceOf(NumberFormatException::class.java)
+    }
+
+    @Test
+    fun differentialCheckAgainstLiveDuckdbCastMatchesOnAllIntegerAndDecimalEdgeCases() {
+        val inputs = listOf(
+            "0", "-0", "+0", "42", "+42", "-42", "0042", "1_000", "-1_000", " 42 ", "\t42\n",
+            "1e2", "1E2", "1e+2", "1e0", "1e-0", "1e-1", "1e0_2", "1e+0_2", "1000e-0_2",
+            "5e-1", "15e-1", "-15e-1", "25e-1", "-25e-1", "15.9e-1", "14.9e-1", "1.5e-1", "0.5e-1",
+            "12.4", "12.5", "12.6", "-12.4", "-12.5", "-12.6", "12.", ".5", "-.5", ".4", "-.4",
+            "1.10", "1.05", "1.50", "1.25e2", "1.25e1", "-1.25e1", "1.235e2", "-1.235e2",
+            "1.5_0", "1_2.5", "1.e2", ".5e2", "-.5e2", "+.5e2",
+            "0.0001e4", "0.00001e5", "0.000000001e9", "0.0000000001e10",
+            "0.000000000000000001e1_8", "0.0000000000000000001e1_9",
+            "0.0000000000000000005e18", "0.000000000000000005e15", "0.000000000000000005e14",
+            "0.${"0".repeat(37)}1e38", "0.${"0".repeat(38)}1e39",
+            "1.234", "1.235", "1.225", "-1.234", "-1.235", "-1.225",
+            "1.2345e0", "1.235e0", "1.2345e1", "1.2355e1",
+            "1.25e-1", "1.255e-1", "1.249e-1", "-1.25e-1", "0.05e-1", "0.05e-2", "-0.05e-1", "-0.05e-2",
+            "0.05e1", "0.050e1", "0.005e2", "0.994", "0.995", "-0.995",
+            "99.994", "99.995", "-99.995", "12345e-3", "9_999_999_999e-2",
+            "99999999.994", "99999999.995", "-99999999.995",
+            "9.999999999e7", "9.9999999999e7", "0.123456789e9", "0.0123456789e9",
+            "12.345e6", "12.345e7", "9".repeat(38), "-" + "9".repeat(38),
+            "9".repeat(38) + ".4", "9".repeat(38) + ".5", "-" + "9".repeat(38) + ".5",
+            "127.4", "127.5", "-128.4", "-128.5",
+            "2147483647.4", "2147483647.5", "-2147483648.4", "-2147483648.5",
+            "9.223372036854775807e18", "-9.223372036854775808e18",
+            "9223372036854775807.4", "9223372036854775807.5", "-9223372036854775808.5",
+            "922337203685477580e1", "922337203685477581e1", "-922337203685477580e1", "-922337203685477581e1",
+            "9.2233720368547758074e18", "9.2233720368547758075e18", "-9.2233720368547758084e18", "-9.2233720368547758085e18",
+            "12345678901234567890e-2",
+            "00000000000000000000000123.45", "-00000000000000000000000123.45",
+            "-0.0000000000000000001e1_9", "-0e32767", "-0.0", "-0.004", "-0.005",
+            "1.49999999999999999999999999", "1.50000000000000000000000000",
+            "-1.2345e1", "1.2344e1", "-1.2344e1", "0.9999e1", "-0.9999e1", "9.9999e0", "-9.9999e0",
+            "-125e-2", "-5e-3", "-4e-3", "-50e-4", "-55e-4", "-1.255e-1", "-1.249e-1",
+            "9999999999999999.99", "9999999999999999.994", "9999999999999999.995", "-9999999999999999.995",
+            "99999999999999999.99", "99999999999999999.994", "99999999999999999.995", "-99999999999999999.995",
+            "0.99999999994", "0.99999999995", "-0.99999999995",
+            "0.00000000000000000005e19", "15.5e-1", "-15.5e-1", "14.5e-1", "-14.5e-1",
+            "0e32767", "0e32768", "1e-32768", "-1e-32768", "1e-32769", "1e32767",
+            "0x10", "0x1_0", " 0x10", "0x10 ", "0b1010", "0b10_10", " 0b1010", "0b1010 ", "-0x10", "+0x10",
+            "４２", "٤٢", "٤٢.٥", "４２.٥", "1__0", "_1", "1_", "1_.0", "1._0", "1e_2", "1e2_",
+            "+ 1", "- 1", "1 e2", "1e 2", ".", "+.", "-.", ".e2", "1e", "1e+", "", " ",
+        )
+        val types = listOf(
+            TINYINT to "TINYINT",
+            SMALLINT to "SMALLINT",
+            INTEGER to "INTEGER",
+            BIGINT to "BIGINT",
+            DecimalType.createDecimalType(2, 2) to "DECIMAL(2, 2)",
+            DecimalType.createDecimalType(4, 2) to "DECIMAL(4, 2)",
+            DecimalType.createDecimalType(9, 2) to "DECIMAL(9, 2)",
+            DecimalType.createDecimalType(10, 0) to "DECIMAL(10, 0)",
+            DecimalType.createDecimalType(10, 2) to "DECIMAL(10, 2)",
+            DecimalType.createDecimalType(10, 10) to "DECIMAL(10, 10)",
+            DecimalType.createDecimalType(18, 2) to "DECIMAL(18, 2)",
+            DecimalType.createDecimalType(19, 2) to "DECIMAL(19, 2)",
+            DecimalType.createDecimalType(30, 2) to "DECIMAL(30, 2)",
+            DecimalType.createDecimalType(38, 0) to "DECIMAL(38, 0)",
+            DecimalType.createDecimalType(38, 38) to "DECIMAL(38, 38)",
+        )
+        DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+            for ((trinoType, duckType) in types) {
+                verifyDifferentialType(conn, trinoType, duckType, inputs)
+            }
+        }
+    }
+
+    private fun verifyDifferentialType(
+        conn: java.sql.Connection,
+        trinoType: io.trino.spi.type.Type,
+        duckType: String,
+        inputs: List<String>,
+    ) {
+        conn.prepareStatement("SELECT TRY_CAST(? AS $duckType)").use { ps ->
+            for (raw in inputs) {
+                ps.setString(1, raw)
+                val duckResult = ps.executeQuery().use { rs ->
+                    rs.next()
+                    if (trinoType is DecimalType) rs.getBigDecimal(1)?.toPlainString() else rs.getString(1)
+                }
+                val trinoResult = evalTrinoParse(trinoType, raw)
+                assertThat(trinoResult)
+                    .`as`("DuckDB vs Trino mismatch for %s on '%s'", duckType, raw)
+                    .isEqualTo(duckResult)
+            }
+        }
+    }
+
+    private fun evalTrinoParse(type: io.trino.spi.type.Type, raw: String): String? = try {
+        formatTrinoParsed(type, DucklakePartitionValueParser.parseIdentity(type, raw))
+    } catch (_: RuntimeException) {
+        null
+    }
+
+    private fun formatTrinoParsed(type: io.trino.spi.type.Type, parsed: Any): String = when (type) {
+        is DecimalType -> {
+            val bd = if (type.isShort) {
+                BigDecimal.valueOf(parsed as Long, type.scale)
+            } else {
+                BigDecimal((parsed as Int128).toBigInteger(), type.scale)
+            }
+            bd.toPlainString()
+        }
+        else -> (parsed as Long).toString()
     }
 }

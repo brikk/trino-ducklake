@@ -220,6 +220,291 @@ class TestDucklakeHiveAsciiNumericGrammarCrossEngine : AbstractDucklakeCrossEngi
         }
     }
 
+    @Test
+    fun duckdbValueSemanticsForDecimalAndIntegerExponentsRoundingAndBoundsMatchBothEngines() {
+        val baseDir = getIsolatedCatalog().dataDir.parent.resolve("rv16_duckdb_numeric_semantics")
+
+        // 1. DECIMAL(10, 2): Sol's (a) 0.0000000000000000001e1_9 -> 0.00, (b) 9_999_999_999e-2 rejected,
+        //    plus rounding ties (+/- half away from zero), exponents, and bounds on both engines.
+        val dec10Valid = listOf(
+            1 to ("0.0000000000000000001e1_9" to "0.00"),
+            2 to ("0.000000000000000001e1_8" to "1.00"),
+            3 to ("1.234" to "1.23"),
+            4 to ("1.235" to "1.24"),
+            5 to ("1.225" to "1.23"),
+            6 to ("-1.235" to "-1.24"),
+            7 to ("-1.225" to "-1.23"),
+            8 to ("1.235e0" to "1.24"),
+            9 to ("1.25e-1" to "0.13"),
+            10 to ("-1.25e-1" to "-0.13"),
+            11 to ("0.05e-1" to "0.01"),
+            12 to ("0.05e-2" to "0.00"),
+            13 to ("99999999.994" to "99999999.99"),
+            14 to ("9.999999999e7" to "99999999.99"),
+        )
+        verifyDecimalMatrix(
+            baseDir = baseDir.resolve("dec10"),
+            tag = "d10",
+            trinoType = "DECIMAL(10, 2)",
+            validCases = dec10Valid,
+            invalidCases = listOf(
+                "9_999_999_999e-2",
+                "99999999.995",
+                "-99999999.995",
+                "9.9999999999e7",
+                "0.123456789e9",
+                "12.345e7",
+                "0e32768",
+                "1e-32769",
+                "0x10",
+            ),
+            filterChecks = listOf(
+                Triple("p = 0", setOf(1, 12), 2L),
+                Triple("p = DECIMAL '0.00'", setOf(1, 12), 2L),
+                Triple("p = DECIMAL '1.00'", setOf(2), 1L),
+                Triple("p = DECIMAL '1.24'", setOf(4, 8), 2L),
+                Triple("p = DECIMAL '-1.24'", setOf(6), 1L),
+                Triple("p = DECIMAL '99999999.99'", setOf(13, 14), 2L),
+            ),
+        )
+
+        // 2. DECIMAL width-dependent store cutoffs: DECIMAL(4,2) [max=4], DECIMAL(9,2) [max=9], DECIMAL(30,2) [max=38].
+        verifyDecimalMatrix(
+            baseDir = baseDir.resolve("dec4"),
+            tag = "d4",
+            trinoType = "DECIMAL(4, 2)",
+            validCases = listOf(
+                1 to ("0.0001e4" to "1.00"),
+                2 to ("0.00001e5" to "0.00"),
+                3 to ("1.2345e1" to "12.34"),
+                4 to ("1.235" to "1.24"),
+                5 to ("-1.235" to "-1.24"),
+            ),
+            invalidCases = listOf("99.995", "-99.995", "12345e-3"),
+            filterChecks = listOf(
+                Triple("p = 0", setOf(2), 1L),
+                Triple("p = DECIMAL '12.34'", setOf(3), 1L),
+            ),
+        )
+        verifyDecimalMatrix(
+            baseDir = baseDir.resolve("dec9"),
+            tag = "d9",
+            trinoType = "DECIMAL(9, 2)",
+            validCases = listOf(
+                1 to ("0.000000001e9" to "1.00"),
+                2 to ("0.0000000001e10" to "0.00"),
+                3 to ("1.2345e1" to "12.35"),
+                4 to ("12345e-3" to "12.35"),
+            ),
+            invalidCases = listOf("9999999999e-2"),
+            filterChecks = listOf(
+                Triple("p = 0", setOf(2), 1L),
+                Triple("p = DECIMAL '12.35'", setOf(3, 4), 2L),
+            ),
+        )
+        verifyDecimalMatrix(
+            baseDir = baseDir.resolve("dec30"),
+            tag = "d30",
+            trinoType = "DECIMAL(30, 2)",
+            validCases = listOf(
+                1 to ("0.0000000000000000001e19" to "1.00"),
+                2 to ("0.${"0".repeat(38)}1e39" to "0.00"),
+                3 to ("9_999_999_999e-2" to "99999999.99"),
+                4 to ("-1.235" to "-1.24"),
+            ),
+            invalidCases = listOf("9".repeat(29) + "e-1"),
+            filterChecks = listOf(
+                Triple("p = 0", setOf(2), 1L),
+                Triple("p = DECIMAL '1.00'", setOf(1), 1L),
+                Triple("p = DECIMAL '99999999.99'", setOf(3), 1L),
+            ),
+        )
+
+        // 3. INTEGER: Sol's (c) 1e2 -> 100, fractional/tie rounding, negative/positive exponents, hex/binary, bounds.
+        val intValid = listOf(
+            1 to ("1e2" to 100L),
+            2 to ("1e0_2" to 100L),
+            3 to ("12.5" to 13L),
+            4 to ("-12.5" to -13L),
+            5 to ("12.4" to 12L),
+            6 to ("-12.4" to -12L),
+            7 to (".5" to 1L),
+            8 to ("-.5" to -1L),
+            9 to ("1.25e1" to 13L),
+            10 to ("-1.25e1" to -13L),
+            11 to ("15e-1" to 2L),
+            12 to ("-15e-1" to -2L),
+            13 to ("15.9e-1" to 2L),
+            14 to ("14.9e-1" to 1L),
+            15 to ("0x1_0" to 16L),
+            16 to ("0b10_10" to 10L),
+            17 to ("2147483647.4" to 2147483647L),
+            18 to ("-2147483648.4" to -2147483648L),
+        )
+        verifyIntegerMatrix(
+            baseDir = baseDir.resolve("int32"),
+            tag = "i32",
+            trinoType = "INTEGER",
+            validCases = intValid,
+            invalidCases = listOf("2147483647.5", "-2147483648.5", "1e1_2", "0e32768", "0x10%20", "-0x10"),
+            filterChecks = listOf(
+                Triple("p = 100", setOf(1, 2), 2L),
+                Triple("p = 13", setOf(3, 9), 2L),
+                Triple("p = -13", setOf(4, 10), 2L),
+                Triple("p = 16", setOf(15), 1L),
+                Triple("p = 10", setOf(16), 1L),
+            ),
+        )
+
+        // 4. TINYINT and BIGINT boundary rounding & exponent parity.
+        verifyIntegerMatrix(
+            baseDir = baseDir.resolve("int8"),
+            tag = "i8",
+            trinoType = "TINYINT",
+            validCases = listOf(
+                1 to ("1e2" to 100L),
+                2 to ("127.4" to 127L),
+                3 to ("-128.4" to -128L),
+            ),
+            invalidCases = listOf("127.5", "-128.5"),
+            filterChecks = listOf(Triple("p = TINYINT '100'", setOf(1), 1L)),
+        )
+        verifyIntegerMatrix(
+            baseDir = baseDir.resolve("int64"),
+            tag = "i64",
+            trinoType = "BIGINT",
+            validCases = listOf(
+                1 to ("9.223372036854775807e18" to Long.MAX_VALUE),
+                2 to ("-9.223372036854775808e18" to Long.MIN_VALUE),
+                3 to ("0.0000000000000000001e19" to 1L),
+            ),
+            invalidCases = listOf("9223372036854775807.5", "-9223372036854775808.5", "1e19"),
+            filterChecks = listOf(
+                Triple("p = BIGINT '1'", setOf(3), 1L),
+                Triple("p = BIGINT '9223372036854775807'", setOf(1), 1L),
+            ),
+        )
+    }
+
+    private fun verifyDecimalMatrix(
+        baseDir: Path,
+        tag: String,
+        trinoType: String,
+        validCases: List<Pair<Int, Pair<String, String>>>,
+        invalidCases: List<String>,
+        filterChecks: List<Triple<String, Set<Int>, Long>>,
+    ) {
+        val validFiles = validCases.map { (id, pair) ->
+            writeParquet(baseDir.resolve("ok_$id").resolve("p=${pair.first}").resolve("ok.parquet"), "SELECT $id AS id")
+        }
+        val expectedRows = validCases.map { (id, pair) -> id to pair.second }
+        for ((regTag, useDuckdb) in listOf("trino" to false, "duckdb" to true)) {
+            val tableName = "rv16_sem_${tag}_$regTag"
+            val table = "test_schema.$tableName"
+            computeActual("CREATE TABLE $table (p $trinoType, id INTEGER) WITH (partitioned_by = ARRAY['p'])")
+            try {
+                if (useDuckdb) addDuckdbHiveFiles(tableName, validFiles) else addHiveFiles(tableName, validFiles)
+                val trinoRows = computeActual("SELECT id, p FROM $table ORDER BY id")
+                    .materializedRows.map { (it.getField(0) as Int) to formatDec(it.getField(1)) }
+                val duckRows = queryDuckdb("SELECT id, p FROM ducklake_db.$table ORDER BY id") {
+                    it.getInt(1) to formatDec(it.getBigDecimal(2))
+                }
+                assertThat(trinoRows).`as`("Trino rows %s (%s)", trinoType, regTag).containsExactlyElementsOf(expectedRows)
+                assertThat(duckRows).`as`("DuckDB rows %s (%s)", trinoType, regTag).containsExactlyElementsOf(expectedRows)
+                for ((predicate, expectedIds, expectedSplits) in filterChecks) {
+                    assertScan("SELECT id FROM $table WHERE $predicate", expectedIds, expectedSplits)
+                    val duckPredicate = predicate.replace("DECIMAL '", "CAST('").replace(Regex("(CAST\\('[^']+)'"), "$1' AS $trinoType)")
+                    val duckIds = queryDuckdb("SELECT id FROM ducklake_db.$table WHERE $duckPredicate") { it.getInt(1) }.toSet()
+                    assertThat(duckIds).`as`("DuckDB filter %s on %s (%s)", duckPredicate, trinoType, regTag).isEqualTo(expectedIds)
+                }
+            }
+            finally {
+                tryDropTable(table)
+            }
+        }
+        verifyAtomicRejections(baseDir.resolve("rej"), tag, trinoType, validFiles.first(), invalidCases)
+    }
+
+    private fun verifyIntegerMatrix(
+        baseDir: Path,
+        tag: String,
+        trinoType: String,
+        validCases: List<Pair<Int, Pair<String, Long>>>,
+        invalidCases: List<String>,
+        filterChecks: List<Triple<String, Set<Int>, Long>>,
+    ) {
+        val validFiles = validCases.map { (id, pair) ->
+            writeParquet(baseDir.resolve("ok_$id").resolve("p=${pair.first}").resolve("ok.parquet"), "SELECT $id AS id")
+        }
+        val expectedRows = validCases.map { (id, pair) -> id to pair.second }
+        for ((regTag, useDuckdb) in listOf("trino" to false, "duckdb" to true)) {
+            val tableName = "rv16_sem_${tag}_$regTag"
+            val table = "test_schema.$tableName"
+            computeActual("CREATE TABLE $table (p $trinoType, id INTEGER) WITH (partitioned_by = ARRAY['p'])")
+            try {
+                if (useDuckdb) addDuckdbHiveFiles(tableName, validFiles) else addHiveFiles(tableName, validFiles)
+                val trinoRows = computeActual("SELECT id, p FROM $table ORDER BY id")
+                    .materializedRows.map { (it.getField(0) as Int) to (it.getField(1) as Number).toLong() }
+                val duckRows = queryDuckdb("SELECT id, p FROM ducklake_db.$table ORDER BY id") {
+                    it.getInt(1) to it.getLong(2)
+                }
+                assertThat(trinoRows).`as`("Trino rows %s (%s)", trinoType, regTag).containsExactlyElementsOf(expectedRows)
+                assertThat(duckRows).`as`("DuckDB rows %s (%s)", trinoType, regTag).containsExactlyElementsOf(expectedRows)
+                for ((predicate, expectedIds, expectedSplits) in filterChecks) {
+                    assertScan("SELECT id FROM $table WHERE $predicate", expectedIds, expectedSplits)
+                    val duckPred = predicate.replace("TINYINT '", "CAST('").replace("BIGINT '", "CAST('")
+                        .replace(Regex("(CAST\\('[^']+)'"), "$1' AS $trinoType)")
+                    val duckIds = queryDuckdb("SELECT id FROM ducklake_db.$table WHERE $duckPred") { it.getInt(1) }.toSet()
+                    assertThat(duckIds).`as`("DuckDB filter %s on %s (%s)", duckPred, trinoType, regTag).isEqualTo(expectedIds)
+                }
+            }
+            finally {
+                tryDropTable(table)
+            }
+        }
+        verifyAtomicRejections(baseDir.resolve("rej"), tag, trinoType, validFiles.first(), invalidCases)
+    }
+
+    private fun verifyAtomicRejections(
+        dir: Path,
+        tag: String,
+        trinoType: String,
+        validFile: Path,
+        invalidCases: List<String>,
+    ) {
+        val tableName = "rv16_sem_rej_$tag"
+        val table = "test_schema.$tableName"
+        computeActual("CREATE TABLE $table (p $trinoType, id INTEGER) WITH (partitioned_by = ARRAY['p'])")
+        try {
+            val snapshotBefore = currentSnapshotId()
+            for ((idx, bad) in invalidCases.withIndex()) {
+                val badFile = writeParquet(dir.resolve("bad_$idx").resolve("p=$bad").resolve("bad.parquet"), "SELECT ${idx + 100} AS id")
+                assertThatThrownBy {
+                    addDuckdbHiveFiles(tableName, listOf(badFile))
+                }.`as`("DuckLake must reject %s '%s'", trinoType, bad)
+                    .isInstanceOf(SQLException::class.java)
+                assertTrinoExceptionThrownBy {
+                    addHiveFiles(tableName, listOf(badFile))
+                }.`as`("Trino add_files must reject %s '%s'", trinoType, bad)
+                    .hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                    .hasMessageContaining("Invalid hive partition value")
+                for (batch in listOf(listOf(validFile, badFile), listOf(badFile, validFile))) {
+                    assertTrinoExceptionThrownBy {
+                        addHiveFiles(tableName, batch)
+                    }.`as`("Mixed batch must fail atomically for %s '%s'", trinoType, bad)
+                        .hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                        .hasMessageContaining("Invalid hive partition value")
+                }
+            }
+            assertThat(computeScalar("SELECT count(*) FROM \"$tableName\$files\"")).isEqualTo(0L)
+            assertThat(currentSnapshotId()).isEqualTo(snapshotBefore)
+            assertThat(computeScalar("SELECT count(*) FROM $table")).isEqualTo(0L)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
     private fun formatDec(value: Any?): String = (value as BigDecimal).toPlainString()
 
     private fun currentSnapshotId(): Long {

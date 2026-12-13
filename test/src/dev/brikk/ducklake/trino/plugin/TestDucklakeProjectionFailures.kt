@@ -87,7 +87,7 @@ class TestDucklakeProjectionFailures {
     @Test
     fun temporalDecimalAndBooleanParseFailuresHaveAnErrorCode() {
         val fixture = Fixture()
-        for ((type, value) in listOf(DATE to "invalid-date", DecimalType.createDecimalType(10, 2) to "1.234", BOOLEAN to "unknown")) {
+        for ((type, value) in listOf(DATE to "invalid-date", DecimalType.createDecimalType(10, 2) to "100000000.00", BOOLEAN to "unknown")) {
             assertThatThrownBy { fixture.read(fixture.split, fixture.column.copy(columnType = type, initialDefault = value)) }
                 .isInstanceOfSatisfying(TrinoException::class.java) {
                     assertThat(it.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())

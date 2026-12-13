@@ -17,8 +17,6 @@ import io.airlift.slice.Slices
 import io.trino.spi.type.Type
 import io.trino.spi.type.VarcharType
 
-import java.math.BigDecimal
-import java.math.RoundingMode
 import java.time.LocalDate
 import java.util.Locale
 
@@ -26,9 +24,7 @@ import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.DecimalType
-import io.trino.spi.type.Decimals
 import io.trino.spi.type.DoubleType.DOUBLE
-import io.trino.spi.type.Int128
 import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.spi.type.RealType.REAL
 import io.trino.spi.type.SmallintType.SMALLINT
@@ -54,10 +50,14 @@ object DucklakePartitionValueParser
     {
         return when {
             type == VARCHAR || type is VarcharType -> Slices.utf8Slice(value)
-            type == BIGINT -> java.lang.Long.parseLong(normalizeSignedInteger(value, "BIGINT"))
-            type == INTEGER -> Integer.parseInt(normalizeSignedInteger(value, "INTEGER")).toLong()
-            type == SMALLINT -> java.lang.Short.parseShort(normalizeSignedInteger(value, "SMALLINT")).toLong()
-            type == TINYINT -> java.lang.Byte.parseByte(normalizeSignedInteger(value, "TINYINT")).toLong()
+            type == BIGINT -> DucklakeDuckdbNumericParser.parseSignedInteger(
+                value, Long.MIN_VALUE, Long.MAX_VALUE, "BIGINT")
+            type == INTEGER -> DucklakeDuckdbNumericParser.parseSignedInteger(
+                value, Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong(), "INTEGER")
+            type == SMALLINT -> DucklakeDuckdbNumericParser.parseSignedInteger(
+                value, Short.MIN_VALUE.toLong(), Short.MAX_VALUE.toLong(), "SMALLINT")
+            type == TINYINT -> DucklakeDuckdbNumericParser.parseSignedInteger(
+                value, Byte.MIN_VALUE.toLong(), Byte.MAX_VALUE.toLong(), "TINYINT")
             type == DOUBLE -> parseDouble(value)
             type == REAL -> parseReal(value)
             type == DATE -> parseDate(value)
@@ -74,16 +74,11 @@ object DucklakePartitionValueParser
             else -> throw IllegalArgumentException("Unsupported partition value type: $type")
         }
 
-    // Shared DuckDB-compatible ASCII signed integer literal grammar: optional +/- and single
-    // underscores strictly between ASCII digits (rejects Unicode digits like fullwidth '４２'
-    // or Arabic-Indic '٤٢', which Java's Integer/Long.parse* accept but DuckDB rejects).
-    private val SIGNED_INTEGER_PATTERN = Regex("^[+-]?[0-9](?:_?[0-9])*$")
-
-    // Shared DuckDB-compatible ASCII decimal/exponent numeric grammar (used by REAL, DOUBLE, and
-    // DECIMAL): supports single underscores strictly between ASCII digits in integer, fractional,
-    // and exponent parts (e.g. 1_000.50, 1e1_2), while rejecting Unicode digits (e.g. '٤٢.٥'),
-    // Java-only 'd'/'f' suffixes, hex '0x...p...' floats, and invalid underscore placements.
-    private val DECIMAL_NUMBER_PATTERN = Regex(
+    // DuckDB-compatible decimal/exponent floating literal grammar (used by REAL and DOUBLE):
+    // supports single underscores strictly between ASCII digits in integer, fractional, and
+    // exponent parts (e.g. 1_000.0, 1e1_2), while rejecting Unicode digits, Java-only trailing
+    // 'd'/'f' suffixes, hex '0x...p...' floats, and invalid underscore placements.
+    private val DECIMAL_FLOAT_PATTERN = Regex(
         "^[+-]?(?:[0-9](?:_?[0-9])*(?:\\.(?:[0-9](?:_?[0-9])*)?)?|\\.[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?$",
     )
 
@@ -91,16 +86,8 @@ object DucklakePartitionValueParser
     // `nan()`). Infinity does not accept a parenthesized payload.
     private val NAN_LITERAL_PATTERN = Regex("^[+-]?[nN][aA][nN](?:\\([0-9A-Za-z_]*\\))?$")
 
-    private fun normalizeSignedInteger(value: String, typeName: String): String {
-        val trimmed = trimAsciiSpace(value)
-        if (!SIGNED_INTEGER_PATTERN.matches(trimmed)) {
-            throw NumberFormatException("Invalid $typeName partition value: $value")
-        }
-        return stripDigitUnderscores(trimmed)
-    }
-
-    private fun normalizeTrimmedDecimalNumber(trimmed: String, rawValue: String, typeName: String): String {
-        if (!DECIMAL_NUMBER_PATTERN.matches(trimmed)) {
+    private fun normalizeTrimmedFloatNumber(trimmed: String, rawValue: String, typeName: String): String {
+        if (!DECIMAL_FLOAT_PATTERN.matches(trimmed)) {
             throw NumberFormatException("Invalid $typeName partition value: $rawValue")
         }
         return stripDigitUnderscores(trimmed)
@@ -109,13 +96,13 @@ object DucklakePartitionValueParser
     private fun parseDouble(value: String): Double {
         val trimmed = trimAsciiSpace(value)
         parseNonFiniteDouble(trimmed)?.let { return it }
-        return java.lang.Double.parseDouble(normalizeTrimmedDecimalNumber(trimmed, value, "DOUBLE"))
+        return java.lang.Double.parseDouble(normalizeTrimmedFloatNumber(trimmed, value, "DOUBLE"))
     }
 
     private fun parseReal(value: String): Long {
         val trimmed = trimAsciiSpace(value)
         val parsed = parseNonFiniteDouble(trimmed)?.toFloat()
-            ?: java.lang.Float.parseFloat(normalizeTrimmedDecimalNumber(trimmed, value, "REAL"))
+            ?: java.lang.Float.parseFloat(normalizeTrimmedFloatNumber(trimmed, value, "REAL"))
         return java.lang.Float.floatToIntBits(parsed).toLong()
     }
 
@@ -134,34 +121,14 @@ object DucklakePartitionValueParser
     }
 
     private fun trimAsciiSpace(value: String): String =
-        value.trim { it == ' ' || it == '\t' || it == '\n' || it == '\r' || it == '\u000B' || it == '\u000C' }
+        value.trim { DucklakeDuckdbNumericParser.isAsciiSpace(it) }
 
     // Trino DATE stores epoch days in a signed 32-bit Int (DateType.writeLong uses toIntExact).
     private fun parseDate(value: String): Long =
         Math.toIntExact(LocalDate.parse(value).toEpochDay()).toLong()
 
-    // Enforce DuckDB-compatible ASCII decimal grammar first, then check scale/precision before
-    // expanding exponents (preventing OOM on huge exponents) and never round/truncate values.
-    private fun parseDecimal(type: DecimalType, value: String): Any {
-        val normalized = normalizeTrimmedDecimalNumber(trimAsciiSpace(value), value, type.displayName)
-        val stripped = BigDecimal(normalized).stripTrailingZeros()
-        if (stripped.signum() != 0) {
-            val requiredDigits = stripped.precision().toLong() - stripped.scale().toLong() + type.scale.toLong()
-            if (stripped.scale() > type.scale || requiredDigits > type.precision.toLong()) {
-                throw ArithmeticException("Decimal partition value '$value' does not fit $type")
-            }
-        }
-        val decimal: BigDecimal = stripped.setScale(type.scale, RoundingMode.UNNECESSARY)
-        val unscaled = decimal.unscaledValue()
-        if (Decimals.overflows(unscaled, type.precision)) {
-            throw ArithmeticException("Decimal partition value '$value' overflows $type")
-        }
-        return if (type.isShort) {
-            unscaled.longValueExact()
-        } else {
-            Int128.valueOf(unscaled)
-        }
-    }
+    private fun parseDecimal(type: DecimalType, value: String): Any =
+        DucklakeDuckdbNumericParser.parseDecimal(type, value)
 
     // Boolean.parseBoolean maps unrecognized text to false. Match the catalog's true/false
     // and 1/0 encodings; other values must retain pruning candidates or fail projection.

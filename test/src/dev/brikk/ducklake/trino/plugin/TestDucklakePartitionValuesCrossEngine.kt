@@ -308,14 +308,14 @@ class TestDucklakePartitionValuesCrossEngine : AbstractDucklakeCrossEngineTest()
     fun addFilesRejectsMalformedAndOutOfRangeTypedHiveValuesLoudly() {
         val baseDir = getIsolatedCatalog().dataDir.parent.resolve("rv16e_malformed")
         val cases = listOf(
-            Triple("rv16e_int", "p INTEGER", listOf("p=not-an-int", "p=12.5", "p=%20", "p=%4EULL")),
+            Triple("rv16e_int", "p INTEGER", listOf("p=not-an-int", "p=2147483647.5", "p=%20", "p=%4EULL")),
             Triple("rv16e_bool", "p BOOLEAN", listOf("p=maybe", "p=%20", "p=%4EULL")),
             Triple("rv16e_date", "p DATE", listOf(
                 "p=2024-02-30", "p=not-a-date", "p=%20", "p=%4EULL",
                 "p=+999999999-01-01", "p=%2B999999999-01-01", "p=-999999999-01-01",
                 "p=+5881580-07-12", "p=-5877641-06-22",
             )),
-            Triple("rv16e_dec", "p DECIMAL(5, 2)", listOf("p=1.234", "p=999999.99", "p=abc", "p=%20", "p=%4EULL")),
+            Triple("rv16e_dec", "p DECIMAL(5, 2)", listOf("p=999.995", "p=999999.99", "p=abc", "p=%20", "p=%4EULL")),
             Triple("rv16e_dbl", "p DOUBLE", listOf("p=not-a-double", "p=%20", "p=%4EULL")),
             Triple("rv16e_ts", "p TIMESTAMP(6)", listOf("p=not-a-ts", "p=%20", "p=%4EULL")),
         )

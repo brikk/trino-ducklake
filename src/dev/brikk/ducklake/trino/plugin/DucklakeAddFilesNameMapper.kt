@@ -183,6 +183,12 @@ internal class DucklakeAddFilesNameMapper(
                 catch (e: IllegalArgumentException) {
                     throw invalidHivePartitionValue(column, targetType, hiveEntry.rawValue, e)
                 }
+                if (hiveValue == null && !column.nullsAllowed) {
+                    throw DucklakeAddFilesException(String.format(
+                            "NOT NULL constraint failed: hive partition column \"%s\" resolved to NULL " +
+                                    "(raw segment \"%s\") in file \"%s\"",
+                            column.columnName, hiveEntry.rawValue, fileName))
+                }
                 if (hiveValue != null) {
                     validateHivePartitionValue(column, targetType, hiveValue)
                 }

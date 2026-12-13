@@ -174,6 +174,96 @@ class TestDucklakeHiveTypeMarkersAndUint128CrossEngine : AbstractDucklakeCrossEn
         }
     }
 
+    @Test
+    fun nonNullableHivePartitionColumnsRejectResolvedNullBeforeCommit() {
+        val baseDir = getIsolatedCatalog().dataDir.parent.resolve("rv16_not_null_hive")
+        val validIntFile = writeParquet(baseDir.resolve("int_ok").resolve("p=42").resolve("ok.parquet"), "SELECT 1 AS id")
+        val rawNullMarkers = listOf("", "NULL", "null", "Null", "__HIVE_DEFAULT_PARTITION__")
+        val nullIntFiles = rawNullMarkers.mapIndexed { idx, raw ->
+            raw to writeParquet(baseDir.resolve("int_null_$idx").resolve("p=$raw").resolve("null.parquet"), "SELECT ${idx + 2} AS id")
+        }
+
+        // 1. DuckDB-created INTEGER NOT NULL partitioned table: all raw NULL markers fail before commit
+        //    with INVALID_PROCEDURE_ARGUMENT, 0 files added, and 0 snapshot side effects (single and batch).
+        val intNotNullName = "rv16_int_not_null"
+        val intNotNullTable = "test_schema.$intNotNullName"
+        createDuckdbPartitionedTable(intNotNullName, "INTEGER NOT NULL")
+        try {
+            val snapshotBefore = currentSnapshotId()
+            for ((raw, badFile) in nullIntFiles) {
+                assertTrinoExceptionThrownBy {
+                    addHiveFiles(intNotNullName, listOf(badFile))
+                }.`as`("INTEGER NOT NULL must reject raw marker '%s'", raw)
+                    .hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                    .hasMessageContaining("NOT NULL")
+                // Batch mixing a valid file + NULL marker must also fail atomically with 0 files/snapshots.
+                assertTrinoExceptionThrownBy {
+                    addHiveFiles(intNotNullName, listOf(validIntFile, badFile))
+                }.`as`("INTEGER NOT NULL batch with raw marker '%s' must fail atomically", raw)
+                    .hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                    .hasMessageContaining("NOT NULL")
+            }
+            assertThat(computeScalar("SELECT count(*) FROM \"$intNotNullName\$files\"")).isEqualTo(0L)
+            assertThat(currentSnapshotId()).isEqualTo(snapshotBefore)
+
+            // Valid non-null control succeeds on INTEGER NOT NULL and matches DuckDB.
+            addHiveFiles(intNotNullName, listOf(validIntFile))
+            assertThat(computeActual("SELECT id, p FROM $intNotNullTable").materializedRows.single().let {
+                (it.getField(0) as Int) to (it.getField(1) as Int?)
+            }).isEqualTo(1 to 42)
+            assertThat(queryDuckdb("SELECT id, p FROM ducklake_db.$intNotNullTable") { it.getInt(1) to it.getInt(2) })
+                .containsExactly(1 to 42)
+        }
+        finally {
+            tryDropTable(intNotNullTable)
+        }
+
+        // 2. VARCHAR NOT NULL control: raw __HIVE_DEFAULT_PARTITION__ fails before commit, while raw
+        //    p= ('') and p=NULL ('NULL') are non-null strings and succeed in both engines.
+        val vchNotNullName = "rv16_vch_not_null"
+        val vchNotNullTable = "test_schema.$vchNotNullName"
+        val vchEmpty = writeParquet(baseDir.resolve("vch_empty").resolve("p=").resolve("ok.parquet"), "SELECT 1 AS id")
+        val vchLiteralNull = writeParquet(baseDir.resolve("vch_null").resolve("p=NULL").resolve("ok.parquet"), "SELECT 2 AS id")
+        val vchDefaultSentinel = writeParquet(
+            baseDir.resolve("vch_sentinel").resolve("p=__HIVE_DEFAULT_PARTITION__").resolve("bad.parquet"),
+            "SELECT 3 AS id",
+        )
+        createDuckdbPartitionedTable(vchNotNullName, "VARCHAR NOT NULL")
+        try {
+            val snapshotBefore = currentSnapshotId()
+            assertTrinoExceptionThrownBy {
+                addHiveFiles(vchNotNullName, listOf(vchDefaultSentinel))
+            }.hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
+                .hasMessageContaining("NOT NULL")
+            assertThat(computeScalar("SELECT count(*) FROM \"$vchNotNullName\$files\"")).isEqualTo(0L)
+            assertThat(currentSnapshotId()).isEqualTo(snapshotBefore)
+
+            addHiveFiles(vchNotNullName, listOf(vchEmpty, vchLiteralNull))
+            val trinoRows = computeActual("SELECT id, p FROM $vchNotNullTable ORDER BY id")
+                .materializedRows.map { (it.getField(0) as Int) to (it.getField(1) as String?) }
+            val duckRows = queryDuckdb("SELECT id, p FROM ducklake_db.$vchNotNullTable ORDER BY id") {
+                it.getInt(1) to it.getString(2)
+            }
+            assertThat(trinoRows).containsExactly(1 to "", 2 to "NULL")
+            assertThat(duckRows).containsExactlyElementsOf(trinoRows)
+        }
+        finally {
+            tryDropTable(vchNotNullTable)
+        }
+    }
+
+    private fun currentSnapshotId(): Long {
+        val isolated = getIsolatedCatalog()
+        DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery("SELECT MAX(snapshot_id) FROM ducklake_snapshot").use { rs ->
+                    assertThat(rs.next()).isTrue()
+                    return rs.getLong(1)
+                }
+            }
+        }
+    }
+
     private data class TypedMarkerCase(
         val suffix: String,
         val trinoType: String,

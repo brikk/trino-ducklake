@@ -15,6 +15,7 @@ package dev.brikk.ducklake.trino.plugin
 
 import io.trino.filesystem.Location
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import java.time.DateTimeException
 
@@ -46,9 +47,24 @@ internal object DucklakeReadSupport {
     }
 
     /** Parses a stored partition value or `initial_default` for projection; never projects NULL on failure. */
-    fun parseProjectedValue(column: DucklakeColumnHandle, value: String, origin: String): Any =
+    fun parseProjectedValue(
+            column: DucklakeColumnHandle,
+            value: String,
+            origin: String,
+            requireExplicitTimeZone: Boolean = false): Any =
         try {
-            DucklakePartitionValueParser.parseIdentity(column.columnType, value, column.catalogColumnType)
+            DucklakePartitionValueParser.parseIdentity(
+                    column.columnType,
+                    value,
+                    column.catalogColumnType,
+                    requireExplicitTimeZone = requireExplicitTimeZone)
+        }
+        catch (e: UnsupportedOperationException) {
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    "Unsupported $origin for column ${column.columnName} (${column.columnId}) " +
+                            "of type ${column.columnType}: ${e.message}",
+                    e)
         }
         catch (e: IllegalArgumentException) {
             throw invalidProjectedValue(column, origin, e)

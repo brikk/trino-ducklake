@@ -166,6 +166,28 @@ internal class TestDucklakePartitionComputer {
     }
 
     @Test
+    fun datePartitionComputerEnforcesDuckdbFiniteEpochDayBounds() {
+        val validMinBlock = DATE.createBlockBuilder(null, 1)
+                .also { DATE.writeLong(it, DucklakeDuckdbTemporalParser.DATE_MIN_EPOCH_DAY.toLong()) }.build()
+        val validMaxBlock = DATE.createBlockBuilder(null, 1)
+                .also { DATE.writeLong(it, DucklakeDuckdbTemporalParser.DATE_MAX_EPOCH_DAY.toLong()) }.build()
+        assertThat(DucklakePartitionComputer.computePartitionValue(
+                DATE, validMinBlock, 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR))
+                .isEqualTo("-5877641-06-25")
+        assertThat(DucklakePartitionComputer.computePartitionValue(
+                DATE, validMaxBlock, 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR))
+                .isEqualTo("5881580-07-10")
+
+        for (sentinel in listOf(Int.MIN_VALUE, Int.MIN_VALUE + 1, Int.MAX_VALUE)) {
+            val badBlock = DATE.createBlockBuilder(null, 1).also { DATE.writeLong(it, sentinel.toLong()) }.build()
+            org.assertj.core.api.Assertions.assertThatThrownBy {
+                DucklakePartitionComputer.computePartitionValue(
+                        DATE, badBlock, 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR)
+            }.isInstanceOf(io.trino.spi.TrinoException::class.java)
+        }
+    }
+
+    @Test
     fun identityTimestampWithTimeZonePreservesBceEarlyCeAndUtcNormalization() {
         // 0001-01-01 01:00:00+02:00 == 0000-12-31 23:00:00Z (crosses into 1 BC when normalized to UTC)
         val boundarySeconds = LocalDateTime.of(0, 12, 31, 23, 0, 0).toEpochSecond(ZoneOffset.UTC)

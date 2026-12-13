@@ -17,6 +17,8 @@ import com.google.common.collect.ImmutableList
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeNameMap
 import dev.brikk.ducklake.catalog.DucklakeNameMapEntry
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.spi.TrinoException
 import io.trino.spi.type.ArrayType
 import io.trino.spi.type.BigintType
 import io.trino.spi.type.BooleanType
@@ -189,12 +191,19 @@ internal class DucklakeAddFilesNameMapper(
                                     "(raw segment \"%s\") in file \"%s\"",
                             column.columnName, hiveEntry.rawValue, fileName))
                 }
-                if (hiveValue != null) {
-                    validateHivePartitionValue(column, targetType, hiveValue)
+                val storedPartitionValue: String? = if (hiveValue != null) {
+                    val parsed = validateHivePartitionValue(column, targetType, hiveValue)
+                    if (targetType is TimestampWithTimeZoneType) {
+                        DucklakePartitionComputer.formatCanonicalUtcTimestamptz(parsed)
+                    } else {
+                        hiveValue
+                    }
+                } else {
+                    null
                 }
                 resultEntries.add(DucklakeNameMapEntry(
                         hiveEntry.rawKey, column.columnId, true, listOf()))
-                partitionValues[toIntFieldIndex(column.columnId)] = hiveValue
+                partitionValues[toIntFieldIndex(column.columnId)] = storedPartitionValue
                 continue
             }
             if (!allowMissing) {
@@ -236,14 +245,28 @@ internal class DucklakeAddFilesNameMapper(
         return resolved
     }
 
-    private fun validateHivePartitionValue(column: DucklakeColumn, targetType: Type, value: String) {
-        parseHivePartitionValue(column, targetType, value)
+    private fun validateHivePartitionValue(column: DucklakeColumn, targetType: Type, value: String): Any {
+        val parsed = parseHivePartitionValue(column, targetType, value)
         validateUnsignedHiveRange(column, targetType, value)
+        return parsed
     }
 
     private fun parseHivePartitionValue(column: DucklakeColumn, targetType: Type, value: String): Any {
         val failure: RuntimeException = try {
-            return DucklakePartitionValueParser.parseIdentity(targetType, value, column.columnType)
+            return DucklakePartitionValueParser.parseIdentity(
+                targetType,
+                value,
+                column.columnType,
+                requireExplicitTimeZone = true,
+            )
+        }
+        catch (e: UnsupportedOperationException) {
+            throw TrinoException(
+                NOT_SUPPORTED,
+                "Unsupported hive partition value \"$value\" for column \"${column.columnName}\" " +
+                    "(${targetType.displayName}) in file \"$fileName\": ${e.message}",
+                e,
+            )
         }
         catch (e: IllegalArgumentException) {
             e

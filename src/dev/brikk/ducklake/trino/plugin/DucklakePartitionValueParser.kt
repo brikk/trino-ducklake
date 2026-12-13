@@ -45,7 +45,12 @@ import io.trino.spi.type.VarcharType.VARCHAR
  */
 object DucklakePartitionValueParser
 {
-    fun parseIdentity(type: Type, value: String, catalogColumnType: String? = null): Any
+    fun parseIdentity(
+        type: Type,
+        value: String,
+        catalogColumnType: String? = null,
+        requireExplicitTimeZone: Boolean = false,
+    ): Any
     {
         if (catalogColumnType != null && isNarrowUnsignedCatalogType(catalogColumnType)) {
             return DucklakeDuckdbNumericParser.parseUnsignedAsTrinoValue(catalogColumnType, value)
@@ -64,7 +69,7 @@ object DucklakePartitionValueParser
             type == REAL -> parseReal(value)
             type == DATE -> parseDate(value)
             type == BOOLEAN -> parseBoolean(value)
-            else -> parseWideType(type, value, catalogColumnType)
+            else -> parseWideType(type, value, catalogColumnType, requireExplicitTimeZone)
         }
     }
 
@@ -74,7 +79,12 @@ object DucklakePartitionValueParser
             else -> false
         }
 
-    private fun parseWideType(type: Type, value: String, catalogColumnType: String?): Any =
+    private fun parseWideType(
+        type: Type,
+        value: String,
+        catalogColumnType: String?,
+        requireExplicitTimeZone: Boolean,
+    ): Any =
         when (type) {
             is DecimalType -> if (DucklakeHivePartitionCodec.isCatalogInt128Type(catalogColumnType)) {
                 DucklakeDuckdbNumericParser.parseInt128AsDecimal38(value)
@@ -82,7 +92,8 @@ object DucklakePartitionValueParser
                 parseDecimal(type, value)
             }
             is TimestampType -> DucklakeDuckdbTemporalParser.parseTimestamp(type, value)
-            is TimestampWithTimeZoneType -> DucklakeDuckdbTemporalParser.parseTimestampWithTimeZone(type, value)
+            is TimestampWithTimeZoneType ->
+                DucklakeDuckdbTemporalParser.parseTimestampWithTimeZone(type, value, requireExplicitTimeZone)
             else -> throw IllegalArgumentException("Unsupported partition value type: $type")
         }
 

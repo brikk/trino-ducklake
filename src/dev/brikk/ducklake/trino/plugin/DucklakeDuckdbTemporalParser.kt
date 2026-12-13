@@ -21,34 +21,36 @@ import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
 import java.time.DateTimeException
 import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.ZoneId
-import java.time.ZoneOffset
 
 /**
  * DuckDB 2.0.1-compatible ASCII temporal parsers for `DATE`, `TIMESTAMP(0/3/6/9)`, and
- * `TIMESTAMPTZ`, mirroring upstream `date.cpp`, `time.cpp`, `timestamp.cpp`, and
- * `cast_operators.cpp` (`TryConvertDateCast`, `TryConvertTimestampTZ`, `TryCastTimestampBase`).
+ * `TIMESTAMPTZ`, mirroring upstream `date.cpp`, `time.cpp`, `timestamp.cpp`,
+ * `cast_operators.cpp` (`TryConvertDateCast`, `TryConvertTimestampTZ`, `TryCastTimestampBase`),
+ * and `extension/icu` (`icu-datefunc.cpp` `GetTimeZoneInternal` / `GetNormalizedTimeZone`,
+ * `datetime/timezone.cpp` `TryParseCustomOffset`).
  *
  * Key differences from Java's `LocalDate.parse` / `LocalDateTime.parse`:
  *  - Leading `'+'` on years (`+10000-01-01`, `+2024-01-15`) is rejected (DuckDB accepts unsigned
  *    extended years like `10000-01-01` and `5881580-07-10`, negative years, and ` (BC)` suffix).
  *  - Finite `DATE` range is `-5877641-06-25` (`-2^31 + 2`) .. `5881580-07-10` (`2^31 - 2`),
- *    excluding DuckDB's `±infinity` sentinels and Java/Trino's extreme Int endpoints.
+ *    excluding DuckDB's `±infinity` sentinels (`Int.MIN_VALUE + 1`, `Int.MAX_VALUE`) and
+ *    `Int.MIN_VALUE`.
  *  - Finite `TIMESTAMP` / `TIMESTAMPTZ` / `TIMESTAMP_NS` ranges exclude DuckDB's `Long.MAX_VALUE`
  *    and `-Long.MAX_VALUE` infinity sentinels, round away from epoch for `TIMESTAMP(0)` /
  *    `TIMESTAMP(3)`, truncate beyond precision for `TIMESTAMP(6)` / `TIMESTAMP(9)`, ignore
- *    offsets/zones on `TIMESTAMP`, and apply UTC offsets / IANA zones on `TIMESTAMPTZ`.
+ *    offsets/zones on `TIMESTAMP`, and apply UTC offsets / DuckDB ICU zones on `TIMESTAMPTZ`.
  */
 internal object DucklakeDuckdbTemporalParser {
 
-    // Exact DuckDB 2.0.1 date.hpp finite calendar bounds.
+    // Exact DuckDB 2.0.1 date.hpp finite calendar & epoch-day bounds.
     const val DATE_MIN_YEAR: Int = -5877641
     const val DATE_MIN_MONTH: Int = 6
     const val DATE_MIN_DAY: Int = 25
     const val DATE_MAX_YEAR: Int = 5881580
     const val DATE_MAX_MONTH: Int = 7
     const val DATE_MAX_DAY: Int = 10
+    const val DATE_MIN_EPOCH_DAY: Int = Int.MIN_VALUE + 2 // -2147483646 (-5877641-06-25)
+    const val DATE_MAX_EPOCH_DAY: Int = Int.MAX_VALUE - 1 // +2147483646 ( 5881580-07-10)
 
     private const val MICROS_PER_SEC = 1_000_000L
     private const val MICROS_PER_MINUTE = 60L * MICROS_PER_SEC
@@ -59,6 +61,9 @@ internal object DucklakeDuckdbTemporalParser {
 
     private val NORMAL_DAYS = intArrayOf(0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
     private val LEAP_DAYS = intArrayOf(0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+    fun isFiniteDuckdbEpochDay(epochDay: Int): Boolean =
+        epochDay in DATE_MIN_EPOCH_DAY..DATE_MAX_EPOCH_DAY
 
     fun parseDate(value: String): Long {
         val dateRes = tryConvertDate(value)
@@ -102,9 +107,19 @@ internal object DucklakeDuckdbTemporalParser {
         }
     }
 
-    fun parseTimestampWithTimeZone(type: TimestampWithTimeZoneType, value: String): Any {
+    fun parseTimestampWithTimeZone(
+        type: TimestampWithTimeZoneType,
+        value: String,
+        requireExplicitTimeZone: Boolean = false,
+    ): Any {
         val parsed = tryConvertTimestamp(value, useOffset = true, captureNanos = false)
         checkTimestampSuccess(parsed, value, type.displayName)
+        if (requireExplicitTimeZone && !parsed.hasExplicitZone) {
+            throw UnsupportedOperationException(
+                "Zone-less ${type.displayName} Hive partition value is unsupported " +
+                    "(requires an explicit timezone offset or zone name): $value",
+            )
+        }
         val micros = parsed.micros
         val millis = Math.floorDiv(micros, 1_000L)
         // Trino packs epochMillis into 52 signed bits alongside the 12-bit TimeZoneKey in both
@@ -184,6 +199,7 @@ internal object DucklakeDuckdbTemporalParser {
         val status: ParseStatus,
         val micros: Long = 0L,
         val nanos: Int = 0,
+        val hasExplicitZone: Boolean = false,
     )
 
     private data class TimeParseResult(
@@ -303,8 +319,11 @@ internal object DucklakeDuckdbTemporalParser {
         if (pos == len) {
             val micros = tryCombineUnits(dateRes.epochDay, 0L, MICROS_PER_DAY)
                 ?: return TimestampParseResult(ParseStatus.ERROR_RANGE)
-            return if (isFiniteLong(micros)) TimestampParseResult(ParseStatus.SUCCESS, micros, 0)
-            else TimestampParseResult(ParseStatus.ERROR_RANGE)
+            return if (isFiniteLong(micros)) {
+                TimestampParseResult(ParseStatus.SUCCESS, micros, 0, hasExplicitZone = dateRes.isSpecial)
+            } else {
+                TimestampParseResult(ParseStatus.ERROR_RANGE)
+            }
         }
         if (str[pos] == ' ' || str[pos] == 'T') {
             pos++
@@ -323,14 +342,16 @@ internal object DucklakeDuckdbTemporalParser {
         if (!isFiniteLong(micros)) {
             return TimestampParseResult(ParseStatus.ERROR_RANGE)
         }
+        var hasExplicitZone = false
         if (pos < len) {
             val suffix = applyTimestampSuffix(str, pos, len, micros, useOffset)
             if (suffix.status != ParseStatus.SUCCESS) {
                 return suffix
             }
             micros = suffix.micros
+            hasExplicitZone = suffix.hasExplicitZone
         }
-        return TimestampParseResult(ParseStatus.SUCCESS, micros, timeRes.nanos)
+        return TimestampParseResult(ParseStatus.SUCCESS, micros, timeRes.nanos, hasExplicitZone)
     }
 
     private fun applyTimestampSuffix(
@@ -342,12 +363,15 @@ internal object DucklakeDuckdbTemporalParser {
     ): TimestampParseResult {
         var pos = start
         var micros = baseMicros
+        var hasExplicitZone = false
         if (str[pos] == 'Z') {
             pos++
+            hasExplicitZone = true
         } else {
             val offsetRes = tryParseUtcOffset(str, pos, len)
             if (offsetRes.ok) {
                 pos = offsetRes.endPos
+                hasExplicitZone = true
                 if (useOffset) {
                     val delta = offsetRes.hh.toLong() * MICROS_PER_HOUR +
                         offsetRes.mm.toLong() * MICROS_PER_MINUTE +
@@ -364,9 +388,12 @@ internal object DucklakeDuckdbTemporalParser {
                     pos++
                 }
                 val tzName = str.substring(tzStart, pos)
-                if (useOffset && tzName.isNotEmpty() && !tzName.equals("UTC", ignoreCase = true)) {
-                    micros = resolveNamedZoneToUtcMicros(micros, tzName)
-                        ?: return TimestampParseResult(ParseStatus.ERROR_FORMAT)
+                if (tzName.isNotEmpty()) {
+                    hasExplicitZone = true
+                    if (useOffset) {
+                        micros = DucklakeDuckdbTimeZoneResolver.resolveNamedZoneToUtcMicros(micros, tzName)
+                            ?: return TimestampParseResult(ParseStatus.ERROR_FORMAT)
+                    }
                 }
             }
         }
@@ -374,39 +401,7 @@ internal object DucklakeDuckdbTemporalParser {
         if (pos < len) {
             return TimestampParseResult(ParseStatus.ERROR_FORMAT)
         }
-        return TimestampParseResult(ParseStatus.SUCCESS, micros)
-    }
-
-    private fun resolveNamedZoneToUtcMicros(localMicros: Long, tzName: String): Long? {
-        if (isDisallowedSpaceZoneName(tzName)) {
-            return null
-        }
-        val zoneId = try {
-            ZoneId.of(tzName, ZoneId.SHORT_IDS)
-        } catch (_: DateTimeException) {
-            return null
-        }
-        val seconds = Math.floorDiv(localMicros, MICROS_PER_SEC)
-        val microsOfSec = Math.floorMod(localMicros, MICROS_PER_SEC).toInt()
-        val instant = try {
-            LocalDateTime.ofEpochSecond(seconds, microsOfSec * 1_000, ZoneOffset.UTC)
-                .atZone(zoneId)
-                .withLaterOffsetAtOverlap()
-                .toInstant()
-        } catch (_: DateTimeException) {
-            return null
-        }
-        val utcMicros = tryCombineUnits(instant.epochSecond, (instant.nano / 1_000).toLong(), MICROS_PER_SEC)
-            ?: return null
-        return if (isFiniteLong(utcMicros)) utcMicros else null
-    }
-
-    private fun isDisallowedSpaceZoneName(tzName: String): Boolean {
-        val first = tzName[0]
-        if (first == '+' || first == '-') {
-            return true
-        }
-        return tzName == "Z" || tzName == "UT" || tzName.startsWith("UT+") || tzName.startsWith("UT-")
+        return TimestampParseResult(ParseStatus.SUCCESS, micros, hasExplicitZone = hasExplicitZone)
     }
 
     private fun timestampTimeEnd(str: String, start: Int, len: Int): Int {
@@ -578,7 +573,7 @@ internal object DucklakeDuckdbTemporalParser {
 
     private fun isLeapYear(year: Int): Boolean = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 
-    private fun tryCombineUnits(whole: Long, part: Long, unit: Long): Long? = try {
+    internal fun tryCombineUnits(whole: Long, part: Long, unit: Long): Long? = try {
         Math.addExact(Math.multiplyExact(whole, unit), part)
     } catch (_: ArithmeticException) {
         if (whole >= 0L) {
@@ -592,14 +587,14 @@ internal object DucklakeDuckdbTemporalParser {
         }
     }
 
-    private fun checkedSubtractFinite(lhs: Long, rhs: Long): Long? = try {
+    internal fun checkedSubtractFinite(lhs: Long, rhs: Long): Long? = try {
         val diff = Math.subtractExact(lhs, rhs)
         if (isFiniteLong(diff)) diff else null
     } catch (_: ArithmeticException) {
         null
     }
 
-    private fun isFiniteLong(value: Long): Boolean = value != Long.MAX_VALUE && value != NEG_INFINITY_SENTINEL
+    internal fun isFiniteLong(value: Long): Boolean = value != Long.MAX_VALUE && value != NEG_INFINITY_SENTINEL
 
     private fun skipAsciiSpaces(str: String, start: Int, end: Int = str.length): Int {
         var pos = start

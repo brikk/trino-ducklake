@@ -316,7 +316,8 @@ class TestDucklakeHiveTemporalBoundsAndGrammarCrossEngine : AbstractDucklakeCros
                 assertThat(currentSnapshotId()).isEqualTo(snap)
 
                 // Legacy invalid '+10000-01-01 00:00:00' Hive path fails loudly on projection.
-                val seed = writeParquet(baseDir.resolve("${tag}_seed").resolve("p=2024-01-15 00:00:00").resolve("f.parquet"), "SELECT 1 AS id")
+                val seedLiteral = if (tag == "tz6_rej") "2024-01-15 00:00:00+00" else "2024-01-15 00:00:00"
+                val seed = writeParquet(baseDir.resolve("${tag}_seed").resolve("p=$seedLiteral").resolve("f.parquet"), "SELECT 1 AS id")
                 val badLegacy = writeParquet(baseDir.resolve("${tag}_lbad").resolve("p=+10000-01-01 00:00:00").resolve("f.parquet"), "SELECT 1 AS id")
                 addHiveFiles(tableName, listOf(seed))
                 rewriteFilePathAndPartitionValue(tableName, seed.toString(), badLegacy.toString(), "+10000-01-01 00:00:00")

@@ -80,6 +80,7 @@ class DucklakePageSink(
     private val messageType: MessageType
     private val primitiveTypes: Map<List<String>, Type>
     private val unsignedRangeChecker: DucklakeUnsignedRangeChecker
+    private val dateRangeChecker: DucklakeDateRangeChecker
 
     private val partitioner: DucklakePagePartitioner?
 
@@ -106,6 +107,7 @@ class DucklakePageSink(
         this.columnNames = handle.columns.map(DucklakeColumnHandle::columnName)
         this.unsignedRangeChecker = DucklakeUnsignedRangeChecker.build(
                 handle.columns, handle.allCatalogColumns)
+        this.dateRangeChecker = DucklakeDateRangeChecker.build(handle.columns)
 
         require(!writeRowLineage || FORMAT_PARQUET.equals(fileFormat, ignoreCase = true)) {
             "writeRowLineage is parquet-only (fileFormat=$fileFormat)"
@@ -189,6 +191,7 @@ class DucklakePageSink(
         // checker is a no-op (zero per-page overhead) when the table has no unsigned
         // columns, which is the common case.
         unsignedRangeChecker.validate(page)
+        dateRangeChecker.validate(page)
 
         if (sortingActive) {
             // Buffer for the finish()-time global sort. The engine hands the sink fully

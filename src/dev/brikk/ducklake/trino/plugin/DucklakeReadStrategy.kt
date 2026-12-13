@@ -110,7 +110,11 @@ internal sealed class DucklakeReadStrategy {
             if (column.columnId in split.partitionValuesByColumnId) {
                 val storedValue: String = split.partitionValuesByColumnId[column.columnId]
                         ?: return column.columnType.createNullBlock()
-                val nativeValue = DucklakeReadSupport.parseProjectedValue(column, storedValue, "partition value")
+                val nativeValue = DucklakeReadSupport.parseProjectedValue(
+                        column,
+                        storedValue,
+                        "partition value",
+                        requireExplicitTimeZone = split.isHivePartitionColumn(column.columnId))
                 return writeNativeValue(column.columnType, nativeValue)
             }
             if (split.isHivePartitionColumn(column.columnId)) {
@@ -190,7 +194,13 @@ internal sealed class DucklakeReadStrategy {
             if (column.columnId in split.partitionValuesByColumnId) {
                 val stored = split.partitionValuesByColumnId[column.columnId]
                         ?: return column.columnType.createNullBlock()
-                return writeNativeValue(column.columnType, DucklakeReadSupport.parseProjectedValue(column, stored, "partition value"))
+                return writeNativeValue(
+                        column.columnType,
+                        DucklakeReadSupport.parseProjectedValue(
+                                column,
+                                stored,
+                                "partition value",
+                                requireExplicitTimeZone = split.isHivePartitionColumn(column.columnId)))
             }
             if (split.isHivePartitionColumn(column.columnId)) {
                 throw TrinoException(

@@ -305,7 +305,11 @@ internal class DucklakePartitionPruner(
             isHivePartition: Boolean = false): Boolean {
         if (isHivePartition || (columnType !is TimestampType && columnType !is TimestampWithTimeZoneType)) {
             return domain.includesNullableValue(
-                    DucklakePartitionValueParser.parseIdentity(columnType, partitionValue, catalogColumnType))
+                    DucklakePartitionValueParser.parseIdentity(
+                            columnType,
+                            partitionValue,
+                            catalogColumnType,
+                            requireExplicitTimeZone = isHivePartition))
         }
         val legacyBce = DucklakeTimestampValues.legacyBceCounterpart(
                 partitionValue,
@@ -447,6 +451,28 @@ internal class DucklakePartitionPruner(
             }
             catch (_: IllegalArgumentException) {
                 return false
+            }
+            if (columnType is TimestampWithTimeZoneType) {
+                if (catalogValue == null || resolvedValue == null) {
+                    return catalogValue == resolvedValue || catalogValue == hiveEntry.rawValue
+                }
+                return try {
+                    DucklakePartitionValueParser.parseIdentity(columnType, catalogValue, catalogColumnType) ==
+                            DucklakePartitionValueParser.parseIdentity(
+                                    columnType, resolvedValue, catalogColumnType, requireExplicitTimeZone = true)
+                }
+                catch (_: UnsupportedOperationException) {
+                    false
+                }
+                catch (_: IllegalArgumentException) {
+                    false
+                }
+                catch (_: ArithmeticException) {
+                    false
+                }
+                catch (_: DateTimeException) {
+                    false
+                }
             }
             if (catalogValue == resolvedValue || catalogValue == hiveEntry.rawValue) {
                 return true

@@ -133,10 +133,41 @@ object DucklakePartitionComputer {
         return "$base.${value.nano.toString().padStart(9, '0').trimEnd('0')}"
     }
 
+    /**
+     * Formats a parsed Trino `TimestampWithTimeZoneType` native value (`Long` packed short millis or
+     * [LongTimestampWithTimeZone]) into DuckDB's canonical UTC `+00` partition value text
+     * (`YYYY-MM-DD[ (BC)] HH:MM:SS[.fraction]+00`).
+     */
+    internal fun formatCanonicalUtcTimestamptz(parsed: Any): String {
+        val ldt = when (parsed) {
+            is Long -> {
+                val epochMillis = unpackMillisUtc(parsed)
+                LocalDateTime.ofEpochSecond(
+                        floorDiv(epochMillis, 1_000L),
+                        Math.floorMod(epochMillis, 1_000L).toInt() * 1_000_000,
+                        ZoneOffset.UTC)
+            }
+            is LongTimestampWithTimeZone -> {
+                val epochMillis = parsed.epochMillis
+                val nanos = Math.floorMod(epochMillis, 1_000L).toInt() * 1_000_000 +
+                        (parsed.picosOfMilli / 1_000)
+                LocalDateTime.ofEpochSecond(floorDiv(epochMillis, 1_000L), nanos, ZoneOffset.UTC)
+            }
+            else -> throw IllegalArgumentException("Unexpected TIMESTAMPTZ native value: $parsed")
+        }
+        return formatIdentityTimestamp(ldt) + "+00"
+    }
+
+    private fun readFiniteDuckdbDateDays(block: Block, position: Int): Int {
+        val days = DATE.getInt(block, position)
+        DucklakeDateRangeChecker.checkFiniteEpochDay(columnName = null, epochDay = days)
+        return days
+    }
+
     private fun computeIdentityValue(type: Type, block: Block, position: Int): String {
         when (type) {
             is DateType -> {
-                val days = DATE.getInt(block, position)
+                val days = readFiniteDuckdbDateDays(block, position)
                 return LocalDate.ofEpochDay(days.toLong()).toString().removePrefix("+")
             }
             BOOLEAN -> return BOOLEAN.getBoolean(block, position).toString()
@@ -190,7 +221,7 @@ object DucklakePartitionComputer {
 
     private fun extractLocalDateTime(columnType: Type, block: Block, position: Int): LocalDateTime {
         if (columnType is DateType) {
-            val days = DATE.getInt(block, position)
+            val days = readFiniteDuckdbDateDays(block, position)
             return LocalDate.ofEpochDay(days.toLong()).atStartOfDay()
         }
         if (columnType is TimestampType) {
@@ -249,7 +280,7 @@ object DucklakePartitionComputer {
             DucklakePartitionTransform.MONTH -> ((dateTime.year - 1970) * 12 + (dateTime.monthValue - 1)).toString()
             DucklakePartitionTransform.DAY -> {
                 if (columnType is DateType) {
-                    DATE.getInt(block, position).toString()
+                    readFiniteDuckdbDateDays(block, position).toString()
                 }
                 else {
                     dateTime.toLocalDate().toEpochDay().toString()
@@ -447,7 +478,7 @@ object DucklakePartitionComputer {
         type == TINYINT || type == SMALLINT || type == BIGINT -> type.getLong(block, position)
         type == INTEGER -> INTEGER.getInt(block, position).toLong()
         type is DecimalType && type.isShort -> type.getLong(block, position)
-        type == DATE -> DATE.getInt(block, position).toLong()
+        type == DATE -> readFiniteDuckdbDateDays(block, position).toLong()
         type == TIME_MICROS -> TIME_MICROS.getLong(block, position) / PICOS_PER_MICRO
         type is TimestampType -> timestampBucketUnits(type, block, position, normalizedDucklakeType)
         type is TimestampWithTimeZoneType -> timestampTzBucketUnits(type, block, position, normalizedDucklakeType)

@@ -31,18 +31,21 @@ internal object DucklakeReadOnlyMetadata {
                 if (!isReadOperation(method.name)) throw TrinoException(NOT_SUPPORTED, "Experimental final-1.1 consumer is read-only: ${method.name}")
                 // DucklakeMetadata inherits these no-SQL defaults. Opening JDBC here can make
                 // cancellation/metrics collection wait behind the operation being cancelled.
-                if (method.name == "cleanupQuery") {
-                    readQueryId(arguments, queryId)?.let { catalog.cancelReadQuery(it) }
+                if (method.name == "beginQuery") {
+                    readQueryId(arguments, queryId)?.let { catalog.beginReadQuery(it) }
+                    return@newProxyInstance invokeDelegate(delegate, method, arguments)
                 }
-                if (method.name in setOf("beginQuery", "cleanupQuery", "getMetrics")) {
-                    return@newProxyInstance method.invoke(delegate, *(arguments ?: emptyArray()))
+                if (method.name == "cleanupQuery") {
+                    return@newProxyInstance cleanupQuery(delegate, method, arguments, catalog, queryId)
+                }
+                if (method.name == "getMetrics") {
+                    return@newProxyInstance invokeDelegate(delegate, method, arguments)
                 }
                 try {
                     catalog.queryReadSession(readQueryId(arguments, queryId)) {
                         // Force in-session admission/layout validation even for a metadata cache hit.
                         catalog.currentSnapshotId
-                        try { materialize(method.invoke(delegate, *(arguments ?: emptyArray())), maxEntries) }
-                        catch (e: InvocationTargetException) { throw e.targetException }
+                        materialize(invokeDelegate(delegate, method, arguments), catalog, maxEntries)
                     }
                 } catch (e: java.sql.SQLException) {
                     // SPI methods do not declare checked exceptions; retain the actual transport
@@ -53,23 +56,56 @@ internal object DucklakeReadOnlyMetadata {
         }
     } as ConnectorMetadata
 
+    private fun invokeDelegate(delegate: ConnectorMetadata, method: java.lang.reflect.Method, arguments: Array<out Any?>?): Any? =
+        try { method.invoke(delegate, *(arguments ?: emptyArray())) }
+        catch (e: InvocationTargetException) { throw e.targetException }
+
+    @Suppress("TooGenericExceptionCaught")
+    private fun cleanupQuery(
+        delegate: ConnectorMetadata,
+        method: java.lang.reflect.Method,
+        arguments: Array<out Any?>?,
+        catalog: DucklakeCatalog,
+        fallbackQueryId: String?,
+    ): Any? {
+        var failure: Throwable? = null
+        try {
+            readQueryId(arguments, fallbackQueryId)?.let { catalog.cleanupReadQuery(it) }
+        } catch (e: Throwable) {
+            failure = e
+        }
+        val result = try {
+            invokeDelegate(delegate, method, arguments)
+        } catch (e: Throwable) {
+            if (failure == null) failure = e
+            else if (failure !== e) failure.addSuppressed(e)
+            null
+        }
+        failure?.let { throw it }
+        return result
+    }
+
     private fun readQueryId(arguments: Array<out Any?>?, fallback: String?): String? =
         arguments?.filterIsInstance<ConnectorSession>()?.firstOrNull()?.queryId ?: fallback
 
     /** Never let a deferred catalog iterator escape its owning readSession. */
-    private fun materialize(value: Any?, maxEntries: Int): Any? = when (value) {
-        is java.util.stream.Stream<*> -> value.use { bounded(it.iterator(), maxEntries).stream() }
+    private fun materialize(value: Any?, catalog: DucklakeCatalog, maxEntries: Int): Any? = when (value) {
+        is java.util.stream.Stream<*> -> value.use { bounded(it.iterator(), catalog, maxEntries).stream() }
         is Iterator<*> -> {
             val closeable = value as? AutoCloseable
-            val rows = if (closeable == null) bounded(value, maxEntries) else closeable.use { bounded(value, maxEntries) }
+            val rows = if (closeable == null) bounded(value, catalog, maxEntries)
+                else closeable.use { bounded(value, catalog, maxEntries) }
             rows.iterator()
         }
         else -> value
     }
 
-    private fun bounded(values: Iterator<*>, maximum: Int): List<Any?> = buildList {
+    private fun bounded(values: Iterator<*>, catalog: DucklakeCatalog, maximum: Int): List<Any?> = buildList {
         while (values.hasNext()) {
-            if (size >= maximum) throw TrinoException(NOT_SUPPORTED, "DuckLake metadata iteration budget exceeded; incomplete plan")
+            if (size >= maximum) {
+                catalog.refusePlanning("metadata iteration budget")
+                throw TrinoException(NOT_SUPPORTED, "DuckLake metadata iteration budget exceeded; incomplete plan")
+            }
             add(values.next())
         }
     }

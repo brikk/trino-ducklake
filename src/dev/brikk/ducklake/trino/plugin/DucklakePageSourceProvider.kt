@@ -108,7 +108,7 @@ class DucklakePageSourceProvider @Inject constructor(
         try {
             val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
             val delegate: ConnectorPageSource = parquetPageSources.create(
-                    ducklakeSplit, table, sourceColumns, effectivePredicate, fileSystem)
+                    ducklakeSplit, table, sourceColumns, effectivePredicate, fileSystem, queryId = session.queryId)
             DucklakeVirtualColumns.injectConstantVirtuals(delegate, ducklakeColumns, { !it.perRow }) { kind ->
                 DucklakeVirtualColumns.dataFileVirtualBlock(kind, ducklakeSplit)
             }

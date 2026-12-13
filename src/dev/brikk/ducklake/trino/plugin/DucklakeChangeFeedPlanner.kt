@@ -70,8 +70,9 @@ internal class DucklakeChangeFeedPlanner(
         val tableDataPath: String = pathResolver.resolveTableDataPath(schema, tableMetadata)
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
 
+        val cancelScope = Any()
         val files = DucklakeChangeFeedFiles(fileSystem, parquetReaderOptions, fileFormatDataSourceStats,
-                { rows -> readStrategy.chargeRows { rows } })
+                { rows -> readStrategy.chargeRows(catalog) { rows } })
 
         val insertFiles: List<DucklakeDataFile> = if (table.feedType != ChangeFeedType.DELETIONS)
             catalog.getDataFilesAddedBetween(table.tableId, table.startSnapshot, table.endSnapshot)
@@ -113,26 +114,26 @@ internal class DucklakeChangeFeedPlanner(
         val units: MutableList<ChangeFeedUnit> = mutableListOf()
         for (file in insertFiles) {
             val excluded = transientPositions[pathResolver.resolveFilePath(file.path, file.pathIsRelative, tableDataPath)] ?: DucklakeLongSet()
-            units.addAll(insertUnitsForFile(session, files, table, tableDataPath, requestedDataColumns, file,
+            units.addAll(insertUnitsForFile(session, cancelScope, files, table, tableDataPath, requestedDataColumns, file,
                     insertLineage[file.dataFileId], insertOriginSnapshots[file.dataFileId], updatedBySnapshot).map { excluding(it, excluded) })
         }
         for (resolved in resolvedDeletions.filter { table.feedType != ChangeFeedType.INSERTIONS }) {
-            units.add(deleteUnit(session, files, table, requestedDataColumns, resolved, updatedBySnapshot))
+            units.add(deleteUnit(session, cancelScope, files, table, requestedDataColumns, resolved, updatedBySnapshot))
         }
         for (group in inlineFileDeleteGroups.filter { table.feedType != ChangeFeedType.INSERTIONS }) {
-            units.add(inlineFileDeleteUnit(session, files, table, tableDataPath, requestedDataColumns, group, updatedBySnapshot))
+            units.add(inlineFileDeleteUnit(session, cancelScope, files, table, tableDataPath, requestedDataColumns, group, updatedBySnapshot))
         }
         for ((snapshotId, events) in inlined.insertEventsBySnapshot) {
-            units.add(inlinedDataUnit(snapshotId, events, requestedDataColumns, isDelete = false, updatedBySnapshot))
+            units.add(inlinedDataUnit(session, cancelScope, snapshotId, events, requestedDataColumns, isDelete = false, updatedBySnapshot))
         }
         for ((snapshotId, events) in inlined.deleteEventsBySnapshot) {
-            units.add(inlinedDataUnit(snapshotId, events, requestedDataColumns, isDelete = true, updatedBySnapshot))
+            units.add(inlinedDataUnit(session, cancelScope, snapshotId, events, requestedDataColumns, isDelete = true, updatedBySnapshot))
         }
 
         readWorkLimits.events(units.size.toLong())
-        readStrategy.chargeRows { units.fold(physicalCandidates) { n, unit -> Math.addExact(n, unit.physicalRows) } }
+        readStrategy.checkRows { units.fold(physicalCandidates) { n, unit -> Math.addExact(n, unit.physicalRows) } }
         return ChangeFeedPageSource(units, requestedColumns, requestedDataColumns, table.feedType.hasChangeType,
-                files.getRetainedSizeInBytes(), files::clear)
+                files.getRetainedSizeInBytes(), cancelOnAbort = { catalog.cancelReadScope(cancelScope) }, releaseFiles = files::clear)
     }
 
     private fun excluding(unit: ChangeFeedUnit, positions: DucklakeLongSet): ChangeFeedUnit =
@@ -227,6 +228,7 @@ internal class DucklakeChangeFeedPlanner(
 
     private fun inlineFileDeleteUnit(
             session: ConnectorSession,
+            cancelScope: Any,
             files: DucklakeChangeFeedFiles,
             table: ChangeFeedTableHandle,
             tableDataPath: String,
@@ -237,7 +239,7 @@ internal class DucklakeChangeFeedPlanner(
         val resolvedPath = pathResolver.resolveFilePath(df.path, df.pathIsRelative, tableDataPath)
         return ChangeFeedUnit(
                 baseSource = {
-                    openChangeFeedFile(session, files, resolvedPath, df.fileFormat, df.footerSize,
+                    openChangeFeedFile(session, cancelScope, files, resolvedPath, df.fileFormat, df.footerSize,
                             df.fileSizeBytes, df.rowIdStart, df.recordCount, df.beginSnapshot, table, dataColumns)
                 },
                 snapshotId = group.snapshotId,
@@ -252,13 +254,15 @@ internal class DucklakeChangeFeedPlanner(
     /** A change-feed unit backed by IN-MEMORY inlined rows (no data file): the base source yields
      * the group's data values + a `$row_id` column = the inlined `row_id` (so rowid = row_id). */
     private fun inlinedDataUnit(
+            session: ConnectorSession,
+            cancelScope: Any,
             snapshotId: Long,
             events: List<InlinedEvent>,
             dataColumns: List<DucklakeColumnHandle>,
             isDelete: Boolean,
             updatedBySnapshot: Map<Long, DucklakeLongSet>): ChangeFeedUnit =
         ChangeFeedUnit(
-                baseSource = { inlinedRecordPageSource(events, dataColumns) },
+                baseSource = { inlinedRecordPageSource(session, cancelScope, events, dataColumns) },
                 snapshotId = snapshotId,
                 rowIdStart = 0L,
                 lineageRowIds = null,
@@ -267,15 +271,20 @@ internal class DucklakeChangeFeedPlanner(
                 isDelete = isDelete,
                 physicalRows = events.size.toLong())
 
-    private fun inlinedRecordPageSource(events: List<InlinedEvent>, dataColumns: List<DucklakeColumnHandle>): ConnectorPageSource = catalog.readSession {
-        val dataTypes: List<Type> = dataColumns.map { it.columnType }
-        val types: List<Type> = dataTypes + BIGINT
-        val codec = inlinedRows.codec()
-        val rows: List<List<Any?>> = events.map { event ->
-            dataTypes.indices.map { i -> codec.convert(event.values[i], dataTypes[i]) } + event.rowId
+    private fun inlinedRecordPageSource(
+            session: ConnectorSession,
+            cancelScope: Any,
+            events: List<InlinedEvent>,
+            dataColumns: List<DucklakeColumnHandle>): ConnectorPageSource =
+        catalog.queryReadSession(session.queryId, cancelScope) {
+            val dataTypes: List<Type> = dataColumns.map { it.columnType }
+            val types: List<Type> = dataTypes + BIGINT
+            val codec = inlinedRows.codec()
+            val rows: List<List<Any?>> = events.map { event ->
+                dataTypes.indices.map { i -> codec.convert(event.values[i], dataTypes[i]) } + event.rowId
+            }
+            DucklakeNativeRowsPageSource(types, rows)
         }
-        DucklakeNativeRowsPageSource(types, rows)
-    }
 
     private class ResolvedChangeFeedDeletion(
             val deletion: DucklakeChangeFeedDeletion,
@@ -509,6 +518,7 @@ internal class DucklakeChangeFeedPlanner(
      */
     private fun insertUnitsForFile(
             session: ConnectorSession,
+            cancelScope: Any,
             files: DucklakeChangeFeedFiles,
             table: ChangeFeedTableHandle,
             tableDataPath: String,
@@ -519,7 +529,7 @@ internal class DucklakeChangeFeedPlanner(
             updatedBySnapshot: Map<Long, DucklakeLongSet>): List<ChangeFeedUnit> {
         val resolvedPath: String = pathResolver.resolveFilePath(file.path, file.pathIsRelative, tableDataPath)
         val baseSource: () -> ConnectorPageSource = {
-            openChangeFeedFile(session, files, resolvedPath, file.fileFormat, file.footerSize,
+            openChangeFeedFile(session, cancelScope, files, resolvedPath, file.fileFormat, file.footerSize,
                     file.fileSizeBytes, file.rowIdStart, file.recordCount, file.beginSnapshot, table, dataColumns)
         }
 
@@ -560,6 +570,7 @@ internal class DucklakeChangeFeedPlanner(
 
     private fun deleteUnit(
             session: ConnectorSession,
+            cancelScope: Any,
             files: DucklakeChangeFeedFiles,
             table: ChangeFeedTableHandle,
             dataColumns: List<DucklakeColumnHandle>,
@@ -568,7 +579,7 @@ internal class DucklakeChangeFeedPlanner(
         val deletion: DucklakeChangeFeedDeletion = resolved.deletion
         return ChangeFeedUnit(
                 baseSource = {
-                    openChangeFeedFile(session, files, resolved.resolvedPath, deletion.dataFileFormat, deletion.dataFileFooterSize,
+                    openChangeFeedFile(session, cancelScope, files, resolved.resolvedPath, deletion.dataFileFormat, deletion.dataFileFooterSize,
                             deletion.dataFileSizeBytes, deletion.rowIdStart, deletion.recordCount,
                             deletion.dataFileBeginSnapshot, table, dataColumns)
                 },
@@ -586,6 +597,7 @@ internal class DucklakeChangeFeedPlanner(
      * happens in ChangeFeedPageSource), reading as of [table]'s END-snapshot schema. */
     private fun openChangeFeedFile(
             session: ConnectorSession,
+            cancelScope: Any,
             files: DucklakeChangeFeedFiles,
             resolvedPath: String,
             fileFormat: String,
@@ -620,9 +632,9 @@ internal class DucklakeChangeFeedPlanner(
         val readColumns: List<DucklakeColumnHandle> = dataColumns + VirtualKind.FILE_ROW_NUMBER.columnHandle()
         return try {
             val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
-            catalog.queryReadSession(session.queryId) {
+            catalog.queryReadSession(session.queryId, cancelScope) {
                 parquetPageSources.create(split, syntheticHandle, readColumns, TupleDomain.all(), fileSystem,
-                        files.get(resolvedPath, footerSize, fileFormat).metadata)
+                        files.get(resolvedPath, footerSize, fileFormat).metadata, session.queryId)
             }
         }
         catch (e: IOException) {

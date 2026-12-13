@@ -411,4 +411,42 @@ class TestChangeFeedPageSource {
             listOf(4L, 101L, "insert", "beta"),
         )
     }
+
+    @Test
+    fun closeInvokesCancelOnAbortOnlyBeforeNormalCompletionAndClosesRacingOpen() {
+        val columns = changeColumns()
+        val normalAborts = AtomicInteger()
+        val normalReleases = AtomicInteger()
+        val completedSource = ChangeFeedPageSource(
+            listOf(ChangeFeedUnit(basePage(arrayOf("done"), longArrayOf(0L)), 1L, 0L, null, null, emptySet(), false)),
+            columns, listOf(valColumn), true,
+            cancelOnAbort = { normalAborts.incrementAndGet() },
+            releaseFiles = { normalReleases.incrementAndGet() },
+        )
+        assertThat(readRows(completedSource, columns)).containsExactly(listOf(1L, 0L, "insert", "done"))
+        completedSource.close()
+        assertThat(normalAborts.get()).isZero()
+        assertThat(normalReleases.get()).isEqualTo(1)
+
+        val abortCalls = AtomicInteger()
+        val abortReleases = AtomicInteger()
+        val openedAfterClose = ScriptedPageSource(ArrayDeque(listOf({ page(arrayOf("late"), longArrayOf(0L)) })))
+        lateinit var racingSource: ChangeFeedPageSource
+        val racingUnit = ChangeFeedUnit({
+            racingSource.close()
+            openedAfterClose
+        }, 2L, 0L, null, null, emptySet(), false)
+        racingSource = ChangeFeedPageSource(
+            listOf(racingUnit),
+            columns, listOf(valColumn), true,
+            cancelOnAbort = { abortCalls.incrementAndGet() },
+            releaseFiles = { abortReleases.incrementAndGet() },
+        )
+        assertThat(racingSource.nextSourcePage).isNull()
+        racingSource.close()
+        assertThat(abortCalls.get()).isEqualTo(1)
+        assertThat(abortReleases.get()).isEqualTo(1)
+        assertThat(openedAfterClose.closedCount).isEqualTo(1)
+        assertThat(racingSource.isFinished).isTrue()
+    }
 }

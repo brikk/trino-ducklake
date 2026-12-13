@@ -611,33 +611,57 @@ class TestDucklakeCatalogReadGrouping {
     fun controlledReadsReceiveSessionQueryIdAcrossGroupedMetadataCalls() {
         val harness = CountingCatalogHarness()
         val seenQueryIds = mutableListOf<String?>()
+        val begunQueryIds = mutableListOf<String>()
+        val cleanedQueryIds = mutableListOf<String>()
         val chargedTexts = mutableListOf<String>()
         val controlledCatalog = object : DucklakeCatalog by harness.catalog, DucklakeControlledReads {
             override val jdbc: JdbcDucklakeCatalog
                 get() = error("unused in unit test")
 
-            override fun <T> queryRead(queryId: String?, action: Supplier<T>): T {
+            override fun beginQuery(queryId: String) {
+                begunQueryIds += queryId
+            }
+
+            override fun <T> queryRead(queryId: String?, scope: Any?, action: Supplier<T>): T {
                 seenQueryIds += queryId
                 return harness.catalog.readSession(action)
             }
 
             override fun cancelQuery(queryId: String) = Unit
+            override fun cleanupQuery(queryId: String) {
+                cleanedQueryIds += queryId
+            }
+
+            override fun cancelScope(scope: Any) = Unit
             override fun inlineRows(tableId: Long, version: Long, snapshot: Long, ids: List<Long>) = emptyList<DucklakeInlinedChangeRow>()
             override fun fileDefault(tableId: Long, columnId: Long, snapshot: Long): Any? = null
             override fun chargePlanningText(text: String) {
                 chargedTexts += text
             }
 
+            override fun chargePhysicalRows(rows: Long) = Unit
+            override fun chargeCdcEvents(events: Long) = Unit
             override fun refusePlanning(reason: String) = Unit
         }
         val metadata = testingDucklakeMetadata(controlledCatalog, typeConverter)
 
+        metadata.beginQuery(session)
         metadata.getTableMetadata(session, TABLE_HANDLE)
         metadata.getColumnHandles(session, TABLE_HANDLE)
         metadata.listTableColumns(session, SchemaTablePrefix("main"))
+        metadata.applyFilter(
+                session,
+                TABLE_HANDLE,
+                io.trino.spi.connector.Constraint(io.trino.spi.predicate.TupleDomain.withColumnDomains(
+                        mapOf<io.trino.spi.connector.ColumnHandle, io.trino.spi.predicate.Domain>(
+                                DucklakeColumnHandle(1L, "id", BIGINT, false) to
+                                        io.trino.spi.predicate.Domain.singleValue(BIGINT, 7L)))))
+        metadata.cleanupQuery(session)
 
         assertThat(harness.getTableColumnsCalls).isZero()
         assertThat(harness.readCallsOutsideSession).isEmpty()
+        assertThat(begunQueryIds).containsExactly(session.queryId)
+        assertThat(cleanedQueryIds).containsExactly(session.queryId)
         assertThat(seenQueryIds).isNotEmpty().containsOnly(session.queryId)
         assertThat(chargedTexts).contains(
                 "struct<a:int32,\"Meta,Key:1\":varchar,inner:struct<x:float64>,tags:list<varchar>,props:map<varchar,int64>>",

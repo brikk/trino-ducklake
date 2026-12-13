@@ -81,8 +81,9 @@ internal class DucklakeParquetPageSourceFactory(
             sourceColumns: List<DucklakeColumnHandle>,
             effectivePredicate: TupleDomain<DucklakeColumnHandle>,
             fileSystem: TrinoFileSystem,
-            cachedMetadata: ParquetMetadata? = null): ConnectorPageSource
-    = catalog.readSession {
+            cachedMetadata: ParquetMetadata? = null,
+            queryId: String? = null): ConnectorPageSource
+    = catalog.queryReadSession(queryId) {
         readStrategy.pinReadSession(catalog)
         val format = ducklakeSplit.fileFormat
         if (!DucklakeSessionProperties.FORMAT_PARQUET.equals(format, ignoreCase = true)) {
@@ -133,7 +134,7 @@ internal class DucklakeParquetPageSourceFactory(
                     parquetReaderOptions,
                     Optional.empty(),
                     Optional.empty())
-            readStrategy.chargeRows { parquetMetadata.blocks.fold(0L) { n, block -> Math.addExact(n, block.rowCount) } }
+            readStrategy.chargeRows(catalog) { parquetMetadata.blocks.fold(0L) { n, block -> Math.addExact(n, block.rowCount) } }
             val file = FileSchema(parquetMetadata.fileMetaData.schema)
             val resolvedColumnIO = resolveColumns(file, columns, target, effectivePredicate)
             val rowGroups = filterRowGroups(file, dataSource, parquetMetadata, columns, split, resolvedColumnIO, effectivePredicate)
@@ -400,7 +401,7 @@ internal class DucklakeParquetPageSourceFactory(
         return try {
             DucklakeDeleteFileReader.readInternalRowIds(
                     fileSystem, resolvedPath, footerSize, parquetReaderOptions, fileFormatDataSourceStats,
-                    { rows -> readStrategy.chargeRows { rows } })
+                    { rows -> readStrategy.chargeRows(catalog) { rows } })
         }
         catch (e: IOException) {
             throw TrinoException(GENERIC_INTERNAL_ERROR, "Failed to read row lineage: $resolvedPath", e)

@@ -74,9 +74,50 @@ class TestDucklakeReadOnlyMetadata {
         assertThat(wrapped.listSchemaNames(SESSION)).containsExactly("main")
     }
 
+    @Test
+    fun lifecycleCallbacksForwardQueryIdToControlledCatalogAndPropagateCleanupFailureAfterDelegate() {
+        val fixture = Fixture()
+        val begun = mutableListOf<String>()
+        val cleaned = mutableListOf<String>()
+        val refused = mutableListOf<String>()
+        var cleanupFailure: RuntimeException? = null
+        val controlled = object : DucklakeCatalog by fixture.catalog, DucklakeControlledReads {
+            override val jdbc: dev.brikk.ducklake.catalog.JdbcDucklakeCatalog get() = error("unused")
+            override fun beginQuery(queryId: String) { begun += queryId }
+            override fun <T> queryRead(queryId: String?, scope: Any?, action: Supplier<T>): T = fixture.catalog.readSession(action)
+            override fun cancelQuery(queryId: String) = Unit
+            override fun cleanupQuery(queryId: String) {
+                cleaned += queryId
+                cleanupFailure?.let { throw it }
+            }
+            override fun cancelScope(scope: Any) = Unit
+            override fun inlineRows(tableId: Long, version: Long, snapshot: Long, ids: List<Long>) =
+                emptyList<dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow>()
+            override fun fileDefault(tableId: Long, columnId: Long, snapshot: Long): Any? = null
+            override fun chargePlanningText(text: String) = Unit
+            override fun chargePhysicalRows(rows: Long) = Unit
+            override fun chargeCdcEvents(events: Long) = Unit
+            override fun refusePlanning(reason: String) { refused += reason }
+        }
+        val wrapped = DucklakeReadOnlyMetadata.wrap(fixture.metadata, controlled, 1)
+        wrapped.beginQuery(SESSION)
+        assertThat(begun).containsExactly(SESSION.queryId)
+
+        assertThatThrownBy { wrapped.streamTableColumns(SESSION, SchemaTablePrefix("main")) }
+            .hasMessageContaining("incomplete plan")
+        assertThat(refused).containsExactly("metadata iteration budget")
+
+        val driverFailure = IllegalStateException("driver cancel failed")
+        cleanupFailure = driverFailure
+        assertThatThrownBy { wrapped.cleanupQuery(SESSION) }.isSameAs(driverFailure)
+        assertThat(cleaned).containsExactly(SESSION.queryId)
+        assertThat(fixture.delegateCleanups).isEqualTo(1)
+    }
+
     private class Fixture {
         var active = false
         var writes = 0
+        var delegateCleanups = 0
         var failure: RuntimeException? = null
         var borrowFailure: java.sql.SQLException? = null
         private val base = Proxy.newProxyInstance(DucklakeCatalog::class.java.classLoader, arrayOf(DucklakeCatalog::class.java)) { _, method, _ ->
@@ -95,7 +136,8 @@ class TestDucklakeReadOnlyMetadata {
         }
         val metadata = Proxy.newProxyInstance(ConnectorMetadata::class.java.classLoader, arrayOf(ConnectorMetadata::class.java)) { _, method, _ ->
             when (method.name) {
-                "beginQuery", "cleanupQuery" -> { check(!active); null }
+                "beginQuery" -> { check(!active); null }
+                "cleanupQuery" -> { check(!active); delegateCleanups++; null }
                 "getMetrics" -> { check(!active); io.trino.spi.metrics.Metrics.EMPTY }
                 "listSchemaNames" -> { check(active); failure?.let { throw it }; listOf("main") }
                 "streamTableColumns" -> object : Iterator<TableColumnsMetadata> {

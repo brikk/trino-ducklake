@@ -88,9 +88,103 @@ class TestR07CancellationFanout {
         } }
     }
 
+    @Test fun closeCancelsInFlightStatementsAndRejectsSubsequentReads() {
+        FaultDriver().use { driver -> driver.catalog().use { jdbc ->
+            val c = PagedDucklakeCatalog(jdbc, DucklakeConfig())
+            val executor = Executors.newFixedThreadPool(2)
+            val read = executor.submit<String?> { c.queryRead("q-close", Supplier { jdbc.getSpecVersion() }) }
+            val probe = driver.next()
+            try {
+                c.close()
+                assertThat(probe.cancels.get()).isEqualTo(1)
+                assertThat(c.retainedQueryCount()).isZero()
+                probe.release.countDown()
+                assertThatThrownBy { read.get(5, TimeUnit.SECONDS) }.isInstanceOf(ExecutionException::class.java)
+                assertThatThrownBy { c.beginQuery("after-close") }.isInstanceOf(IllegalStateException::class.java)
+                assertThatThrownBy { c.queryRead("after-close", Supplier { 1 }) }.isInstanceOf(IllegalStateException::class.java)
+                assertThatThrownBy { c.readSession(Supplier { 1 }) }.isInstanceOf(IllegalStateException::class.java)
+            } finally {
+                probe.release.countDown()
+                executor.shutdownNow()
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue()
+            }
+        } }
+    }
+
+    @Test fun scopedCancellationStopsOnlyTargetScopeWithoutCancellingSiblingRead() {
+        FaultDriver().use { driver -> driver.catalog().use { jdbc ->
+            val c = PagedDucklakeCatalog(jdbc, DucklakeConfig())
+            val executor = Executors.newFixedThreadPool(2)
+            val targetScope = Any()
+            val siblingScope = Any()
+            val target = executor.submit<String?> { c.queryRead("q-shared", targetScope, Supplier { jdbc.getSpecVersion() }) }
+            val targetProbe = driver.next()
+            val sibling = executor.submit<String?> { c.queryRead("q-shared", siblingScope, Supplier { jdbc.getSpecVersion() }) }
+            val siblingProbe = driver.next()
+            try {
+                c.cancelScope(targetScope)
+                assertThat(targetProbe.cancels.get()).isEqualTo(1)
+                assertThat(siblingProbe.cancels.get()).isZero()
+
+                targetProbe.release.countDown()
+                siblingProbe.release.countDown()
+                assertThatThrownBy { target.get(5, TimeUnit.SECONDS) }.isInstanceOf(ExecutionException::class.java)
+                assertThat(sibling.get(5, TimeUnit.SECONDS)).isEqualTo("1.0")
+                c.cleanupQuery("q-shared")
+                assertThat(c.retainedQueryCount()).isZero()
+            } finally {
+                targetProbe.release.countDown()
+                siblingProbe.release.countDown()
+                executor.shutdownNow()
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue()
+            }
+        } }
+    }
+
+    @Test fun sharedQueryDeadlineShrinksStatementTimeoutAndRejectsExpiredCallbacksBeforeBorrow() {
+        FaultDriver().use { driver -> driver.catalog().use { jdbc ->
+            var nowNanos = 1_000_000_000L
+            val config = DucklakeConfig().setReadTimeoutSeconds(30)
+            val c = PagedDucklakeCatalog(jdbc, config, clock = { nowNanos })
+            c.beginQuery("q-deadline")
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                val first = executor.submit<String?> { c.queryRead("q-deadline", Supplier { jdbc.getSpecVersion() }) }
+                val firstProbe = driver.next()
+                val firstTimeout = firstProbe.queryTimeoutSeconds.get()
+                assertThat(firstTimeout).isBetween(10, 30)
+                firstProbe.release.countDown()
+                assertThat(first.get(5, TimeUnit.SECONDS)).isEqualTo("1.0")
+
+                // Advance 28.1 seconds within the same query -> remaining ceiling is 2 seconds.
+                nowNanos += TimeUnit.MILLISECONDS.toNanos(28_100)
+                val second = executor.submit<String?> { c.queryRead("q-deadline", Supplier { jdbc.getSpecVersion() }) }
+                val secondProbe = driver.next()
+                val secondTimeout = secondProbe.queryTimeoutSeconds.get()
+                assertThat(secondTimeout).isBetween(1, 2)
+                assertThat(secondTimeout).isLessThan(firstTimeout)
+                secondProbe.release.countDown()
+                assertThat(second.get(5, TimeUnit.SECONDS)).isEqualTo("1.0")
+
+                // Advance past the 30-second query deadline -> fails before borrowing or executing JDBC.
+                nowNanos += TimeUnit.SECONDS.toNanos(2)
+                assertThatThrownBy { c.queryRead("q-deadline", Supplier { jdbc.getSpecVersion() }) }
+                    .hasMessageContaining("deadline expired")
+                assertThat(driver.hasPending()).isFalse()
+
+                c.cleanupQuery("q-deadline")
+                assertThat(c.retainedQueryCount()).isZero()
+            } finally {
+                executor.shutdownNow()
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue()
+            }
+        } }
+    }
+
     private class StatementProbe {
         val release = CountDownLatch(1)
         val cancels = AtomicInteger()
+        val queryTimeoutSeconds = AtomicInteger(-1)
         @Volatile var cancelAction: () -> Unit = {}
     }
 
@@ -113,6 +207,10 @@ class TestR07CancellationFanout {
                     val probe = StatementProbe()
                     proxy(PreparedStatement::class.java) { call, parameters ->
                         when (call.name) {
+                            "setQueryTimeout" -> {
+                                probe.queryTimeoutSeconds.set(parameters!![0] as Int)
+                                invoke(result!!, call, parameters)
+                            }
                             "execute", "executeQuery" -> {
                                 executing.add(probe)
                                 check(probe.release.await(15, TimeUnit.SECONDS))
@@ -125,6 +223,7 @@ class TestR07CancellationFanout {
                 } else result
             }
         }
+        fun hasPending(): Boolean = executing.isNotEmpty()
         fun next(): StatementProbe = checkNotNull(executing.poll(5, TimeUnit.SECONDS)) { "No registered executing statement" }
         fun catalog() = JdbcDucklakeCatalog(DucklakeCatalogConfig().apply {
             catalogDatabaseUrl = url

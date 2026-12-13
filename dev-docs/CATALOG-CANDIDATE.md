@@ -39,8 +39,9 @@ enforced by the catalog on reads and writes, not merely inferred from the flag.
 Normal corpus tests scope execution and mirroring to 1.0, so native 1.1 feature
 SQL cannot interfere with the 1.0 release. 1.1 qualification remains a separate task.
 
-With format 1.1 selected, these catalog properties bound each owned read view (they have no
-effect on 1.0 reads, except that `max-physical-rows` also caps `flush_inlined_data`):
+With format 1.1 selected, these catalog properties bound each query's shared local planning/read
+budget on a node (they have no effect on 1.0 reads, except that `max-physical-rows` also caps
+`flush_inlined_data`):
 `ducklake.read.page-size` (128, 1–1024), `ducklake.read.timeout-seconds` (30, 1–3600),
 `ducklake.read.max-files` (10000, 1–100000), `ducklake.read.max-physical-rows`
 (1000000, 1–10000000) and `ducklake.read.max-cdc-events` (100000, 1–1000000).
@@ -48,8 +49,22 @@ effect on 1.0 reads, except that `max-physical-rows` also caps `flush_inlined_da
 ## Implemented scope
 
 - Owned, controlled read sessions and the typed paged planning/inline/history APIs
-  are used in the candidate's final-1.1 path. Existing work budgets remain enforced;
-  legacy list APIs are not relabelled as SQL-paged.
+  are used in the candidate's final-1.1 path. Thread-safe per-query totals accumulate
+  across callbacks on the same JVM (coordinator-local or worker-local), including
+  views, view aliases, tags, table/column comments, sort keys, by-ID partition
+  lookups, point metadata and worker physical footer/inline rows; legacy list APIs
+  are not relabelled as SQL-paged. Calls without a query ID fall back to an isolated
+  per-invocation budget discarded on exit.
+- Coordinator `beginQuery`/`cleanupQuery`, catalog `close()`, and `ChangeFeedPageSource.close()`
+  (scoped to that page source on abort) wire statement cancellation outside registry
+  locks and release query state. Idle query states on nodes that do not receive
+  `cleanupQuery` (such as workers) are bounded by an idle retention policy (1,024 idle
+  entries, TTL `max(timeout-seconds, 5m)`); active in-flight queries are never evicted.
+- `ducklake.read.timeout-seconds` establishes a per-query wall-clock deadline on each
+  node, shrinking each `DucklakeReadSessionControl` whole-second statement timeout and
+  rejecting expired callbacks before borrowing a JDBC connection. Pool borrow wait is
+  bounded separately by `ducklake.catalog.connection-timeout`; TCP/socket timeouts
+  remain governed by JDBC URL/driver settings.
 - The public bounded type-signature parser preserves quoted field names in **both**
   build lanes since release adoption. Paged
   metadata production uses the public quote encoding too; scalar mappings and type
@@ -74,12 +89,17 @@ A stable artifact name alone does not close these gates:
 - The qualification suite is red: 40 tests fail on the current fixtures, each a catalog
   format-admission refusal caused by the fixture's format selection. See
   [TODO.md](TODO.md#test-ci-and-release-hygiene).
-- Bounded admission/accounting is not complete for all point metadata, views, tags,
-  comments, statistics and internal schema/default work. Per-owned-view budgets are
-  not total JVM heap, database execution-time or fleet-wide query budgets.
+- View, tag, comment and legacy list calls are charged into the shared per-query
+  budget after return, but SQL-level paging under those existing APIs and internal
+  schema/default-history byte accounting remain catalog-library work. Per-node query
+  budgets are not total JVM heap, database execution-time, or cross-node/fleet-wide
+  distributed budgets; idle worker eviction under heavy churn resets that worker's
+  local totals for an evicted query.
 - Actual PostgreSQL cancellation/deadline and recovery have focused checks; worker
-  close during synchronous construction, pool acquisition/setup/prepare/network
-  stalls, other drivers and arbitrary callback work are not all qualified.
+  close during synchronous `createPageSource` construction, coordinator-to-worker
+  cancellation propagation, pool acquisition/setup/prepare/network stalls, blocking
+  driver `Statement.cancel()`, other drivers and arbitrary callback work are not
+  certified.
 - Physical-file retention/leases and independent-engine cleanup remain uncoordinated.
 - Broader legacy fixtures, physical type/encoding combinations, untested backend
   routes, mixed versions and multi-process/multi-host deployment remain separate.

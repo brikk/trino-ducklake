@@ -22,9 +22,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Values, history and transactions
 
-- [ ] RV-14a-d adoption: shared per-file mappings, partition constants, inline era-aware
-  decoding and exact deletion IDs are verified in the CDC candidate stack. Catalog 0.20.0 now
-  contains the required APIs; integrate without the candidate's local-only snapshot pin.
 - [ ] RV-17a: current column defaults are not exposed through `ColumnMetadata`, so Trino INSERT
   writes NULL for an omitted column that has a DuckDB `DEFAULT`. Expose supported current
   defaults (distinct from initial defaults).
@@ -94,8 +91,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Risks to reproduce before fixing
 
-- [ ] A-03 adoption: physical `$row_id` and duplicate normalized-name collisions are
-  rejected in the CDC candidate (ff8d074, 779f90d). Adopt with the catalog release.
 - [ ] Q-08: compare 1.0 `table_insertions` with upstream for same-snapshot partial deletes.
   Verify actual 1.1 physical reads against the final estimate; limit checks are stateless.
 - [ ] Q-07: exercise malformed list quotes, boolean text, decimal precision overflow and
@@ -105,9 +100,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] trino-parquet lowercases file schema names, so a Parquet file with two columns that differ
   only in case (`A`, `a`) resolves both catalog names to one child. Reproduce with a DuckDB
   `add_files` of such a file and refuse ambiguous names instead of binding one.
-- [ ] RV-X01 adoption: complete bounded policy history, row filter/mask refusal and
-  file-era identity checks are verified through 0ec538f (later history/mapping fixes
-  through c038ec9). Adopt with the catalog release containing the exact-ID APIs.
 - [ ] RV-X02: worker reads open their own sessions and `rewrite_data_files` selects candidates
   outside its split-planning session; expire/flush/rewrite in between can change representation.
   Reproduce with barriers.

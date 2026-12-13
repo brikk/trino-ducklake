@@ -232,8 +232,8 @@ class TestDucklakeStatsFilePruningCrossEngine : AbstractDucklakeStatsFilePruning
     fun filesFromBeforeATypePromotionAreKept() {
         // The catalog keeps the REAL-era stats text ("0.1") across REAL -> DOUBLE; read as a double
         // it is below the widened row value 0.10000000149011612, so pruning on it would drop the row.
-        // Driven through the split manager because the row-group predicate on the promoted REAL
-        // file fails the scan itself (see dev-docs/TODO.md).
+        // Coordinator stats pruning keeps REAL-era files and prunes DOUBLE-era files; worker
+        // row-group pushdown skips the widened REAL-era column so filtered SQL returns exact rows.
         val table = "test_schema.prune_promoted"
         try {
             computeActual("CREATE TABLE $table (c REAL)")
@@ -249,6 +249,12 @@ class TestDucklakeStatsFilePruningCrossEngine : AbstractDucklakeStatsFilePruning
                     .hasSize(2)
                     .allSatisfy { assertThat(it).isIn(splitPaths("prune_promoted", Domain.singleValue(DOUBLE, 5.5))) }
             assertThat(splitPaths("prune_promoted", Domain.singleValue(DOUBLE, 20.5))).hasSize(3)
+
+            assertScan("SELECT count(*) FROM $table", rows = 4, splits = 4)
+            assertScan("SELECT count(*) FROM $table WHERE c = CAST(REAL '0.1' AS DOUBLE)", rows = 1, splits = 2)
+            assertScan("SELECT count(*) FROM $table WHERE c = 5.5e0", rows = 1, splits = 2)
+            assertScan("SELECT count(*) FROM $table WHERE c = 20.5e0", rows = 1, splits = 3)
+            assertScan("SELECT count(*) FROM $table WHERE c = 0.1e0", rows = 0, splits = 2)
         }
         finally {
             tryDropTable(table)

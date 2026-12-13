@@ -14,6 +14,7 @@
 package dev.brikk.ducklake.trino.plugin
 
 import io.trino.spi.type.BigintType.BIGINT
+import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.spi.type.RealType.REAL
@@ -32,10 +33,10 @@ import io.trino.spi.type.Type
  *
  * The rules are the Trino projection of DuckLake's promotion set (see
  * `ducklake/test/sql/alter/promote_type_all.test`): the signed-integer widening chain, integer → floating,
- * `REAL → DOUBLE`, and `TIMESTAMP → TIMESTAMP WITH TIME ZONE`. Unsigned/HUGEINT rungs of DuckDB's
- * chain have no distinct Trino type (they surface as the next-larger signed / decimal), so they are
- * not separately enumerated. When in doubt we are conservative — declining a promotion is safe
- * (the user can rewrite the data); allowing a narrowing is not.
+ * `REAL → DOUBLE`, `DATE → TIMESTAMP`, and `TIMESTAMP → TIMESTAMP WITH TIME ZONE`. Unsigned/HUGEINT
+ * rungs of DuckDB's chain have no distinct Trino type (they surface as the next-larger signed /
+ * decimal), so they are not separately enumerated. When in doubt we are conservative — declining a
+ * promotion is safe (the user can rewrite the data); allowing a narrowing is not.
  */
 object DucklakeTypePromotion {
 
@@ -50,6 +51,7 @@ object DucklakeTypePromotion {
             sourceRank != null && targetRank != null -> targetRank >= sourceRank
             sourceRank != null && (target == REAL || target == DOUBLE) -> true
             source == REAL && target == DOUBLE -> true
+            source == DATE && target is TimestampType -> true
             source is TimestampType && target is TimestampWithTimeZoneType -> true
             else -> false
         }

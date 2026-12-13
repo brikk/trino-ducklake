@@ -159,6 +159,9 @@ open class DucklakeTypeConverter @Inject constructor(private val typeManager: Ty
         else -> trinoType
     }
 
+    internal fun mapType(keyType: Type, valueType: Type): MapType =
+            MapType(keyType, valueType, typeManager.typeOperators)
+
     private fun timestampDucklakeType(precision: Int): String = when (precision) {
         0 -> "timestamp_s"
         3 -> "timestamp_ms"

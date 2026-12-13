@@ -14,6 +14,7 @@
 package dev.brikk.ducklake.trino.plugin
 
 import io.trino.spi.type.DecimalType
+import io.trino.spi.type.Decimals
 import io.trino.spi.type.Int128
 import java.math.BigInteger
 
@@ -40,10 +41,11 @@ internal object DucklakeDuckdbNumericParser {
     }
 
     private val POWERS_OF_TEN_BIG: Array<BigInteger> = Array(39) { BigInteger.TEN.pow(it) }
-    private val HUGEINT_MAX_DIV_10: BigInteger =
-        BigInteger.ONE.shiftLeft(127).subtract(BigInteger.ONE).divide(BigInteger.TEN)
-    private val HUGEINT_MIN_DIV_10: BigInteger =
-        BigInteger.ONE.shiftLeft(127).negate().divide(BigInteger.TEN)
+    private val HUGEINT_MAX: BigInteger = BigInteger.ONE.shiftLeft(127).subtract(BigInteger.ONE)
+    private val HUGEINT_MIN: BigInteger = BigInteger.ONE.shiftLeft(127).negate()
+    private val HUGEINT_MAX_DIV_10: BigInteger = HUGEINT_MAX.divide(BigInteger.TEN)
+    private val HUGEINT_MIN_DIV_10: BigInteger = HUGEINT_MIN.divide(BigInteger.TEN)
+    private val FIVE_BIG: BigInteger = BigInteger.valueOf(5L)
 
     fun isAsciiSpace(c: Char): Boolean =
         c == ' ' || c == '\t' || c == '\n' || c == '\u000B' || c == '\u000C' || c == '\r'
@@ -60,6 +62,34 @@ internal object DucklakeDuckdbNumericParser {
             return decimal.result
         }
         throw NumberFormatException("Invalid $typeName partition value: $value")
+    }
+
+    /**
+     * Parses a DuckDB `HUGEINT` (`int128`) string using DuckDB 2.0.1's `HugeIntegerCastOperation`
+     * (`-2^127 .. 2^127 - 1`), including fractional rounding, exponents, underscores, and `0x`/`0b`.
+     */
+    fun parseInt128(value: String): BigInteger {
+        val ops = HugeIntegerOps()
+        if (tryIntegerCast(value, allowExponent = true, ops = ops)) {
+            return ops.result
+        }
+        if (ops.overflowed) {
+            throw ArithmeticException("int128 partition value '$value' overflows HUGEINT")
+        }
+        throw NumberFormatException("Invalid int128 partition value: $value")
+    }
+
+    /**
+     * Parses a DuckLake `int128` value using DuckDB's `HUGEINT` rules and converts it to Trino's
+     * `DECIMAL(38, 0)` representation (`Int128`), failing loudly when the resulting 128-bit integer
+     * falls outside Trino `DECIMAL(38, 0)` (`|x| >= 10^38`).
+     */
+    fun parseInt128AsDecimal38(value: String): Int128 {
+        val parsed = parseInt128(value)
+        if (Decimals.overflows(parsed, 38)) {
+            throw ArithmeticException("int128 partition value '$value' ($parsed) overflows Trino DECIMAL(38, 0)")
+        }
+        return Int128.valueOf(parsed)
     }
 
     fun parseDecimal(type: DecimalType, value: String): Any {
@@ -735,6 +765,234 @@ internal object DucklakeDuckdbNumericParser {
                 overflowed = true
             }
             return ok
+        }
+    }
+
+    /**
+     * Exact port of DuckDB 2.0.1's `HugeIntCastData<hugeint_t, Hugeint, int64_t>` +
+     * `HugeIntegerCastOperation` (`src/common/operator/cast_operators.cpp`).
+     */
+    private class HugeIntegerOps : NumericCastOps {
+        var result: BigInteger = BigInteger.ZERO
+        var overflowed: Boolean = false
+        private var intermediate: Long = 0L
+        private var digits: Long = 0L
+
+        private var decimal: BigInteger = BigInteger.ZERO
+        private var decimalTotalDigits: Long = 0L
+        private var decimalIntermediate: Long = 0L
+        private var decimalIntermediateDigits: Long = 0L
+
+        override fun handleDigit(negative: Boolean, digit: Int): Boolean {
+            if (negative) {
+                if (intermediate < (Long.MIN_VALUE + digit) / 10L && !flush()) {
+                    return false
+                }
+                intermediate = intermediate * 10L - digit
+            } else {
+                if (intermediate > (Long.MAX_VALUE - digit) / 10L && !flush()) {
+                    return false
+                }
+                intermediate = intermediate * 10L + digit
+            }
+            digits++
+            return true
+        }
+
+        override fun handleHexDigit(digit: Int): Boolean {
+            val shifted = result.shiftLeft(4).or(BigInteger.valueOf(digit.toLong()))
+            if (shifted > HUGEINT_MAX) {
+                overflowed = true
+                return false
+            }
+            result = shifted
+            return true
+        }
+
+        override fun handleBinaryDigit(digit: Int): Boolean {
+            val shifted = result.shiftLeft(1).or(BigInteger.valueOf(digit.toLong()))
+            if (shifted > HUGEINT_MAX) {
+                overflowed = true
+                return false
+            }
+            result = shifted
+            return true
+        }
+
+        override fun handleDecimal(negative: Boolean, digit: Int): Boolean {
+            if (!flush()) {
+                return false
+            }
+            if (decimalTotalDigits + decimalIntermediateDigits == MAX_INT_DECIMAL_DIGITS) {
+                return true
+            }
+            if (decimalIntermediate > (Long.MAX_VALUE - digit) / 10L && !flushDecimal()) {
+                return false
+            }
+            decimalIntermediate = decimalIntermediate * 10L + digit
+            decimalIntermediateDigits++
+            return true
+        }
+
+        override fun handleExponent(negative: Boolean, exponent: Int): Boolean {
+            if (!flush()) {
+                return false
+            }
+            if (exponent < -38) {
+                result = BigInteger.ZERO
+                return true
+            }
+            if (exponent < 0) {
+                return handleNegativeExponent(negative, -exponent)
+            }
+            if (!scaleResultPositiveExponent(exponent) || !flushDecimal()) {
+                return false
+            }
+            if (decimal.signum() == 0) {
+                return finalize(negative)
+            }
+            val remainder = applyDecimalPositiveExponent(exponent) ?: return false
+            val combined = if (negative) result.subtract(decimal) else result.add(decimal)
+            if (!checkHugeintRange(combined)) {
+                return false
+            }
+            result = combined
+            decimal = remainder
+            return finalize(negative)
+        }
+
+        override fun finalize(negative: Boolean): Boolean {
+            if (!flush() || !flushDecimal()) {
+                return false
+            }
+            if (decimal.signum() == 0 || decimalTotalDigits == 0L) {
+                return true
+            }
+            while (decimalTotalDigits > 38L) {
+                decimal = decimal.divide(POWERS_OF_TEN_BIG[38])
+                decimalTotalDigits -= 38L
+            }
+            decimal = decimal.divide(POWERS_OF_TEN_BIG[(decimalTotalDigits - 1L).toInt()])
+            if (decimal >= FIVE_BIG) {
+                val rounded = if (negative) result.subtract(BigInteger.ONE) else result.add(BigInteger.ONE)
+                if (!checkHugeintRange(rounded)) {
+                    return false
+                }
+                result = rounded
+            }
+            return true
+        }
+
+        private fun handleNegativeExponent(negative: Boolean, negExp: Int): Boolean {
+            val qr = result.divideAndRemainder(POWERS_OF_TEN_BIG[negExp])
+            result = qr[0]
+            decimal = qr[1].abs()
+            decimalTotalDigits = negExp.toLong()
+            decimalIntermediate = 0L
+            decimalIntermediateDigits = 0L
+            return finalize(negative)
+        }
+
+        private fun scaleResultPositiveExponent(exponent: Int): Boolean {
+            if (result.signum() == 0) {
+                return true
+            }
+            if (exponent > 38) {
+                overflowed = true
+                return false
+            }
+            val scaled = result.multiply(POWERS_OF_TEN_BIG[exponent])
+            if (!checkHugeintRange(scaled)) {
+                return false
+            }
+            result = scaled
+            return true
+        }
+
+        private fun applyDecimalPositiveExponent(exponent: Int): BigInteger? {
+            val shift = exponent.toLong() - decimalTotalDigits
+            if (shift < 0L) {
+                val remainder: BigInteger
+                if (shift < -38L) {
+                    remainder = decimal
+                    decimal = BigInteger.ZERO
+                } else {
+                    val qr = decimal.divideAndRemainder(POWERS_OF_TEN_BIG[(-shift).toInt()])
+                    decimal = qr[0]
+                    remainder = qr[1]
+                }
+                decimalTotalDigits -= exponent.toLong()
+                return remainder
+            }
+            if (shift > 38L) {
+                overflowed = true
+                return null
+            }
+            val scaled = decimal.multiply(POWERS_OF_TEN_BIG[shift.toInt()])
+            if (!checkHugeintRange(scaled)) {
+                return null
+            }
+            decimal = scaled
+            return BigInteger.ZERO
+        }
+
+        private fun flush(): Boolean {
+            if (digits == 0L && intermediate == 0L) {
+                return true
+            }
+            if (result.signum() != 0) {
+                if (digits > 38L) {
+                    overflowed = true
+                    return false
+                }
+                val scaled = result.multiply(POWERS_OF_TEN_BIG[digits.toInt()])
+                if (!checkHugeintRange(scaled)) {
+                    return false
+                }
+                result = scaled
+            }
+            val added = result.add(BigInteger.valueOf(intermediate))
+            if (!checkHugeintRange(added)) {
+                return false
+            }
+            result = added
+            digits = 0L
+            intermediate = 0L
+            return true
+        }
+
+        private fun flushDecimal(): Boolean {
+            if (decimalIntermediateDigits == 0L && decimalIntermediate == 0L) {
+                return true
+            }
+            if (decimal.signum() != 0) {
+                if (decimalIntermediateDigits > 38L) {
+                    overflowed = true
+                    return false
+                }
+                val scaled = decimal.multiply(POWERS_OF_TEN_BIG[decimalIntermediateDigits.toInt()])
+                if (!checkHugeintRange(scaled)) {
+                    return false
+                }
+                decimal = scaled
+            }
+            val added = decimal.add(BigInteger.valueOf(decimalIntermediate))
+            if (!checkHugeintRange(added)) {
+                return false
+            }
+            decimal = added
+            decimalTotalDigits += decimalIntermediateDigits
+            decimalIntermediateDigits = 0L
+            decimalIntermediate = 0L
+            return true
+        }
+
+        private fun checkHugeintRange(candidate: BigInteger): Boolean {
+            if (candidate < HUGEINT_MIN || candidate > HUGEINT_MAX) {
+                overflowed = true
+                return false
+            }
+            return true
         }
     }
 }

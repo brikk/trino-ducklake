@@ -180,7 +180,12 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
             val (topLevelColumns, allCatalogColumns) = DucklakeTableColumns.load(catalog, tableId, snapshotId)
             val columnHandles: List<DucklakeColumnHandle> = topLevelColumns.map { col ->
-                DucklakeColumnHandle(col.columnId, col.columnName, typeConverter.toTrinoType(col, allCatalogColumns), col.nullsAllowed)
+                DucklakeColumnHandle(
+                        col.columnId,
+                        col.columnName,
+                        typeConverter.toTrinoType(col, allCatalogColumns),
+                        col.nullsAllowed,
+                        catalogColumnType = DucklakeColumnHandle.catalogTypeMetadata(col.columnType))
             }
             val columnTypes: List<Type> = columnHandles.map { it.columnType }
             val activeSpecsById: Map<Long, DucklakePartitionSpec> =

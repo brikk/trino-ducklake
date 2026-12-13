@@ -255,7 +255,8 @@ internal class DucklakeWriteMetadata(
                             col.columnId,
                             col.columnName,
                             typeConverter.toTrinoType(col, allCatalogColumns),
-                            col.nullsAllowed) }
+                            col.nullsAllowed,
+                            catalogColumnType = DucklakeColumnHandle.catalogTypeMetadata(col.columnType)) }
 
             val partitionSpecs: List<DucklakePartitionSpec> = catalog.getPartitionSpecs(table.tableId, snapshotId)
             val activePartitionSpec: Optional<DucklakePartitionSpec> = activePartitionSpecOf(partitionSpecs)
@@ -394,7 +395,8 @@ internal class DucklakeWriteMetadata(
                         col.columnId,
                         col.columnName,
                         typeConverter.toTrinoType(col, allCatalogColumns),
-                        col.nullsAllowed) }
+                        col.nullsAllowed,
+                        catalogColumnType = DucklakeColumnHandle.catalogTypeMetadata(col.columnType)) }
 
         val partitionSpecs: List<DucklakePartitionSpec> = catalog.getPartitionSpecs(handle.tableId, handle.snapshotId)
         val activePartitionSpec: Optional<DucklakePartitionSpec> = activePartitionSpecOf(partitionSpecs)

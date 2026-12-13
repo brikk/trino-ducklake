@@ -417,6 +417,17 @@ class TestDucklakePartitionValueParser {
             "99999999999999999.99", "99999999999999999.994", "99999999999999999.995", "-99999999999999999.995",
             "0.99999999994", "0.99999999995", "-0.99999999995",
             "0.00000000000000000005e19", "15.5e-1", "-15.5e-1", "14.5e-1", "-14.5e-1",
+            "0.${"0".repeat(38)}5e38", "0.${"0".repeat(38)}4e38", "-0.${"0".repeat(38)}5e38",
+            "0.${"0".repeat(38)}1e39", "1${"0".repeat(38)}e-1", "-1${"0".repeat(38)}e-1",
+            "170141183460469231731687303715884105727", "170141183460469231731687303715884105728",
+            "170141183460469231731687303715884105727.4", "170141183460469231731687303715884105727.5",
+            "-170141183460469231731687303715884105728", "-170141183460469231731687303715884105729",
+            "-170141183460469231731687303715884105728.4", "-170141183460469231731687303715884105728.5",
+            "170141183460469231731687303715884105727e-1", "-170141183460469231731687303715884105728e-1",
+            "170141183460469231731687303715884105727e-38", "170141183460469231731687303715884105727e-39",
+            "0.1${"0".repeat(38)}", "0.2${"0".repeat(38)}", "0.${"9".repeat(39)}",
+            "1e37", "1e38", "2e38", "1e39", "1e-38", "1e-39",
+            "0x7fffffffffffffffffffffffffffffff", "0x80000000000000000000000000000000",
             "0e32767", "0e32768", "1e-32768", "-1e-32768", "1e-32769", "1e32767",
             "0x10", "0x1_0", " 0x10", "0x10 ", "0b1010", "0b10_10", " 0b1010", "0b1010 ", "-0x10", "+0x10",
             "４２", "٤٢", "٤٢.٥", "４２.٥", "1__0", "_1", "1_", "1_.0", "1._0", "1e_2", "1e2_",
@@ -442,6 +453,66 @@ class TestDucklakePartitionValueParser {
         DriverManager.getConnection("jdbc:duckdb:").use { conn ->
             for ((trinoType, duckType) in types) {
                 verifyDifferentialType(conn, trinoType, duckType, inputs)
+            }
+            verifyDifferentialHugeint(conn, inputs)
+        }
+    }
+
+    @Test
+    fun int128CatalogTypeDisambiguatesFromDecimal38AndChecksDecimal38Range() {
+        val dec38 = DecimalType.createDecimalType(38, 0)
+        val sol = "0.${"0".repeat(38)}5e38"
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec38, sol, "int128")).isEqualTo(Int128.valueOf(1L))
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec38, sol, "decimal(38,0)")).isEqualTo(Int128.valueOf(0L))
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec38, sol)).isEqualTo(Int128.valueOf(0L))
+
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec38, "0x1_0", "int128")).isEqualTo(Int128.valueOf(16L))
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(dec38, "0x1_0", "decimal(38,0)") }
+            .isInstanceOf(NumberFormatException::class.java)
+
+        val tenTo38Shift = "1${"0".repeat(38)}e-1"
+        assertThat(DucklakePartitionValueParser.parseIdentity(dec38, tenTo38Shift, "int128"))
+            .isEqualTo(Int128.valueOf(java.math.BigInteger.TEN.pow(37)))
+        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(dec38, tenTo38Shift, "decimal(38,0)") }
+            .isInstanceOf(ArithmeticException::class.java)
+
+        // Values valid in DuckDB HUGEINT (|x| >= 10^38) must fail loudly on Trino DECIMAL(38, 0) conversion.
+        for (tooWideForDec38 in listOf("1${"0".repeat(38)}", "-1${"0".repeat(38)}", "170141183460469231731687303715884105727", "-170141183460469231731687303715884105728")) {
+            assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(dec38, tooWideForDec38, "int128") }
+                .isInstanceOf(ArithmeticException::class.java)
+        }
+    }
+
+    private fun verifyDifferentialHugeint(conn: java.sql.Connection, inputs: List<String>) {
+        val dec38 = DecimalType.createDecimalType(38, 0)
+        val dec38Limit = java.math.BigInteger.TEN.pow(38)
+        conn.prepareStatement("SELECT TRY_CAST(? AS HUGEINT)").use { ps ->
+            for (raw in inputs) {
+                ps.setString(1, raw)
+                val duckResult = ps.executeQuery().use { rs ->
+                    rs.next()
+                    rs.getString(1)
+                }
+                val trinoHugeint = try {
+                    DucklakeDuckdbNumericParser.parseInt128(raw).toString()
+                } catch (_: RuntimeException) {
+                    null
+                }
+                assertThat(trinoHugeint)
+                    .`as`("DuckDB vs Trino HUGEINT mismatch on '%s'", raw)
+                    .isEqualTo(duckResult)
+
+                val expectedDec38 = duckResult?.let { java.math.BigInteger(it) }
+                    ?.takeIf { it.abs() < dec38Limit }
+                    ?.toString()
+                val actualDec38 = try {
+                    formatTrinoParsed(dec38, DucklakePartitionValueParser.parseIdentity(dec38, raw, "int128"))
+                } catch (_: RuntimeException) {
+                    null
+                }
+                assertThat(actualDec38)
+                    .`as`("DuckDB vs Trino int128->DECIMAL(38,0) mismatch on '%s'", raw)
+                    .isEqualTo(expectedDec38)
             }
         }
     }

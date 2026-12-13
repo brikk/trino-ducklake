@@ -46,7 +46,7 @@ import io.trino.spi.type.VarcharType.VARCHAR
  */
 object DucklakePartitionValueParser
 {
-    fun parseIdentity(type: Type, value: String): Any
+    fun parseIdentity(type: Type, value: String, catalogColumnType: String? = null): Any
     {
         return when {
             type == VARCHAR || type is VarcharType -> Slices.utf8Slice(value)
@@ -62,13 +62,17 @@ object DucklakePartitionValueParser
             type == REAL -> parseReal(value)
             type == DATE -> parseDate(value)
             type == BOOLEAN -> parseBoolean(value)
-            else -> parseWideType(type, value)
+            else -> parseWideType(type, value, catalogColumnType)
         }
     }
 
-    private fun parseWideType(type: Type, value: String): Any =
+    private fun parseWideType(type: Type, value: String, catalogColumnType: String?): Any =
         when (type) {
-            is DecimalType -> parseDecimal(type, value)
+            is DecimalType -> if (DucklakeHivePartitionCodec.isCatalogInt128Type(catalogColumnType)) {
+                DucklakeDuckdbNumericParser.parseInt128AsDecimal38(value)
+            } else {
+                parseDecimal(type, value)
+            }
             is TimestampType -> DucklakeTimestampValues.timestamp(value, type)
             is TimestampWithTimeZoneType -> DucklakeTimestampValues.timestampWithTimeZone(value, type)
             else -> throw IllegalArgumentException("Unsupported partition value type: $type")

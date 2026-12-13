@@ -43,7 +43,16 @@ data class DucklakeColumnHandle @JsonCreator constructor(
          */
         @get:JvmName("initialDefault")
         @get:com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-        @param:JsonProperty("initialDefault") val initialDefault: String? = null)
+        @param:JsonProperty("initialDefault") val initialDefault: String? = null,
+        /**
+         * Catalog type disambiguator when Trino's mapped [columnType] loses DuckLake cast
+         * semantics (currently `"int128"`, which maps to Trino `DECIMAL(38, 0)` but casts Hive
+         * paths and defaults with DuckDB's `HUGEINT` parser). Null for all other types so wire
+         * format and handle equality remain unchanged.
+         */
+        @get:JvmName("catalogColumnType")
+        @get:com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        @param:JsonProperty("catalogColumnType") val catalogColumnType: String? = null)
         : ColumnHandle
 {
     fun isRowIdColumn(): Boolean
@@ -84,6 +93,9 @@ data class DucklakeColumnHandle @JsonCreator constructor(
         {
             return DucklakeColumnHandle(ROW_ID_COLUMN_ID, ROW_ID_COLUMN_NAME, DucklakeMergeRowId.TYPE, false)
         }
+
+        fun catalogTypeMetadata(catalogColumnType: String?): String? =
+            if (DucklakeHivePartitionCodec.isCatalogInt128Type(catalogColumnType)) "int128" else null
     }
 }
 

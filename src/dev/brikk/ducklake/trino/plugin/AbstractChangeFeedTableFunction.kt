@@ -102,7 +102,8 @@ abstract class AbstractChangeFeedTableFunction(
                     column.columnId,
                     column.columnName,
                     typeConverter.toTrinoType(column, allColumns),
-                    column.nullsAllowed)
+                    column.nullsAllowed,
+                    catalogColumnType = DucklakeColumnHandle.catalogTypeMetadata(column.columnType))
         }
         val outputColumns: List<DucklakeColumnHandle> = ChangeFeedColumns.outputColumns(feedType, dataColumns)
 

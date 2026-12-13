@@ -243,7 +243,7 @@ internal class DucklakeAddFilesNameMapper(
 
     private fun parseHivePartitionValue(column: DucklakeColumn, targetType: Type, value: String): Any {
         val failure: RuntimeException = try {
-            return DucklakePartitionValueParser.parseIdentity(targetType, value)
+            return DucklakePartitionValueParser.parseIdentity(targetType, value, column.columnType)
         }
         catch (e: IllegalArgumentException) {
             e

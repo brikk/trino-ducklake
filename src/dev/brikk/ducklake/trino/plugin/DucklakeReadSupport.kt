@@ -48,7 +48,7 @@ internal object DucklakeReadSupport {
     /** Parses a stored partition value or `initial_default` for projection; never projects NULL on failure. */
     fun parseProjectedValue(column: DucklakeColumnHandle, value: String, origin: String): Any =
         try {
-            DucklakePartitionValueParser.parseIdentity(column.columnType, value)
+            DucklakePartitionValueParser.parseIdentity(column.columnType, value, column.catalogColumnType)
         }
         catch (e: IllegalArgumentException) {
             throw invalidProjectedValue(column, origin, e)

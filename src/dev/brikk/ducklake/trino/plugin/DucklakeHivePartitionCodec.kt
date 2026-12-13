@@ -145,6 +145,10 @@ internal object DucklakeHivePartitionCodec {
         return normalized == "varchar" || normalized.startsWith("varchar(")
     }
 
+    /** True when [catalogColumnType] is DuckLake's 128-bit signed integer type (`int128`). */
+    fun isCatalogInt128Type(catalogColumnType: String?): Boolean =
+        catalogColumnType?.trim()?.lowercase(Locale.ROOT) == "int128"
+
     /** True when [catalogColumnType] is DuckLake's 128-bit unsigned integer type (`uint128`). */
     fun isCatalogUint128Type(catalogColumnType: String?): Boolean =
         catalogColumnType?.trim()?.lowercase(Locale.ROOT) == "uint128"

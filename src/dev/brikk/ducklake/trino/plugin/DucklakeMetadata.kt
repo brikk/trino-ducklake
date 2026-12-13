@@ -306,7 +306,8 @@ class DucklakeMetadata(
                                 column.nullsAllowed,
                                 // Rows predating an ADD COLUMN ... DEFAULT must project the
                                 // initial default, not NULL (upstream issue 1135 semantics).
-                                column.initialDefault))
+                                column.initialDefault,
+                                DucklakeColumnHandle.catalogTypeMetadata(column.columnType)))
             }
             for (kind in EXPOSED_VIRTUAL_COLUMNS) {
                 columnHandles.put(kind.columnName, kind.columnHandle())

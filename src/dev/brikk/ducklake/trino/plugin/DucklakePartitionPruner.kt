@@ -153,6 +153,7 @@ internal class DucklakePartitionPruner(
                             domain,
                             mapping,
                             values,
+                            storedColumn?.columnType ?: column.catalogColumnType,
                             hiveContext,
                             parsedPathProvider)
                 }
@@ -187,6 +188,7 @@ internal class DucklakePartitionPruner(
             domain: Domain,
             mapping: PartitionKeyMapping,
             values: List<DucklakeFilePartitionValue>,
+            catalogColumnType: String?,
             hiveContext: HivePruningContext?,
             parsedPathProvider: () -> DucklakeHivePartitionCodec.ParsedHivePath): Boolean {
         if (!DucklakeFilterPushdown.supportsPartitionPruning(mapping.transform, column.columnType)) {
@@ -209,7 +211,7 @@ internal class DucklakePartitionPruner(
         // temporal partition value cannot prove the file holds only NULLs — keep it conservatively.
         val partValue: String = partEntry.partitionValue
                 ?: return mapping.transform.isIdentity() && !domain.isNullAllowed
-        return !partitionValueMatchesDomain(column.columnType, partValue, domain, mapping.transform)
+        return !partitionValueMatchesDomain(column.columnType, partValue, domain, mapping.transform, catalogColumnType)
     }
 
     /**
@@ -244,17 +246,23 @@ internal class DucklakePartitionPruner(
             return false
         }
         val nonNullValue = resolvedValue ?: return !domain.isNullAllowed
-        return !partitionValueMatchesDomain(column.columnType, nonNullValue, domain, mapping.transform)
+        return !partitionValueMatchesDomain(
+                column.columnType,
+                nonNullValue,
+                domain,
+                mapping.transform,
+                hiveContext.catalogColumnType)
     }
 
     private fun partitionValueMatchesDomain(
             columnType: Type,
             partitionValue: String,
             domain: Domain,
-            transform: DucklakePartitionTransform): Boolean {
+            transform: DucklakePartitionTransform,
+            catalogColumnType: String? = null): Boolean {
         try {
             if (transform.isIdentity()) {
-                return identityPartitionValueMatchesDomain(columnType, partitionValue, domain)
+                return identityPartitionValueMatchesDomain(columnType, partitionValue, domain, catalogColumnType)
             }
             if (transform.isTemporal()) {
                 return DucklakeTemporalPartitionMatcher.partitionValueMatchesDomain(
@@ -285,9 +293,11 @@ internal class DucklakePartitionPruner(
     fun identityPartitionValueMatchesDomain(
             columnType: Type,
             partitionValue: String,
-            domain: Domain): Boolean {
+            domain: Domain,
+            catalogColumnType: String? = null): Boolean {
         if (columnType !is TimestampType && columnType !is TimestampWithTimeZoneType) {
-            return domain.includesNullableValue(DucklakePartitionValueParser.parseIdentity(columnType, partitionValue))
+            return domain.includesNullableValue(
+                    DucklakePartitionValueParser.parseIdentity(columnType, partitionValue, catalogColumnType))
         }
         val legacyBce = DucklakeTimestampValues.legacyBceCounterpart(
                 partitionValue,
@@ -443,8 +453,8 @@ internal class DucklakePartitionPruner(
                 return false
             }
             return try {
-                DucklakePartitionValueParser.parseIdentity(columnType, catalogValue) ==
-                        DucklakePartitionValueParser.parseIdentity(columnType, resolvedValue)
+                DucklakePartitionValueParser.parseIdentity(columnType, catalogValue, catalogColumnType) ==
+                        DucklakePartitionValueParser.parseIdentity(columnType, resolvedValue, catalogColumnType)
             }
             catch (_: IllegalArgumentException) {
                 false

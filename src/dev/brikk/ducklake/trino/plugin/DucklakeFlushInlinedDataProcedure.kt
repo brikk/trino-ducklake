@@ -246,7 +246,8 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                     column.columnId,
                     column.columnName,
                     typeConverter.toTrinoType(column, allColumns),
-                    column.nullsAllowed)
+                    column.nullsAllowed,
+                    catalogColumnType = DucklakeColumnHandle.catalogTypeMetadata(column.columnType))
         }
         val changes = catalog.getInlinedChangesBetween(
                 tableId,

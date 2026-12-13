@@ -181,14 +181,18 @@ window, and Trino 483/484 `CallTask` does not propagate `KILL QUERY` into runnin
   charges views, view aliases, tags, table/column comments, sort keys, point metadata and worker
   physical footer rows under thread-safe per-query totals on each node (1,024 page calls, 16,384
   nodes, 20,000 paths, 16 MiB text allowance, 131,072 work units, 64 hierarchy levels, configured
-  file/row/CDC-event limits; page size 128, range 1–1024; calls without a query ID use an
-  isolated per-invocation budget). Each query shares a wall-clock `ducklake.read.timeout-seconds`
-  deadline (30s, range 1–3600) on that node, shrinking each `DucklakeReadSessionControl` statement
-  timeout and failing expired callbacks before borrowing a connection. Cancellation snapshots
-  registered controls under a per-query lock and calls drivers outside it on coordinator
-  `cleanupQuery`, catalog `close()`, and `ChangeFeedPageSource.close()` abort. Idle query states
-  on nodes without `cleanupQuery` (workers) are bounded by an idle retention policy (1,024 idle
-  entries, TTL `max(timeout-seconds, 5m)`). View, tag, comment and legacy list calls still wait on
+  file/row/CDC-event limits with planned catalog rows tracked separately from executed footer/inline
+  rows; page size 128, range 1–1024; calls without a query ID use an isolated per-invocation
+  budget; normal 1.0 split planning uses separate generous aggregate coordinator caps of 1,024-row
+  pages, 1,000,000 files, 4,096 pages, 2,000,000 paths, 4,000,000 metadata rows and 256 MiB text).
+  Each query shares a wall-clock `ducklake.read.timeout-seconds` deadline (30s, range 1–3600) on
+  that node, shrinking each `DucklakeReadSessionControl` statement timeout and failing expired
+  callbacks before borrowing a connection. Cancellation snapshots registered controls under a
+  per-query lock and calls drivers outside it on coordinator `cleanupQuery`, catalog `close()`,
+  and `ChangeFeedPageSource.close()` abort (scope-local cancellation isolates sibling callbacks).
+  Retired query IDs, cancelled scopes and idle query states on nodes without `cleanupQuery`
+  (workers) are bounded by an idle/tombstone retention policy (1,024 entries, TTL
+  `max(timeout-seconds, 5m)`). View, tag, comment and legacy list calls still wait on
   catalog-side SQL paging under the existing APIs. Missing-file defaults reload target metadata
   per absent field. Two-worker qualification runs in one JVM.
 - **Cost:** not a heap, database-time, or cross-node/fleet-wide distributed budget; evicting an

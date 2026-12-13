@@ -447,6 +447,41 @@ class TestChangeFeedPageSource {
         assertThat(abortCalls.get()).isEqualTo(1)
         assertThat(abortReleases.get()).isEqualTo(1)
         assertThat(openedAfterClose.closedCount).isEqualTo(1)
+        assertThat(racingSource.retainedUnitCountForTest()).isZero()
         assertThat(racingSource.isFinished).isTrue()
+        assertThat(completedSource.retainedUnitCountForTest()).isZero()
+    }
+
+    @Test
+    fun concurrentCloseDuringLazyOpenAtomicallyClosesOpenedSourceAndFreesUnits() {
+        val columns = changeColumns()
+        val opened = ScriptedPageSource(ArrayDeque(listOf({ page(arrayOf("late"), longArrayOf(0L)) })))
+        val openEntered = java.util.concurrent.CountDownLatch(1)
+        val allowOpenReturn = java.util.concurrent.CountDownLatch(1)
+        val aborts = AtomicInteger()
+        val source = ChangeFeedPageSource(
+            listOf(ChangeFeedUnit({
+                openEntered.countDown()
+                check(allowOpenReturn.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                opened
+            }, 3L, 0L, null, null, emptySet(), false)),
+            columns, listOf(valColumn), true,
+            cancelOnAbort = { aborts.incrementAndGet() },
+        )
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            val nextCall = executor.submit<SourcePage?> { source.nextSourcePage }
+            check(openEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            source.close()
+            allowOpenReturn.countDown()
+            assertThat(nextCall.get(5, java.util.concurrent.TimeUnit.SECONDS)).isNull()
+            assertThat(aborts.get()).isEqualTo(1)
+            assertThat(opened.closedCount).isEqualTo(1)
+            assertThat(source.retainedUnitCountForTest()).isZero()
+            assertThat(source.isFinished).isTrue()
+        } finally {
+            allowOpenReturn.countDown()
+            executor.shutdownNow()
+        }
     }
 }

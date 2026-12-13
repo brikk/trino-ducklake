@@ -21,14 +21,12 @@ import dev.brikk.ducklake.catalog.ColumnRangePredicate
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeDataFile
-import dev.brikk.ducklake.catalog.DucklakeDataFileCursor
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeTable
-import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.trino.filesystem.cache.SplitAffinityProvider
 import io.trino.spi.connector.ColumnHandle
 import io.trino.spi.connector.ConnectorSession
@@ -57,15 +55,23 @@ import java.util.Optional
  * Split manager for Ducklake connector.
  * Discovers data files from SQL catalog and creates splits for each Parquet file.
  */
-class DucklakeSplitManager @Inject constructor(
+class DucklakeSplitManager internal constructor(
         private val catalog: DucklakeCatalog,
         config: DucklakeConfig,
         private val pathResolver: DucklakePathResolver,
-        private val splitAffinityProvider: SplitAffinityProvider) : ConnectorSplitManager {
+        private val splitAffinityProvider: SplitAffinityProvider,
+        normalSplitLimits: SplitPlanningLimits) : ConnectorSplitManager {
+    @Inject
+    constructor(
+            catalog: DucklakeCatalog,
+            config: DucklakeConfig,
+            pathResolver: DucklakePathResolver,
+            splitAffinityProvider: SplitAffinityProvider)
+            : this(catalog, config, pathResolver, splitAffinityProvider, SplitPlanningLimits.DEFAULT)
+
     private val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding = config.getTemporalPartitionEncoding()
     private val temporalPartitionEncodingReadLeniency: Boolean = config.isTemporalPartitionEncodingReadLeniency()
-    private val readPageSize: Int = config.getReadPageSize()
-    private val readMaxFiles: Int = config.getReadMaxFiles()
+    private val planningReads = DucklakeSplitPlanningReads(catalog, config, normalSplitLimits)
     private val readWorkLimits = DucklakeReadWorkLimits(config)
     private val readStrategy = DucklakeReadStrategy.of(config)
 
@@ -82,8 +88,8 @@ class DucklakeSplitManager @Inject constructor(
 
         log.debug("Getting splits for table %s at snapshot %d", tableHandle.tableName, tableHandle.snapshotId)
 
-        val splitAccounting = if (catalog is DucklakeControlledReads) null else SplitPlanningAccounting(readMaxFiles)
-        val dataFiles: List<DucklakeDataFile> = loadDataFiles(tableHandle, splitAccounting)
+        val splitAccounting = planningReads.newAccounting()
+        val dataFiles: List<DucklakeDataFile> = planningReads.loadDataFiles(tableHandle, splitAccounting)
         readWorkLimits.files(dataFiles)
 
         log.debug("Found %d data files for table %s", dataFiles.size, tableHandle.tableName)
@@ -137,44 +143,7 @@ class DucklakeSplitManager @Inject constructor(
         FixedSplitSource(allSplits)
     }
 
-    /**
-     * Loads active data files for split planning.
-     *
-     * Candidate 1.1 reads keep their [DucklakeControlledReads] adapter untouched; released 1.0
-     * JDBC catalogs drain SQL-keyset pages via [JdbcDucklakeCatalog.getDataFilesPage] inside the
-     * owned read session with file/path/page accounting; non-JDBC test doubles delegate directly.
-     */
-    private fun loadDataFiles(
-            tableHandle: DucklakeTableHandle,
-            accounting: SplitPlanningAccounting?): List<DucklakeDataFile> {
-        if (catalog is DucklakeControlledReads || catalog !is JdbcDucklakeCatalog) {
-            return catalog.getDataFiles(tableHandle.tableId, tableHandle.snapshotId)
-        }
-        val result = mutableListOf<DucklakeDataFile>()
-        var after: DucklakeDataFileCursor? = null
-        while (true) {
-            if (Thread.currentThread().isInterrupted) {
-                throw java.util.concurrent.CancellationException("DuckLake split planning cancelled")
-            }
-            accounting?.page()
-            val page = catalog.getDataFilesPage(tableHandle.tableId, tableHandle.snapshotId, after, readPageSize)
-            if (page.isEmpty()) {
-                return result
-            }
-            for (entry in page) {
-                accounting?.file(entry.dataFile)
-                result.add(entry.dataFile)
-            }
-            val next = page.last().cursor
-            if (next == after) {
-                throw TrinoException(NOT_SUPPORTED,
-                        "DuckLake split planning budget exceeded or metadata invalid: non-advancing page cursor; incomplete plan")
-            }
-            after = next
-        }
-    }
-
-    /** One split per data file (its delete files merged in), after stats, partition and `$path` pruning. */
+    /** One split per data file (its delete files merged in), after stats, `$path` and partition pruning. */
     private fun dataFileSplits(
             tableHandle: DucklakeTableHandle,
             dataFiles: List<DucklakeDataFile>,
@@ -189,8 +158,12 @@ class DucklakeSplitManager @Inject constructor(
         val fileStatisticsDomain: TupleDomain<DucklakeColumnHandle> = buildFileStatisticsDomain(constraint)
                 .intersect(tableHandle.unenforcedPredicate)
         val statsPruned: List<DucklakeDataFile> = pruneDataFiles(dataFiles, tableHandle, fileStatisticsDomain)
-        val partitionPruneResult: PartitionPruneResult = pruneByPartitionValues(statsPruned, tableHandle, accounting)
-        val prunedFiles: List<DucklakeDataFile> = pruneByPath(partitionPruneResult.files, tableHandle, tableDataPath)
+        val pathPruned: List<DucklakeDataFile> = pruneByPath(statsPruned, tableHandle, tableDataPath)
+        if (pathPruned.isEmpty()) {
+            return listOf()
+        }
+        val partitionPruneResult: PartitionPruneResult = pruneByPartitionValues(pathPruned, tableHandle, accounting)
+        val prunedFiles: List<DucklakeDataFile> = partitionPruneResult.files
         if (prunedFiles.isEmpty()) {
             return listOf()
         }
@@ -199,23 +172,23 @@ class DucklakeSplitManager @Inject constructor(
         // to build. The page source uses these to constant-fill partition columns
         // when the parquet body is missing them (hive-style external file imports).
         val specsForProjection: List<DucklakePartitionSpec> = partitionPruneResult.activeSpecs
-                ?: catalog.getPartitionSpecs(tableHandle.tableId, tableHandle.snapshotId)
+                ?: planningReads.loadActivePartitionSpecs(tableHandle, accounting)
         val activeSpec: Optional<DucklakePartitionSpec> = if (specsForProjection.isEmpty())
             Optional.empty()
         else
             Optional.of(specsForProjection.last())
         val partitionValuesByFile: Map<Long, List<DucklakeFilePartitionValue>> = if (activeSpec.isPresent) {
-            val neededFileIds = prunedFiles
-                    .filter { it.partitionId == null || it.partitionId == activeSpec.get().partitionId }
-                    .map { it.dataFileId }
-                    .toSet()
+            val projectionFiles = prunedFiles.filter {
+                it.partitionId == null || it.partitionId == activeSpec.get().partitionId
+            }
+            val neededFileIds = projectionFiles.map { it.dataFileId }.toSet()
             val alreadyLoaded = partitionPruneResult.filePartitionValues
             if (alreadyLoaded != null && partitionPruneResult.lookedUpFileIds.containsAll(neededFileIds)) {
                 alreadyLoaded
             }
             else {
-                val missingIds = neededFileIds - partitionPruneResult.lookedUpFileIds
-                val loaded = loadFilePartitionValuesForFiles(tableHandle, missingIds, accounting)
+                val missingFiles = projectionFiles.filter { it.dataFileId !in partitionPruneResult.lookedUpFileIds }
+                val loaded = planningReads.loadFilePartitionValues(tableHandle, missingFiles, accounting)
                 if (alreadyLoaded == null) loaded else alreadyLoaded + loaded
             }
         }
@@ -456,33 +429,6 @@ class DucklakeSplitManager @Inject constructor(
             val filePartitionValues: Map<Long, List<DucklakeFilePartitionValue>>? = null,
             val lookedUpFileIds: Set<Long> = emptySet())
 
-    private fun supportsByIdPartitionLookups(): Boolean =
-            catalog is JdbcDucklakeCatalog || catalog is DucklakeControlledReads
-
-    private fun loadFilePartitionValuesForFiles(
-            tableHandle: DucklakeTableHandle,
-            fileIds: Set<Long>,
-            accounting: SplitPlanningAccounting?): Map<Long, List<DucklakeFilePartitionValue>> {
-        if (fileIds.isEmpty()) {
-            return mapOf()
-        }
-        if (!supportsByIdPartitionLookups()) {
-            return catalog.getFilePartitionValues(tableHandle.tableId, tableHandle.snapshotId)
-        }
-        val merged = LinkedHashMap<Long, List<DucklakeFilePartitionValue>>()
-        for (chunk in fileIds.chunked(readPageSize)) {
-            if (Thread.currentThread().isInterrupted) {
-                throw java.util.concurrent.CancellationException("DuckLake split planning cancelled")
-            }
-            val values = catalog.getFilePartitionValuesByFileIds(tableHandle.tableId, chunk)
-            for ((fileId, entries) in values) {
-                entries.forEach { accounting?.text(it.partitionValue) }
-                merged[fileId] = entries
-            }
-        }
-        return merged
-    }
-
     private fun pruneByPartitionValues(
             dataFiles: List<DucklakeDataFile>,
             tableHandle: DucklakeTableHandle,
@@ -501,15 +447,13 @@ class DucklakeSplitManager @Inject constructor(
         val allFilesHavePartitionId = dataFiles.all { it.partitionId != null }
         val activeSpecs: List<DucklakePartitionSpec>?
         val specs: List<DucklakePartitionSpec>
-        if (allFilesHavePartitionId && supportsByIdPartitionLookups()) {
-            val partitionIds = dataFiles.mapNotNull { it.partitionId }.toSet()
+        if (allFilesHavePartitionId && planningReads.supportsByIdPartitionSpecs()) {
+            val partitionIds = dataFiles.mapNotNull { it.partitionId }.distinct()
             activeSpecs = null
-            specs = partitionIds.chunked(readPageSize).flatMap { chunk ->
-                catalog.getPartitionSpecsByIds(tableHandle.tableId, chunk)
-            }
+            specs = planningReads.loadPartitionSpecsByIds(tableHandle, partitionIds, accounting)
         }
         else {
-            val loaded = catalog.getPartitionSpecs(tableHandle.tableId, tableHandle.snapshotId)
+            val loaded = planningReads.loadActivePartitionSpecs(tableHandle, accounting)
             activeSpecs = loaded
             specs = loaded
         }
@@ -523,13 +467,13 @@ class DucklakeSplitManager @Inject constructor(
         val singleSpecPartKeys: Map<Long, List<PartitionKeyMapping>>? =
                 if (specs.size == 1 && activeSpecs != null) partKeysBySpecId.getValue(specs.single().partitionId) else null
 
-        val candidateFileIdsForLookup: Set<Long> = dataFiles.mapNotNull { file ->
+        val candidateFilesForLookup: List<DucklakeDataFile> = dataFiles.filter { file ->
             val pid = file.partitionId
-            val hasSpec = if (pid != null) pid in partKeysBySpecId else singleSpecPartKeys != null
-            if (hasSpec) file.dataFileId else null
-        }.toSet()
+            if (pid != null) pid in partKeysBySpecId else singleSpecPartKeys != null
+        }
+        val candidateFileIdsForLookup: Set<Long> = candidateFilesForLookup.map { it.dataFileId }.toSet()
         val filePartValues: Map<Long, List<DucklakeFilePartitionValue>> =
-                loadFilePartitionValuesForFiles(tableHandle, candidateFileIdsForLookup, accounting)
+                planningReads.loadFilePartitionValues(tableHandle, candidateFilesForLookup, accounting)
 
         // Partition-evolution guard (see buildIdentityPartitionValues): a file's partition
         // values are keyed by the key indices of the spec it was written under, and specs
@@ -803,46 +747,8 @@ class DucklakeSplitManager @Inject constructor(
             identityPartitionValues + hivePartitionValues
     }
 
-    private class SplitPlanningAccounting(private val maxFiles: Int) {
-        private var pages = 0
-        private var files = 0
-        private var paths = 0
-        private var textBytes = 0L
-
-        fun page() {
-            if (++pages > MAX_SPLIT_PAGES) refuse("total split planning page budget")
-        }
-
-        fun file(file: DucklakeDataFile) {
-            if (++files > maxFiles) refuse("total file descriptor budget ($maxFiles)")
-            path(file.path)
-            path(file.deleteFilePath)
-            text(file.fileFormat)
-            text(file.deleteFileFormat)
-        }
-
-        fun path(value: String?) {
-            if (value == null) return
-            if (++paths > MAX_SPLIT_PATHS) refuse("total split planning path budget")
-            text(value)
-        }
-
-        fun text(value: String?) {
-            if (value == null) return
-            val charge = value.length.toLong() * 3L
-            if (charge > MAX_SPLIT_TEXT_BYTES - textBytes) refuse("total split planning byte budget")
-            textBytes += charge
-        }
-
-        private fun refuse(reason: String): Nothing =
-            throw TrinoException(NOT_SUPPORTED, "DuckLake read budget exceeded or metadata invalid: $reason; incomplete plan")
-    }
-
     companion object {
         private val log: Logger = Logger.get(DucklakeSplitManager::class.java)
-        private const val MAX_SPLIT_PAGES = 1024
-        private const val MAX_SPLIT_PATHS = 20_000
-        private const val MAX_SPLIT_TEXT_BYTES = 16L * 1024L * 1024L
 
         /**
          * Reject unsupported data-file formats rather than skip files and silently under-return rows.

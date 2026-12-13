@@ -77,6 +77,8 @@ internal class PagedDucklakeCatalog internal constructor(
 
     internal fun retainedQueryCount(): Int = registry.retainedQueryCount()
 
+    internal fun retiredTombstoneCount(): Int = registry.retiredTombstoneCount()
+
     override fun beginQuery(queryId: String) = registry.beginQuery(queryId)
 
     override fun <T> readSession(action: Supplier<T>): T = queryRead(null, null, action)
@@ -92,19 +94,24 @@ internal class PagedDucklakeCatalog internal constructor(
 
     override fun close() = registry.close()
 
+    private fun currentView(): DucklakeReadQueryRegistry.View =
+        registry.currentView() ?: error("Paged planning requires an owned connector read view")
+
+    private fun <T> attempt(action: () -> T): T = registry.attemptInView(currentView(), action)
+
     private fun paged(): Boolean {
-        val view = registry.currentView() ?: error("Paged planning requires an owned connector read view")
-        view.budget.checkActive()
-        return view.final11 ?: view.budget.attempt { jdbc.getSpecVersion() == "1.1" }.also { view.final11 = it }
+        val view = currentView()
+        registry.checkViewActive(view)
+        return view.final11 ?: registry.attemptInView(view) { jdbc.getSpecVersion() == "1.1" }.also { view.final11 = it }
     }
 
-    private fun budget(): PlanningBudget = registry.currentView()?.budget ?: error("No owned planning budget")
+    private fun budget(): PlanningBudget = currentView().budget
 
     private fun refuse(reason: String): Nothing = budget().abort(planningFailure(reason))
 
     private fun <T> chargePoint(fetch: () -> T): T {
         budget().work()
-        return budget().attempt(fetch)
+        return attempt(fetch)
     }
 
     /**
@@ -116,7 +123,7 @@ internal class PagedDucklakeCatalog internal constructor(
         val pageSize = config.getReadPageSize()
         budget().page()
         budget().work(pageSize + 1)
-        val rows = budget().attempt(fetch)
+        val rows = attempt(fetch)
         rows.forEachIndexed { index, row ->
             if (index > 0 && index % pageSize == 0) {
                 budget().page()
@@ -135,7 +142,7 @@ internal class PagedDucklakeCatalog internal constructor(
         while (true) {
             budget().page()
             budget().work(config.getReadPageSize() + 1) // SQL lookahead, including terminal calls
-            val page = budget().attempt { fetch(after, config.getReadPageSize()) }
+            val page = attempt { fetch(after, config.getReadPageSize()) }
             if (page.isEmpty()) return result
             page.forEach { row -> budget().node(); charge(row); result.add(row) }
             val next = cursor(page.last())
@@ -146,8 +153,7 @@ internal class PagedDucklakeCatalog internal constructor(
 
     override fun getSpecVersion(): String? {
         val view = registry.currentView() ?: return jdbc.getSpecVersion()
-        view.budget.checkActive()
-        val version = view.budget.attempt { jdbc.getSpecVersion() }
+        val version = registry.attemptInView(view) { jdbc.getSpecVersion() }
         if (view.final11 == null) view.final11 = version == "1.1"
         return version
     }
@@ -232,7 +238,7 @@ internal class PagedDucklakeCatalog internal constructor(
         if (!paged()) return jdbc.getView(schemaName, viewName, snapshotId)
         budget().page()
         budget().work(config.getReadPageSize() + 1)
-        return budget().attempt { jdbc.getView(schemaName, viewName, snapshotId) }?.also { view ->
+        return attempt { jdbc.getView(schemaName, viewName, snapshotId) }?.also { view ->
             budget().node()
             chargeView(view)
         }
@@ -254,7 +260,7 @@ internal class PagedDucklakeCatalog internal constructor(
         if (!paged()) return jdbc.getTableComment(tableId, snapshotId)
         budget().page()
         budget().work(2)
-        return budget().attempt { jdbc.getTableComment(tableId, snapshotId) }?.also { comment ->
+        return attempt { jdbc.getTableComment(tableId, snapshotId) }?.also { comment ->
             budget().node()
             budget().text(comment)
         }
@@ -265,7 +271,7 @@ internal class PagedDucklakeCatalog internal constructor(
         val pageSize = config.getReadPageSize()
         budget().page()
         budget().work(pageSize + 1)
-        val comments = budget().attempt { jdbc.getColumnComments(tableId, snapshotId) }
+        val comments = attempt { jdbc.getColumnComments(tableId, snapshotId) }
         var seen = 0
         for ((_, comment) in comments) {
             if (seen > 0 && seen % pageSize == 0) {
@@ -453,7 +459,7 @@ internal class PagedDucklakeCatalog internal constructor(
     override fun fileDefault(tableId: Long, columnId: Long, snapshot: Long): Any? {
         check(paged()) { "Decoded file defaults require final 1.1" }
         reserveProjection(1)
-        return budget().attempt { jdbc.getMissingFileColumnDefaultDecoded(tableId, columnId, snapshot) }.also { budget().value(it) }
+        return attempt { jdbc.getMissingFileColumnDefaultDecoded(tableId, columnId, snapshot) }.also { budget().value(it) }
     }
 
     override fun chargePlanningText(text: String) {
@@ -464,7 +470,7 @@ internal class PagedDucklakeCatalog internal constructor(
 
     override fun chargePhysicalRows(rows: Long) {
         if (paged()) {
-            budget().physical(rows, config.getReadMaxRows())
+            budget().executedPhysical(rows, config.getReadMaxRows())
         }
     }
 
@@ -489,7 +495,7 @@ internal class PagedDucklakeCatalog internal constructor(
         }, { it.cursor }, {
             val d = it.deletion
             budget().file(config.getReadMaxFiles())
-            budget().physical(d.recordCount, config.getReadMaxRows())
+            budget().plannedPhysical(d.recordCount, config.getReadMaxRows())
             budget().events(d.recordCount, config.getReadMaxCdcEvents())
             budget().path(d.dataFilePath, d.currentDeletePath, d.previousDeletePath)
             budget().text(d.dataFileFormat, d.currentDeleteFormat, d.previousDeleteFormat)
@@ -514,7 +520,7 @@ internal class PagedDucklakeCatalog internal constructor(
         return dataFileIds.toSet().chunked(config.getReadPageSize()).flatMap { ids ->
             budget().page()
             budget().work(ids.size + 1)
-            budget().attempt { jdbc.getDataFilesByIdsBatch(tableId, ids) }.onEach { budget().node(); chargeFile(it) }
+            attempt { jdbc.getDataFilesByIdsBatch(tableId, ids) }.onEach { budget().node(); chargeFile(it) }
         }
     }
 

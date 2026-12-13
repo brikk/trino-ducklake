@@ -52,14 +52,20 @@ budget on a node (they have no effect on 1.0 reads, except that `max-physical-ro
   are used in the candidate's final-1.1 path. Thread-safe per-query totals accumulate
   across callbacks on the same JVM (coordinator-local or worker-local), including
   views, view aliases, tags, table/column comments, sort keys, by-ID partition
-  lookups, point metadata and worker physical footer/inline rows; legacy list APIs
-  are not relabelled as SQL-paged. Calls without a query ID fall back to an isolated
-  per-invocation budget discarded on exit.
+  lookups, point metadata and worker physical footer/inline rows; planned catalog
+  record reservations and worker execution rows are tracked separately so a
+  coordinator-worker node does not double-count the same file against
+  `ducklake.read.max-physical-rows`. Legacy list APIs are not relabelled as
+  SQL-paged. Calls without a query ID fall back to an isolated per-invocation budget
+  discarded on exit.
 - Coordinator `beginQuery`/`cleanupQuery`, catalog `close()`, and `ChangeFeedPageSource.close()`
-  (scoped to that page source on abort) wire statement cancellation outside registry
-  locks and release query state. Idle query states on nodes that do not receive
-  `cleanupQuery` (such as workers) are bounded by an idle retention policy (1,024 idle
-  entries, TTL `max(timeout-seconds, 5m)`); active in-flight queries are never evicted.
+  (scoped to that page source on abort, without poisoning sibling callbacks on the
+  same query) wire statement cancellation outside registry locks and release query
+  state. Cancelled/cleaned-up query IDs and cancelled page-source scopes leave
+  bounded tombstones (1,024 entries, TTL `max(timeout-seconds, 5m)`) so late
+  callbacks fail rather than recreating a fresh budget/deadline. Idle query states on
+  nodes that do not receive `cleanupQuery` (such as workers) share the same bounded
+  idle retention policy; active in-flight queries are never evicted.
 - `ducklake.read.timeout-seconds` establishes a per-query wall-clock deadline on each
   node, shrinking each `DucklakeReadSessionControl` whole-second statement timeout and
   rejecting expired callbacks before borrowing a JDBC connection. Pool borrow wait is

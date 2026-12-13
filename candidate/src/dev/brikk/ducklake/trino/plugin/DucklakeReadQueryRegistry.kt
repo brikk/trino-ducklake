@@ -25,7 +25,8 @@ import java.util.function.Supplier
 
 /**
  * Node-local registry coordinating shared per-query [PlanningBudget]s, wall-clock deadlines,
- * statement cancellation controls, scoped page-source cancellation, and bounded idle retention.
+ * statement cancellation controls, scoped page-source cancellation, and bounded idle/tombstone
+ * retention.
  *
  * State is strictly local to one JVM (coordinator or worker) and never implies cross-node or
  * fleet-wide enforcement. Calls without a query ID run with an isolated ephemeral budget.
@@ -59,24 +60,33 @@ internal class DucklakeReadQueryRegistry(
         val scope: Any?,
     ) {
         var final11: Boolean? = null
+        @Volatile var localFailure: Throwable? = null
     }
 
     private val owned = ThreadLocal<View>()
     private val queries = ConcurrentHashMap<String, QueryState>()
+    private val retiredQueries = ConcurrentHashMap<String, Long>()
     private val detachedControls: MutableSet<DucklakeReadSessionControl> = ConcurrentHashMap.newKeySet()
     private val scopedControls = ConcurrentHashMap<Any, MutableSet<DucklakeReadSessionControl>>()
+    private val cancelledScopes = ConcurrentHashMap<Any, Long>()
     private val closed = AtomicBoolean(false)
 
     fun currentView(): View? = owned.get()
 
     fun retainedQueryCount(): Int = queries.size
 
+    fun retiredTombstoneCount(): Int = retiredQueries.size
+
     fun beginQuery(queryId: String) {
         requireOpen()
         requireQueryId(queryId)
         val now = clock()
+        var rejected = false
         queries.compute(queryId) { _, existing ->
-            if (isRetained(existing, now)) {
+            if (isTombstoned(retiredQueries, queryId, now)) {
+                rejected = true
+                existing
+            } else if (isRetained(existing, now)) {
                 existing!!.lastTouchedNanos = now
                 existing
             } else {
@@ -84,25 +94,54 @@ internal class DucklakeReadQueryRegistry(
                 newQueryState(now)
             }
         }
-        evictIdleQueries(now)
+        evictIdleState(now)
+        if (rejected) throw CancellationException("DuckLake read query was cancelled or cleaned up: $queryId")
     }
 
     fun <T> queryRead(queryId: String?, scope: Any?, action: Supplier<T>): T {
         if (queryId != null) requireQueryId(queryId)
         val current = owned.get()
         if (current != null) {
-            if (queryId != null && current.queryId != queryId) {
-                throw IllegalStateException(
-                    "Nested DuckLake read query ID mismatch: active=${current.queryId}, requested=$queryId")
+            check(queryId == null || current.queryId == queryId) {
+                "Nested DuckLake read query ID mismatch: active=${current.queryId}, requested=$queryId"
             }
-            if (scope != null && current.scope != scope) {
-                throw IllegalStateException("Nested DuckLake read cancellation scope mismatch")
+            check(scope == null || current.scope == scope) {
+                "Nested DuckLake read cancellation scope mismatch"
             }
-            current.budget.checkActive()
+            checkViewActive(current)
             return jdbc.readSession(action)
         }
         requireOpen()
+        if (scope != null && isTombstoned(cancelledScopes, scope, clock())) {
+            throw CancellationException("DuckLake read scope was cancelled")
+        }
         return if (queryId == null) runDetached(scope, action) else runForQuery(queryId, scope, action)
+    }
+
+    /**
+     * Runs one catalog call inside [view]. A JDBC/runtime failure caused by scope-local
+     * [cancelScope] poisons only [view] so unrelated sibling callbacks on the same query survive.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    fun <T> attemptInView(view: View, action: () -> T): T {
+        checkViewActive(view)
+        return try {
+            action()
+        } catch (e: Exception) {
+            if (view.scope != null && view.control.isCancelled && !view.budget.isCancelled()) {
+                if (view.localFailure == null) view.localFailure = e
+                throw e
+            }
+            view.budget.abort(e)
+        }
+    }
+
+    fun checkViewActive(view: View) {
+        view.localFailure?.let { throw it }
+        if (view.control.isCancelled) {
+            throw CancellationException("DuckLake read scope was cancelled")
+        }
+        view.budget.checkActive()
     }
 
     fun cancelQuery(queryId: String) {
@@ -116,11 +155,14 @@ internal class DucklakeReadQueryRegistry(
     }
 
     fun cancelScope(scope: Any) {
+        val now = clock()
         var controls = emptyList<DucklakeReadSessionControl>()
-        scopedControls.computeIfPresent(scope) { _, registered ->
-            controls = registered.toList()
+        scopedControls.compute(scope) { _, registered ->
+            cancelledScopes[scope] = now
+            controls = registered?.toList().orEmpty()
             null
         }
+        evictTombstones(cancelledScopes, now)
         cancelControls(controls)
     }
 
@@ -136,6 +178,7 @@ internal class DucklakeReadQueryRegistry(
                 null
             }
         }
+        retiredQueries.clear()
         controls.addAll(detachedControls)
         detachedControls.clear()
         for (scope in scopedControls.keys.toList()) {
@@ -144,6 +187,7 @@ internal class DucklakeReadQueryRegistry(
                 null
             }
         }
+        cancelledScopes.clear()
         var failure: Exception? = null
         try {
             cancelControls(controls)
@@ -166,15 +210,13 @@ internal class DucklakeReadQueryRegistry(
         val budget = PlanningBudget(deadlineNanos, timeoutSeconds, clock)
         val control = DucklakeReadSessionControl(timeoutSeconds)
         detachedControls.add(control)
-        registerScope(scope, control)
-        if (closed.get()) {
-            deregisterScope(scope, control)
-            detachedControls.remove(control)
-            cancelControls(listOf(control))
-            requireOpen()
-        }
-        return try {
-            executeView(View(null, control, budget, scope), action)
+        try {
+            registerScope(scope, control, now)
+            if (closed.get()) {
+                cancelControls(listOf(control))
+                requireOpen()
+            }
+            return executeView(View(null, control, budget, scope), action)
         } finally {
             deregisterScope(scope, control)
             detachedControls.remove(control)
@@ -183,10 +225,35 @@ internal class DucklakeReadQueryRegistry(
 
     private fun <T> runForQuery(queryId: String, scope: Any?, action: Supplier<T>): T {
         val now = clock()
-        lateinit var state: QueryState
+        val acquired = acquireQueryControl(queryId, now)
+        val state = acquired.state
+        val activeControl = acquired.control
+        try {
+            registerScope(scope, activeControl, now)
+            if (closed.get()) {
+                cancelControls(listOf(activeControl))
+                requireOpen()
+            }
+            state.budget.checkActive()
+            return executeView(View(queryId, activeControl, state.budget, scope), action)
+        } finally {
+            deregisterScope(scope, activeControl)
+            releaseQueryView(queryId, state, activeControl)
+        }
+    }
+
+    private class AcquiredControl(val state: QueryState, val control: DucklakeReadSessionControl)
+
+    private fun acquireQueryControl(queryId: String, now: Long): AcquiredControl {
+        var state: QueryState? = null
         var control: DucklakeReadSessionControl? = null
-        var expiredBeforeStart = false
+        var tombstoned = false
+        var expired = false
         queries.compute(queryId) { _, existing ->
+            if (isTombstoned(retiredQueries, queryId, now)) {
+                tombstoned = true
+                return@compute existing
+            }
             val target = if (isRetained(existing, now)) {
                 existing!!
             } else {
@@ -197,7 +264,7 @@ internal class DucklakeReadQueryRegistry(
             state = target
             val remainingNanos = target.deadlineNanos - now
             if (remainingNanos <= 0L) {
-                expiredBeforeStart = true
+                expired = true
             } else {
                 val remainingSeconds = ((remainingNanos + NANOS_PER_SECOND - 1L) / NANOS_PER_SECOND)
                     .toInt()
@@ -209,23 +276,15 @@ internal class DucklakeReadQueryRegistry(
             }
             target
         }
-        if (expiredBeforeStart) {
-            evictIdleQueries(now)
-            state.budget.abort(deadlineFailure(config.getReadTimeoutSeconds()))
+        if (tombstoned) {
+            evictIdleState(now)
+            throw CancellationException("DuckLake read query was cancelled or cleaned up: $queryId")
         }
-        val activeControl = checkNotNull(control)
-        registerScope(scope, activeControl)
-        try {
-            if (closed.get()) {
-                cancelControls(listOf(activeControl))
-                requireOpen()
-            }
-            state.budget.checkActive()
-            return executeView(View(queryId, activeControl, state.budget, scope), action)
-        } finally {
-            deregisterScope(scope, activeControl)
-            releaseQueryView(queryId, state, activeControl)
+        if (expired) {
+            evictIdleState(now)
+            checkNotNull(state).budget.abort(deadlineFailure(config.getReadTimeoutSeconds()))
         }
+        return AcquiredControl(checkNotNull(state), checkNotNull(control))
     }
 
     private fun releaseQueryView(queryId: String, state: QueryState, control: DucklakeReadSessionControl) {
@@ -242,7 +301,7 @@ internal class DucklakeReadQueryRegistry(
             }
         }
         state.controls.remove(control)
-        evictIdleQueries(finishNow)
+        evictIdleState(finishNow)
     }
 
     private fun <T> executeView(view: View, action: Supplier<T>): T {
@@ -250,7 +309,7 @@ internal class DucklakeReadQueryRegistry(
         return try {
             jdbc.readSession(view.control, Supplier {
                 val result = action.get()
-                view.budget.checkComplete()
+                checkViewActive(view)
                 result
             })
         } finally {
@@ -259,22 +318,36 @@ internal class DucklakeReadQueryRegistry(
     }
 
     private fun retireAndCancelQuery(queryId: String) {
+        val now = clock()
         var controls = emptyList<DucklakeReadSessionControl>()
-        queries.computeIfPresent(queryId) { _, state ->
-            state.retired = true
-            state.budget.markCancelled()
-            controls = state.controls.toList()
+        queries.compute(queryId) { _, state ->
+            retiredQueries[queryId] = now
+            if (state != null) {
+                state.retired = true
+                state.budget.markCancelled()
+                controls = state.controls.toList()
+            }
             null
         }
+        evictTombstones(retiredQueries, now)
         // Snapshot atomically with registration/removal, then invoke drivers without a registry lock.
         // A blocking driver may still delay this caller; no executor, kill or late-worker guarantee.
         cancelControls(controls)
     }
 
-    private fun registerScope(scope: Any?, control: DucklakeReadSessionControl) {
+    private fun registerScope(scope: Any?, control: DucklakeReadSessionControl, now: Long) {
         if (scope == null) return
+        var alreadyCancelled = false
         scopedControls.compute(scope) { _, registered ->
-            (registered ?: ConcurrentHashMap.newKeySet()).apply { add(control) }
+            if (isTombstoned(cancelledScopes, scope, now)) {
+                alreadyCancelled = true
+                registered
+            } else {
+                (registered ?: ConcurrentHashMap.newKeySet()).apply { add(control) }
+            }
+        }
+        if (alreadyCancelled) {
+            throw CancellationException("DuckLake read scope was cancelled")
         }
     }
 
@@ -304,13 +377,27 @@ internal class DucklakeReadQueryRegistry(
         state != null && !state.retired && !state.budget.isCancelled() &&
             (state.activeViews > 0 || now - state.lastTouchedNanos < idleRetentionNanos)
 
+    private fun <K : Any> isTombstoned(map: ConcurrentHashMap<K, Long>, key: K, now: Long): Boolean {
+        val retiredAt = map[key] ?: return false
+        if (now - retiredAt < idleRetentionNanos) return true
+        map.remove(key, retiredAt)
+        return false
+    }
+
     private fun newQueryState(now: Long): QueryState {
         val timeoutSeconds = config.getReadTimeoutSeconds()
         val deadlineNanos = now + TimeUnit.SECONDS.toNanos(timeoutSeconds.toLong())
         return QueryState(PlanningBudget(deadlineNanos, timeoutSeconds, clock), deadlineNanos, now)
     }
 
-    private fun evictIdleQueries(now: Long) {
+    private fun evictIdleState(now: Long) {
+        evictExpiredIdleQueries(now)
+        evictExcessIdleQueries()
+        evictTombstones(retiredQueries, now)
+        evictTombstones(cancelledScopes, now)
+    }
+
+    private fun evictExpiredIdleQueries(now: Long) {
         for ((id, candidate) in queries) {
             if (now - candidate.lastTouchedNanos >= idleRetentionNanos) {
                 queries.computeIfPresent(id) { _, current ->
@@ -324,6 +411,9 @@ internal class DucklakeReadQueryRegistry(
                 }
             }
         }
+    }
+
+    private fun evictExcessIdleQueries() {
         val excess = queries.size - maxRetainedQueries
         if (excess <= 0) return
         val oldestIdle = queries.entries
@@ -339,6 +429,20 @@ internal class DucklakeReadQueryRegistry(
                     current
                 }
             }
+        }
+    }
+
+    private fun <K : Any> evictTombstones(map: ConcurrentHashMap<K, Long>, now: Long) {
+        for ((key, retiredAt) in map) {
+            if (now - retiredAt >= idleRetentionNanos) {
+                map.remove(key, retiredAt)
+            }
+        }
+        val excess = map.size - maxRetainedQueries
+        if (excess <= 0) return
+        val oldest = map.entries.sortedBy { it.value }.take(excess)
+        for ((key, retiredAt) in oldest) {
+            map.remove(key, retiredAt)
         }
     }
 
@@ -360,7 +464,13 @@ internal class DucklakeReadQueryRegistry(
     }
 }
 
-/** Shared thread-safe totals across ALL callbacks/views of one query (or one no-query read). */
+/**
+ * Shared thread-safe totals across ALL callbacks/views of one query (or one no-query read).
+ *
+ * Planned catalog record reservations ([plannedRows]) and worker execution row reads
+ * ([executedRows]) are tracked separately so scanning a valid file on a coordinator-worker node
+ * does not double-count the same rows against `ducklake.read.max-physical-rows`.
+ */
 internal class PlanningBudget(
     private val deadlineNanos: Long,
     private val timeoutSeconds: Int,
@@ -374,7 +484,8 @@ internal class PlanningBudget(
     private var bytes = 0L
     private var work = 0
     private var files = 0
-    private var rows = 0L
+    private var plannedRows = 0L
+    private var executedRows = 0L
     private var events = 0L
     private val rowFiles = mutableSetOf<Pair<Long, Long>>()
     @Volatile private var cancelled = false
@@ -390,25 +501,11 @@ internal class PlanningBudget(
         if (activeFailure != null) throw activeFailure
     }
 
-    fun checkComplete() = checkActive()
-
     fun abort(exception: Throwable): Nothing {
         synchronized(lock) {
             if (failure == null) failure = exception
         }
         throw exception
-    }
-
-    // A failed page/call cannot be swallowed into a successful incomplete drain, regardless of
-    // which supported driver/library exception type supplied the original diagnostic.
-    @Suppress("TooGenericExceptionCaught")
-    fun <T> attempt(action: () -> T): T {
-        checkActive()
-        return try {
-            action()
-        } catch (e: Exception) {
-            abort(e)
-        }
     }
 
     private fun activeFailureLocked(): Throwable? {
@@ -434,9 +531,30 @@ internal class PlanningBudget(
             checkActiveLocked()
             if (file.recordCount < 0) refuseLocked("negative file row count")
             if (rowFiles.add(file.tableId to file.dataFileId)) {
-                physicalLocked(file.recordCount, maximum)
+                plannedRows = addBoundedLocked(plannedRows, file.recordCount, maximum, "total physical rows budget")
             }
         }
+    }
+
+    fun plannedPhysical(amount: Long, maximum: Long) {
+        synchronized(lock) {
+            checkActiveLocked()
+            plannedRows = addBoundedLocked(plannedRows, amount, maximum, "total physical rows budget")
+        }
+    }
+
+    fun executedPhysical(amount: Long, maximum: Long) {
+        synchronized(lock) {
+            checkActiveLocked()
+            executedRows = addBoundedLocked(executedRows, amount, maximum, "total physical rows budget")
+        }
+    }
+
+    fun logicalRow(maximum: Long) = executedPhysical(1, maximum)
+
+    private fun addBoundedLocked(current: Long, amount: Long, maximum: Long, reason: String): Long {
+        if (amount < 0 || amount > maximum - current) refuseLocked(reason)
+        return current + amount
     }
 
     fun page() {
@@ -467,25 +585,10 @@ internal class PlanningBudget(
         work += amount
     }
 
-    fun physical(amount: Long, maximum: Long) {
-        synchronized(lock) {
-            checkActiveLocked()
-            physicalLocked(amount, maximum)
-        }
-    }
-
-    private fun physicalLocked(amount: Long, maximum: Long) {
-        if (amount < 0 || amount > maximum - rows) refuseLocked("total physical rows budget")
-        rows += amount
-    }
-
-    fun logicalRow(maximum: Long) = physical(1, maximum)
-
     fun events(amount: Long, maximum: Long) {
         synchronized(lock) {
             checkActiveLocked()
-            if (amount < 0 || amount > maximum - events) refuseLocked("total CDC events budget")
-            events += amount
+            events = addBoundedLocked(events, amount, maximum, "total CDC events budget")
         }
     }
 
@@ -504,13 +607,8 @@ internal class PlanningBudget(
     private fun byteCount(amount: Long) {
         synchronized(lock) {
             checkActiveLocked()
-            byteCountLocked(amount)
+            bytes = addBoundedLocked(bytes, amount, MAX_PLANNING_BYTES, "total planning byte budget")
         }
-    }
-
-    private fun byteCountLocked(amount: Long) {
-        if (amount < 0 || amount > MAX_PLANNING_BYTES - bytes) refuseLocked("total planning byte budget")
-        bytes += amount
     }
 
     fun file(maximum: Int) {
@@ -526,7 +624,7 @@ internal class PlanningBudget(
             for (value in values) {
                 if (value == null) continue
                 if (++paths > 20000) refuseLocked("total planning path budget")
-                byteCountLocked(value.length.toLong() * 3)
+                bytes = addBoundedLocked(bytes, value.length.toLong() * 3, MAX_PLANNING_BYTES, "total planning byte budget")
             }
         }
     }
@@ -537,7 +635,7 @@ internal class PlanningBudget(
             for (value in values) {
                 if (value == null) continue
                 // UTF-8 upper bound, checked before allocating a second encoded copy.
-                byteCountLocked(value.length.toLong() * 3)
+                bytes = addBoundedLocked(bytes, value.length.toLong() * 3, MAX_PLANNING_BYTES, "total planning byte budget")
             }
         }
     }

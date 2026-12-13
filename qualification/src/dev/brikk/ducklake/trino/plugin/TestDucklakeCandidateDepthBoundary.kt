@@ -174,11 +174,16 @@ class TestDucklakeCandidateDepthBoundary {
                         .hasMessageContaining("total planning byte budget")
                 metadata.cleanupQuery(session)
                 assertThat(paged.retainedQueryCount()).isZero()
+                // Late callbacks on a cleaned-up query ID are rejected rather than recreating a fresh budget.
+                assertThatThrownBy {
+                    metadata.getTableMetadata(session, DucklakeTableHandle("main", "t_small", smallId, snapshotId))
+                }.isInstanceOf(java.util.concurrent.CancellationException::class.java)
 
                 // Recovery: subsequent queries on a normal table succeed cleanly.
-                val smallMeta = metadata.getTableMetadata(session, DucklakeTableHandle("main", "t_small", smallId, snapshotId))
+                val nextSession = testingDucklakeSession(queryId = "20261213_000000_00001_small")
+                val smallMeta = metadata.getTableMetadata(nextSession, DucklakeTableHandle("main", "t_small", smallId, snapshotId))
                 assertThat(smallMeta.columns.filterNot { it.isHidden }.map { it.name }).containsExactly("i")
-                metadata.cleanupQuery(session)
+                metadata.cleanupQuery(nextSession)
                 assertThat(paged.retainedQueryCount()).isZero()
             }
         }
@@ -324,10 +329,11 @@ class TestDucklakeCandidateDepthBoundary {
                 metadata.cleanupQuery(session)
                 assertThat(paged.retainedQueryCount()).isZero()
 
+                val nextSession = testingDucklakeSession(queryId = "20261213_000000_00002_good")
                 val goodHandles = metadata.getColumnHandles(
-                        session, DucklakeTableHandle("main", "t_good", goodId, snapshotId))
+                        nextSession, DucklakeTableHandle("main", "t_good", goodId, snapshotId))
                 assertThat((goodHandles.getValue("i") as DucklakeColumnHandle).columnType).isEqualTo(INTEGER)
-                metadata.cleanupQuery(session)
+                metadata.cleanupQuery(nextSession)
                 assertThat(paged.retainedQueryCount()).isZero()
             }
 

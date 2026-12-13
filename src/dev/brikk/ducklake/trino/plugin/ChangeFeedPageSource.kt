@@ -25,7 +25,6 @@ import io.trino.spi.type.TypeUtils.writeNativeValue
 import io.trino.spi.type.VarcharType.VARCHAR
 import java.io.IOException
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * One data file to read for the change feed. [baseSource] lazily opens the connector's normal
@@ -86,7 +85,8 @@ class ChangeFeedPageSource(
         private val retainedFileBytes: Long = 0,
         private val cancelOnAbort: () -> Unit = {},
         private val releaseFiles: () -> Unit = {}) : ConnectorPageSource {
-    private val units: List<ChangeFeedUnit> = units.toList()
+    private val stateLock = Any()
+    private var units: List<ChangeFeedUnit> = units.toList()
     private val rowIdChannel: Int = dataColumns.size
     private val dataChannelByColumnId: Map<Long, Int> = dataColumns.withIndex()
             .associate { (i, col) -> col.columnId to i }
@@ -98,7 +98,7 @@ class ChangeFeedPageSource(
     private var completedBytes: Long = 0
     private var readTimeNanos: Long = 0
     private val retainedUnitBytes = retainedUnitBytes()
-    private val closed = AtomicBoolean(false)
+    @Volatile private var closed: Boolean = false
 
     override fun getCompletedBytes(): Long = completedBytes
 
@@ -107,9 +107,9 @@ class ChangeFeedPageSource(
     override fun isFinished(): Boolean = finished
 
     override fun isBlocked(): CompletableFuture<*> =
-        if (finished || closed.get()) NOT_BLOCKED else currentSource?.isBlocked() ?: NOT_BLOCKED
+        if (finished || closed) NOT_BLOCKED else currentSource?.isBlocked() ?: NOT_BLOCKED
 
-    override fun getMemoryUsage(): Long = if (closed.get()) 0 else retainedFileBytes + retainedUnitBytes + (currentSource?.memoryUsage ?: 0L)
+    override fun getMemoryUsage(): Long = if (closed) 0 else retainedFileBytes + retainedUnitBytes + (currentSource?.memoryUsage ?: 0L)
 
     private fun retainedUnitBytes(): Long {
         val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
@@ -152,30 +152,53 @@ class ChangeFeedPageSource(
     }
 
     private fun nextActiveSource(): ConnectorPageSource? {
-        while (!finished && !closed.get()) {
-            val source = currentSource
-            if (source != null) {
-                if (!source.isFinished) {
-                    return source
+        while (!finished && !closed) {
+            val active = currentSource
+            if (active != null) {
+                if (!active.isFinished) {
+                    return active
                 }
-                advanceUnit(source)
+                advanceUnit(active)
                 continue
             }
-            if (unitIndex >= units.size) {
-                finished = true
-                close()
-                return null
-            }
-            val unit = units[unitIndex]
-            currentUnit = unit
+            val unit = claimNextUnit() ?: return null
             val opened = unit.baseSource()
-            if (closed.get()) {
+            val published = synchronized(stateLock) {
+                if (closed) {
+                    false
+                }
+                else {
+                    currentSource = opened
+                    true
+                }
+            }
+            if (!published) {
                 opened.close()
                 return null
             }
-            currentSource = opened
         }
         return null
+    }
+
+    private fun claimNextUnit(): ChangeFeedUnit? {
+        var reachedEnd = false
+        val unit = synchronized(stateLock) {
+            if (finished || closed) {
+                null
+            }
+            else if (unitIndex >= units.size) {
+                finished = true
+                reachedEnd = true
+                null
+            }
+            else {
+                units[unitIndex].also { currentUnit = it }
+            }
+        }
+        if (reachedEnd) {
+            close()
+        }
+        return unit
     }
 
     private fun advanceUnit(source: ConnectorPageSource) {
@@ -185,9 +208,13 @@ class ChangeFeedPageSource(
             source.close()
         }
         finally {
-            currentSource = null
-            currentUnit = null
-            unitIndex++
+            synchronized(stateLock) {
+                if (currentSource === source) {
+                    currentSource = null
+                }
+                currentUnit = null
+                unitIndex++
+            }
         }
     }
 
@@ -267,38 +294,37 @@ class ChangeFeedPageSource(
         }
     }
 
+    internal fun retainedUnitCountForTest(): Int = synchronized(stateLock) { units.size }
+
     @Throws(IOException::class)
-    @Suppress("TooGenericExceptionCaught") // Cancel, delegate close, and file release must all run on teardown.
     override fun close() {
-        val aborting = !finished && closed.compareAndSet(false, true)
-        val firstClose = aborting || closed.compareAndSet(false, true)
-        var failure: Throwable? = null
-        if (aborting) {
-            try {
-                cancelOnAbort()
-            } catch (e: Throwable) {
-                failure = e
-            }
-        }
-        try {
-            currentSource?.close()
-        } catch (e: Throwable) {
-            if (failure == null) failure = e
-            else if (failure !== e) failure.addSuppressed(e)
-        } finally {
+        val firstClose: Boolean
+        val aborting: Boolean
+        val sourceToClose: ConnectorPageSource?
+        synchronized(stateLock) {
+            firstClose = !closed
+            aborting = firstClose && !finished
+            closed = true
+            finished = true
+            sourceToClose = currentSource
             currentSource = null
             currentUnit = null
-            if (firstClose) {
-                try {
-                    releaseFiles()
-                } catch (e: Throwable) {
-                    if (failure == null) failure = e
-                    else if (failure !== e) failure.addSuppressed(e)
-                }
-            }
-            finished = true
+            units = emptyList()
         }
+        var failure: Throwable? = null
+        if (aborting) failure = runTeardown(failure, cancelOnAbort)
+        if (sourceToClose != null) failure = runTeardown(failure) { sourceToClose.close() }
+        if (firstClose) failure = runTeardown(failure, releaseFiles)
         failure?.let { throw it }
+    }
+
+    @Suppress("TooGenericExceptionCaught") // Cancel, delegate close, and file release must all run on teardown.
+    private fun runTeardown(existing: Throwable?, action: () -> Unit): Throwable? = try {
+        action()
+        existing
+    } catch (e: Throwable) {
+        if (existing == null) e
+        else existing.apply { if (existing !== e) addSuppressed(e) }
     }
 
     companion object {

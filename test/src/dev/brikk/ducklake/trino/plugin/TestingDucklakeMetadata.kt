@@ -20,11 +20,18 @@ import io.airlift.json.JsonCodec
 import io.trino.spi.connector.ConnectorSession
 import io.trino.testing.TestingConnectorSession
 
-internal fun testingDucklakeSession(propertyValues: Map<String, Any> = emptyMap()): ConnectorSession =
-    TestingConnectorSession.builder()
+internal fun testingDucklakeSession(
+    propertyValues: Map<String, Any> = emptyMap(),
+    queryId: String? = null,
+): ConnectorSession {
+    val base = TestingConnectorSession.builder()
         .setPropertyMetadata(DucklakeSessionProperties().getSessionProperties())
         .setPropertyValues(propertyValues)
         .build()
+    return if (queryId == null) base else object : ConnectorSession by base {
+        override fun getQueryId(): String = queryId
+    }
+}
 
 internal fun testingDucklakeMetadata(
     catalog: DucklakeCatalog,

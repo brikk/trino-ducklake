@@ -187,6 +187,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                         col.columnName,
                         typeConverter.toTrinoType(col, allCatalogColumns),
                         col.nullsAllowed,
+                        col.initialDefault,
                         catalogColumnType = DucklakeColumnHandle.catalogTypeMetadata(col.columnType))
             }
             val columnTypes: List<Type> = columnHandles.map { it.columnType }

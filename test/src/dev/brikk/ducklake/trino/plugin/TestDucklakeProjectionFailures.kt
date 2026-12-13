@@ -38,6 +38,7 @@ import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.DecimalType
+import io.trino.spi.type.RowType
 import io.trino.spi.type.TypeUtils.writeNativeValue
 import io.trino.testing.connector.TestingConnectorSession.SESSION
 import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
@@ -51,6 +52,56 @@ import java.util.Optional
 import java.util.function.Supplier
 
 class TestDucklakeProjectionFailures {
+    @Test
+    fun malformedNestedMissingFieldDefaultFailsLoudly() {
+        val fileSystem = MemoryFileSystem()
+        val location = Location.of("memory:///nested.parquet")
+        val oldRowType = RowType.from(listOf(RowType.field("a", BIGINT)))
+        val newRowType = RowType.from(listOf(RowType.field("a", BIGINT), RowType.field("b", BIGINT)))
+        val schema = ParquetSchemaConverter(listOf(oldRowType), listOf("s"), false, false)
+        val rowBuilder = oldRowType.createBlockBuilder(null, 1) as io.trino.spi.block.RowBlockBuilder
+        rowBuilder.buildEntry<RuntimeException> { fields -> writeNativeValue(BIGINT, fields[0], 10L) }
+        ParquetWriter(fileSystem.newOutputFile(location).create(), schema.messageType, schema.primitiveTypes,
+            ParquetWriterOptions.builder().build(), CompressionCodec.UNCOMPRESSED, "test", Optional.empty(), Optional.empty()).use {
+            it.write(Page(rowBuilder.build()))
+        }
+        val split = testingDucklakeSplit(location.toString(), emptyList(), 0L, 1L, fileSystem.newInputFile(location).length(),
+            "parquet", TupleDomain.all(), 1L, emptyMap(), emptyMap(), emptyMap(), emptySet(), Optional.empty())
+        val currentTree = listOf(
+            DucklakeColumn(1L, 1L, null, 1L, 0L, "s", "struct", true, null, null),
+            DucklakeColumn(2L, 1L, null, 1L, 0L, "a", "int64", true, 1L, null),
+            DucklakeColumn(3L, 2L, null, 1L, 1L, "b", "int64", true, 1L, "not-a-number"))
+        val eraTree = currentTree.take(2)
+        val catalog = Proxy.newProxyInstance(
+            DucklakeCatalog::class.java.classLoader, arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
+            when (method.name) {
+                "readSession" -> (args[0] as Supplier<*>).get()
+                "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(args[0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
+                "getSpecVersion" -> "1.0"
+                "getAllColumnsWithParentage" -> if ((args[1] as Long) <= 1L) eraTree else currentTree
+                else -> error("Unexpected catalog call ${method.name}")
+            }
+        } as DucklakeCatalog
+        val provider = DucklakePageSourceProvider(TrinoFileSystemFactory { fileSystem }, FileFormatDataSourceStats(),
+            ParquetReaderOptions.builder().withSmallFileThreshold(DataSize.ofBytes(0)).build(),
+            catalog, DucklakeConfig(), DucklakeTypeConverter(TESTING_TYPE_MANAGER))
+        val column = DucklakeColumnHandle(1L, "s", newRowType, true)
+        assertThatThrownBy {
+            provider.createPageSource(null, SESSION, split, DucklakeTableHandle("main", "t", 1L, 2L),
+                Optional.empty(), listOf(column), DynamicFilter.EMPTY).use { source ->
+                while (!source.isFinished) {
+                    source.nextSourcePage
+                }
+            }
+        }
+            .isInstanceOfSatisfying(TrinoException::class.java) {
+                assertThat(it.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
+                assertThat(it.cause).isInstanceOf(NumberFormatException::class.java)
+            }
+            .hasMessageContaining("nested initial_default")
+            .hasMessageContaining("b")
+    }
+
     @Test
     fun malformedMissingColumnDefaultFails() {
         val fixture = Fixture()

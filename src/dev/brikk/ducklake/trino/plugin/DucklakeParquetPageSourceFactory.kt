@@ -259,7 +259,7 @@ internal class DucklakeParquetPageSourceFactory(
                             file.fieldIdToColumnIO,
                             target.split,
                             target.eraTree,
-                            target.defaults != null)
+                            readStrategy.authoritativeFieldIds)
                 }
     }
 
@@ -333,7 +333,8 @@ internal class DucklakeParquetPageSourceFactory(
                 //       Project that value as a constant block.
                 //   (2) schema evolution: use the qualified initial default (possibly NULL).
                 transforms.constantValue(
-                    if (defaults != null && column.columnId !in split.partitionValuesByColumnId) defaults.missingBlock(column)
+                    if (defaults != null && defaults.handlesTopLevelMissing && column.columnId !in split.partitionValuesByColumnId)
+                        defaults.missingBlock(column)
                     else readStrategy.missingColumnBlock(column, split))
                 return
             }
@@ -347,7 +348,8 @@ internal class DucklakeParquetPageSourceFactory(
                     split.fieldIdToParquetSourceName,
                     hasNameMap,
                     defaults?.let { it::missing },
-                    typeConverter::mapType)
+                    typeConverter::mapType,
+                    readStrategy.authoritativeFieldIds)
             if (fieldPlan.isEmpty) {
                 readStrategy.rejectUnsupportedPhysicalField(column.columnName)
                 transforms.constantValue(readStrategy.missingColumnBlock(column, split))

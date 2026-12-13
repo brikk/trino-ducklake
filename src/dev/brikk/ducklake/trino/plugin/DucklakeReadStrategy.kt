@@ -69,6 +69,9 @@ internal sealed class DucklakeReadStrategy {
     /** Whether catalog-stats file pruning is disabled in this read mode. */
     abstract val skipsCatalogStatsPruning: Boolean
 
+    /** Whether Parquet field IDs are treated as authoritative for missing-field proofs (final 1.1). */
+    abstract val authoritativeFieldIds: Boolean
+
     /** The released format-1.0 read path. */
     object Format10 : DucklakeReadStrategy() {
         override fun pinReadSession(catalog: DucklakeCatalog) {
@@ -90,7 +93,9 @@ internal sealed class DucklakeReadStrategy {
                 catalog: DucklakeCatalog,
                 table: ConnectorTableHandle,
                 tree: List<DucklakeColumn>,
-                typeConverter: DucklakeTypeConverter): DucklakeFileDefaults? = null
+                typeConverter: DucklakeTypeConverter): DucklakeFileDefaults? =
+            if (tree.any { it.parentColumn != null && it.initialDefault != null })
+                DucklakeFileDefaults.forFormat10(tree) else null
 
         override fun rejectUnreadableColumns(columns: List<DucklakeColumnHandle>, tree: List<DucklakeColumn>) {
             // A file-resident VARIANT payload is rejected when its field is constructed (DucklakeParquetTypeUtils).
@@ -135,6 +140,8 @@ internal sealed class DucklakeReadStrategy {
         override fun emitsEmptyInlinedSplit(tableHasNoDataFiles: Boolean): Boolean = tableHasNoDataFiles
 
         override val skipsCatalogStatsPruning: Boolean = false
+
+        override val authoritativeFieldIds: Boolean = false
     }
 
     /** The opt-in final-1.1 read path: bounded work, qualified defaults, no NULL substitution. */
@@ -159,7 +166,7 @@ internal sealed class DucklakeReadStrategy {
                 tree: List<DucklakeColumn>,
                 typeConverter: DucklakeTypeConverter): DucklakeFileDefaults? =
             if (table is DucklakeTableHandle)
-                DucklakeFileDefaults(catalog, table, tree, typeConverter) else null
+                DucklakeFileDefaults.forFinal11(catalog, table, tree, typeConverter) else null
 
         override fun rejectUnreadableColumns(columns: List<DucklakeColumnHandle>, tree: List<DucklakeColumn>) {
             val requested = columns.map { it.columnId }.toSet()
@@ -228,6 +235,8 @@ internal sealed class DucklakeReadStrategy {
         // deliberately retains EVERY active ID. Reuse the already paged file enumeration rather
         // than transferring that same set through its old list SQL.
         override val skipsCatalogStatsPruning: Boolean = true
+
+        override val authoritativeFieldIds: Boolean = true
     }
 
     companion object {

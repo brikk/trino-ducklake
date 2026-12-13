@@ -17,6 +17,7 @@ import io.trino.filesystem.Location
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import io.trino.spi.type.Type
 import java.time.DateTimeException
 
 /** File-location and projected-value helpers shared by the read-path page sources. */
@@ -52,31 +53,54 @@ internal object DucklakeReadSupport {
             value: String,
             origin: String,
             requireExplicitTimeZone: Boolean = false): Any =
+        parseProjectedValue(
+                column.columnId,
+                column.columnName,
+                column.columnType,
+                value,
+                origin,
+                column.catalogColumnType,
+                requireExplicitTimeZone)
+
+    /** Parses a stored partition value or `initial_default` for a column or nested field; fails loudly. */
+    fun parseProjectedValue(
+            columnId: Long,
+            columnName: String,
+            columnType: Type,
+            value: String,
+            origin: String,
+            catalogColumnType: String? = null,
+            requireExplicitTimeZone: Boolean = false): Any =
         try {
             DucklakePartitionValueParser.parseIdentity(
-                    column.columnType,
+                    columnType,
                     value,
-                    column.catalogColumnType,
+                    catalogColumnType,
                     requireExplicitTimeZone = requireExplicitTimeZone)
         }
         catch (e: UnsupportedOperationException) {
             throw TrinoException(
                     NOT_SUPPORTED,
-                    "Unsupported $origin for column ${column.columnName} (${column.columnId}) " +
-                            "of type ${column.columnType}: ${e.message}",
+                    "Unsupported $origin for column $columnName ($columnId) " +
+                            "of type $columnType: ${e.message}",
                     e)
         }
         catch (e: IllegalArgumentException) {
-            throw invalidProjectedValue(column, origin, e)
+            throw invalidProjectedValue(columnId, columnName, columnType, origin, e)
         }
         catch (e: ArithmeticException) {
-            throw invalidProjectedValue(column, origin, e)
+            throw invalidProjectedValue(columnId, columnName, columnType, origin, e)
         }
         catch (e: DateTimeException) {
-            throw invalidProjectedValue(column, origin, e)
+            throw invalidProjectedValue(columnId, columnName, columnType, origin, e)
         }
 
-    private fun invalidProjectedValue(column: DucklakeColumnHandle, origin: String, cause: RuntimeException): TrinoException =
+    private fun invalidProjectedValue(
+            columnId: Long,
+            columnName: String,
+            columnType: Type,
+            origin: String,
+            cause: RuntimeException): TrinoException =
         TrinoException(GENERIC_INTERNAL_ERROR,
-            "Invalid $origin for column ${column.columnName} (${column.columnId}) of type ${column.columnType}", cause)
+            "Invalid $origin for column $columnName ($columnId) of type $columnType", cause)
 }

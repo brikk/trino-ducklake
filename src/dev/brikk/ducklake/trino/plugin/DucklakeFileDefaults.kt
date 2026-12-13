@@ -31,11 +31,12 @@ import io.trino.spi.type.TypeUtils.readNativeValue
 import io.trino.spi.type.TypeUtils.writeNativeValue
 
 /** Per-footer projection. Only the physical resolver may register an absent stable field. */
-internal class DucklakeFileDefaults(
-    private val catalog: DucklakeCatalog,
-    private val table: DucklakeTableHandle,
+internal class DucklakeFileDefaults private constructor(
+    private val catalog: DucklakeCatalog?,
+    private val table: DucklakeTableHandle?,
     columns: List<DucklakeColumn>,
-    private val typeConverter: DucklakeTypeConverter) {
+    private val typeConverter: DucklakeTypeConverter?,
+    val handlesTopLevelMissing: Boolean) {
     private val targetColumns = columns.associateBy { it.columnId }
     private val children = columns.mapNotNull { column -> column.parentColumn?.let { parent -> parent to column } }
         .groupBy({ it.first }, { it.second })
@@ -44,12 +45,26 @@ internal class DucklakeFileDefaults(
     private val defaults = mutableMapOf<Long, Any?>()
 
     fun validate(columnId: Long, type: Type) {
+        if (!handlesTopLevelMissing) {
+            return
+        }
         val target = targetColumns[columnId] ?: throw TrinoException(GENERIC_INTERNAL_ERROR, "Missing final-1.1 target field ID $columnId")
-        if (type != typeConverter.toTrinoType(target, tree)) throw TrinoException(GENERIC_INTERNAL_ERROR,
+        if (type != typeConverter!!.toTrinoType(target, tree)) throw TrinoException(GENERIC_INTERNAL_ERROR,
             "File projection type differs from fresh target metadata for field $columnId")
     }
 
     fun missing(column: DucklakeColumn, type: Type) {
+        if (!handlesTopLevelMissing) {
+            val initialDefault = column.initialDefault ?: return
+            defaults[column.columnId] = DucklakeReadSupport.parseProjectedValue(
+                column.columnId,
+                column.columnName,
+                type,
+                initialDefault,
+                "nested initial_default",
+                DucklakeColumnHandle.catalogTypeMetadata(column.columnType))
+            return
+        }
         validate(column.columnId, type)
         defaults[column.columnId] = DucklakeDecodedValueConverter.convert(decoded(column.columnId), type)
     }
@@ -62,8 +77,10 @@ internal class DucklakeFileDefaults(
 
     // Released public API; no fallback to text, SQL or guessed NULL.
     private fun decoded(columnId: Long): Any? = try {
-        if (catalog is DucklakeControlledReads) catalog.fileDefault(table.tableId, columnId, table.snapshotId)
-        else catalog.jdbcCatalog().getMissingFileColumnDefaultDecoded(table.tableId, columnId, table.snapshotId)
+        val activeCatalog = catalog!!
+        val activeTable = table!!
+        if (activeCatalog is DucklakeControlledReads) activeCatalog.fileDefault(activeTable.tableId, columnId, activeTable.snapshotId)
+        else activeCatalog.jdbcCatalog().getMissingFileColumnDefaultDecoded(activeTable.tableId, columnId, activeTable.snapshotId)
     } catch (e: DucklakeInvalidOperationException) {
         // The catalog's deliberate refusal to project this default for the stored metadata layout.
         throw TrinoException(NOT_SUPPORTED, e.message ?: "Catalog refused file default projection", e)
@@ -119,5 +136,17 @@ internal class DucklakeFileDefaults(
             }
             else -> readNativeValue(type, block, position)
         }
+    }
+
+    companion object {
+        fun forFormat10(columns: List<DucklakeColumn>): DucklakeFileDefaults =
+            DucklakeFileDefaults(null, null, columns, null, handlesTopLevelMissing = false)
+
+        fun forFinal11(
+            catalog: DucklakeCatalog,
+            table: DucklakeTableHandle,
+            columns: List<DucklakeColumn>,
+            typeConverter: DucklakeTypeConverter): DucklakeFileDefaults =
+            DucklakeFileDefaults(catalog, table, columns, typeConverter, handlesTopLevelMissing = true)
     }
 }

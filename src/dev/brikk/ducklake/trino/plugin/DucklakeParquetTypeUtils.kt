@@ -68,10 +68,12 @@ object DucklakeParquetTypeUtils {
             eraColumns: List<DucklakeColumn>,
             sourceNamesByFieldId: Map<Long, String>,
             hasNameMap: Boolean,
+            authoritativeIds: Boolean = false,
             missingField: ((DucklakeColumn, Type) -> Unit)? = null): Optional<Field> {
         return constructFieldPlan(
                 trinoType, columnIO, rootColumnId, currentColumns, eraColumns,
-                sourceNamesByFieldId, hasNameMap, missingField)
+                sourceNamesByFieldId, hasNameMap, missingField, mapTypeFactory = null,
+                authoritativeIds = authoritativeIds)
                 .map { it.field }
     }
 
@@ -89,8 +91,10 @@ object DucklakeParquetTypeUtils {
             sourceNamesByFieldId: Map<Long, String>,
             hasNameMap: Boolean,
             missingField: ((DucklakeColumn, Type) -> Unit)? = null,
-            mapTypeFactory: ((Type, Type) -> MapType)? = null): Optional<FieldPlan> {
-        val context = IdentityContext(currentColumns, eraColumns, sourceNamesByFieldId, hasNameMap, missingField)
+            mapTypeFactory: ((Type, Type) -> MapType)? = null,
+            authoritativeIds: Boolean = false): Optional<FieldPlan> {
+        val context = IdentityContext(
+                currentColumns, eraColumns, sourceNamesByFieldId, hasNameMap, authoritativeIds, missingField)
         return constructFieldPlan(trinoType, columnIO, context.identity(rootColumnId), context, mapTypeFactory)
     }
 
@@ -271,6 +275,7 @@ object DucklakeParquetTypeUtils {
             eraColumns: List<DucklakeColumn>,
             private val sourceNamesByFieldId: Map<Long, String>,
             private val hasNameMap: Boolean,
+            private val authoritativeIds: Boolean,
             val missingField: ((DucklakeColumn, Type) -> Unit)?) {
         private val currentById = currentColumns.associateBy { it.columnId }
         private val eraById = eraColumns.associateBy { it.columnId }
@@ -289,7 +294,7 @@ object DucklakeParquetTypeUtils {
             }
             if (!hasNameMap) {
                 directChildWithFieldId(group, child.columnId)?.let { return it }
-                if (missingField != null && (0 until group.childrenCount).any { group.getChild(it).type.id != null }) {
+                if (authoritativeIds && (0 until group.childrenCount).any { group.getChild(it).type.id != null }) {
                     if ((0 until group.childrenCount).any { group.getChild(it).type.id == null }) throw TrinoException(NOT_SUPPORTED,
                         "Cannot prove absent final-1.1 nested field in a partially ID-annotated Parquet group")
                     return null
@@ -305,7 +310,7 @@ object DucklakeParquetTypeUtils {
             }
             // Nested source names may be absent from the map. Legacy reads fall back to names;
             // final-1.1 evolution requires authoritative nested stable IDs.
-            if (missingField != null) throw TrinoException(NOT_SUPPORTED,
+            if (authoritativeIds) throw TrinoException(NOT_SUPPORTED,
                 "Final-1.1 nested name-map file evolution requires authoritative nested stable IDs")
             return childByName(group, child.columnName)
         }

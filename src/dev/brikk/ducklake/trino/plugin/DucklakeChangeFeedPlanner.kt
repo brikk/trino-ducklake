@@ -60,6 +60,10 @@ internal class DucklakeChangeFeedPlanner(
             table: ChangeFeedTableHandle,
             columns: List<ColumnHandle>): ConnectorPageSource
     {
+        DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.startSnapshot)
+        if (table.endSnapshot != table.startSnapshot) {
+            DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.endSnapshot)
+        }
         val requestedColumns: List<DucklakeColumnHandle> = columns.map { it as DucklakeColumnHandle }
         val requestedDataColumns: List<DucklakeColumnHandle> = requestedColumns.filter { it.columnId >= 0 }
 

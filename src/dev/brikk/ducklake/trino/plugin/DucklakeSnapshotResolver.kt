@@ -21,6 +21,7 @@ import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS
 import io.trino.spi.StandardErrorCode.INVALID_SESSION_PROPERTY
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ConnectorSession
 import java.time.Instant
@@ -36,10 +37,11 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
         private val catalogDefaultSnapshotTimestamp: Instant?,
         private val pinCurrentSnapshot: Boolean = false) {
     private val catalog: DucklakeCatalog = catalog
-    private val pinnedCurrentSnapshot by lazy { notInitializedAware { catalog.currentSnapshotId } }
-    private val pinnedCatalogDefaultTimestampSnapshot by lazy {
-        resolveSnapshotIdAtOrBefore(checkNotNull(catalogDefaultSnapshotTimestamp))
-    }
+    private val pinLock = Any()
+    @Volatile
+    private var pinnedCurrentSnapshotId: Long? = null
+    @Volatile
+    private var pinnedCatalogDefaultTimestampSnapshotId: Long? = null
     private val pinnedSessionTimestampSnapshots = ConcurrentHashMap<Instant, Long>()
 
     init {
@@ -106,7 +108,7 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
         if (sessionSnapshotTimestamp.isPresent) {
             val timestamp = sessionSnapshotTimestamp.get()
             return if (pinCurrentSnapshot) {
-                pinnedSessionTimestampSnapshots.computeIfAbsent(timestamp, ::resolveSnapshotIdAtOrBefore)
+                resolvePinnedSessionTimestampSnapshot(timestamp)
             } else {
                 resolveSnapshotIdAtOrBefore(timestamp)
             }
@@ -117,7 +119,7 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
         }
         if (catalogDefaultSnapshotTimestamp != null) {
             return if (pinCurrentSnapshot) {
-                pinnedCatalogDefaultTimestampSnapshot
+                resolvePinnedCatalogDefaultTimestampSnapshot(catalogDefaultSnapshotTimestamp)
             } else {
                 resolveSnapshotIdAtOrBefore(catalogDefaultSnapshotTimestamp)
             }
@@ -125,7 +127,49 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
 
         // Resolve lazily, outside Connector.beginTransaction's engine-side monitor. JDBC I/O
         // there would prevent Trino's cancellation path from acquiring that monitor.
-        return if (pinCurrentSnapshot) pinnedCurrentSnapshot else notInitializedAware { catalog.currentSnapshotId }
+        return if (pinCurrentSnapshot) resolvePinnedCurrentSnapshot() else notInitializedAware { catalog.currentSnapshotId }
+    }
+
+    private fun resolvePinnedCurrentSnapshot(): Long {
+        val cached = pinnedCurrentSnapshotId
+        if (cached != null) {
+            return requireActiveSnapshot(catalog, cached).snapshotId
+        }
+        synchronized(pinLock) {
+            val existing = pinnedCurrentSnapshotId
+            if (existing != null) {
+                return requireActiveSnapshot(catalog, existing).snapshotId
+            }
+            val current = notInitializedAware { catalog.currentSnapshotId }
+            pinnedCurrentSnapshotId = current
+            return current
+        }
+    }
+
+    private fun resolvePinnedCatalogDefaultTimestampSnapshot(timestamp: Instant): Long {
+        val cached = pinnedCatalogDefaultTimestampSnapshotId
+        if (cached != null) {
+            return requireActiveSnapshot(catalog, cached).snapshotId
+        }
+        synchronized(pinLock) {
+            val existing = pinnedCatalogDefaultTimestampSnapshotId
+            if (existing != null) {
+                return requireActiveSnapshot(catalog, existing).snapshotId
+            }
+            val resolved = resolveSnapshotIdAtOrBefore(timestamp)
+            pinnedCatalogDefaultTimestampSnapshotId = resolved
+            return resolved
+        }
+    }
+
+    private fun resolvePinnedSessionTimestampSnapshot(timestamp: Instant): Long {
+        val cached = pinnedSessionTimestampSnapshots[timestamp]
+        if (cached != null) {
+            return requireActiveSnapshot(catalog, cached).snapshotId
+        }
+        val resolved = resolveSnapshotIdAtOrBefore(timestamp)
+        val prior = pinnedSessionTimestampSnapshots.putIfAbsent(timestamp, resolved)
+        return if (prior != null) requireActiveSnapshot(catalog, prior).snapshotId else resolved
     }
 
     fun resolveSnapshotIdById(snapshotId: Long): Long {
@@ -143,21 +187,32 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
         return snapshot.snapshotId
     }
 
-    /**
-     * Translates the catalog-lib [DucklakeCatalogNotInitializedException] (reachable DB, but the
-     * `ducklake_*` schema was never bootstrapped) into a user-facing [TrinoException] with the
-     * actionable message, instead of letting it surface as an opaque internal error.
-     */
-    private inline fun <T> notInitializedAware(block: () -> T): T {
-        try {
-            return block()
-        }
-        catch (e: DucklakeCatalogNotInitializedException) {
-            throw TrinoException(GENERIC_USER_ERROR, e.message, e)
-        }
-    }
-
     companion object {
+        /**
+         * Verifies [snapshotId] still exists in the active catalog read scope before consuming
+         * cached/bound handles or planning splits. Prevents an expired snapshot from silently
+         * yielding empty metadata or zero splits after concurrent expiry.
+         */
+        internal fun requireActiveSnapshot(catalog: DucklakeCatalog, snapshotId: Long): DucklakeSnapshot =
+                notInitializedAware { catalog.getSnapshot(snapshotId) }
+                        ?: throw TrinoException(
+                                TRANSACTION_CONFLICT,
+                                "DuckLake snapshot $snapshotId no longer exists (it may have been expired); " +
+                                        "retry in a new transaction")
+
+        /**
+         * Translates the catalog-lib [DucklakeCatalogNotInitializedException] (reachable DB, but the
+         * `ducklake_*` schema was never bootstrapped) into a user-facing [TrinoException] with the
+         * actionable message, instead of letting it surface as an opaque internal error.
+         */
+        private inline fun <T> notInitializedAware(block: () -> T): T {
+            try {
+                return block()
+            }
+            catch (e: DucklakeCatalogNotInitializedException) {
+                throw TrinoException(GENERIC_USER_ERROR, e.message, e)
+            }
+        }
         fun activeUserReadPin(
                 catalogDefaultSnapshotId: Long?,
                 catalogDefaultSnapshotTimestamp: Instant?,

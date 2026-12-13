@@ -358,6 +358,10 @@ class TestDucklakeProcedureReadSessionGrouping {
                     recordRead(method.name)
                     5L
                 }
+                "getSnapshot" -> {
+                    recordRead(method.name)
+                    dev.brikk.ducklake.catalog.DucklakeSnapshot(args[0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
+                }
                 "getDataPath" -> {
                     recordRead(method.name)
                     "memory:///"

@@ -194,6 +194,7 @@ class DucklakeMetadata(
         val ducklakeTableHandle = tableHandle as DucklakeTableHandle
 
         return catalog.queryReadSession(session.queryId) {
+            DucklakeSnapshotResolver.requireActiveSnapshot(catalog, ducklakeTableHandle.snapshotId)
             val (columns, allColumns) = DucklakeTableColumns.load(
                     catalog,
                     ducklakeTableHandle.tableId,
@@ -288,6 +289,7 @@ class DucklakeMetadata(
         val ducklakeTableHandle = tableHandle as DucklakeTableHandle
 
         return catalog.queryReadSession(session.queryId) {
+            DucklakeSnapshotResolver.requireActiveSnapshot(catalog, ducklakeTableHandle.snapshotId)
             val (columns, allColumns) = DucklakeTableColumns.load(
                     catalog,
                     ducklakeTableHandle.tableId,
@@ -331,6 +333,7 @@ class DucklakeMetadata(
     override fun getTableStatistics(session: ConnectorSession, tableHandle: ConnectorTableHandle): TableStatistics =
             if (tableHandle is DucklakeTableHandle) {
                 catalog.queryReadSession(session.queryId) {
+                    DucklakeSnapshotResolver.requireActiveSnapshot(catalog, tableHandle.snapshotId)
                     statistics.getTableStatistics(tableHandle) { getColumnHandles(session, tableHandle) }
                 }
             }

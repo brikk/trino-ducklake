@@ -187,6 +187,7 @@ class TestDucklakeProjectionFailures {
             DucklakeCatalog::class.java.classLoader, arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
             when (method.name) {
                 "readSession" -> (args[0] as Supplier<*>).get()
+                "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(args[0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
                 "getSpecVersion" -> "1.0"
                 "getAllColumnsWithParentage" -> if (eraContainsColumn)
                     listOf(DucklakeColumn(2, 2, null, 1, 1, "added", "BIGINT", true, null)) else emptyList<DucklakeColumn>()

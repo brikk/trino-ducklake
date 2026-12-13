@@ -32,14 +32,13 @@ import java.time.Instant
 internal class DucklakeMetadataTablePageSource(private val catalog: DucklakeCatalog) {
     fun create(metadataSplit: DucklakeMetadataSplit, projectedColumns: List<DucklakeColumnHandle>): ConnectorPageSource
     {
+        val snapshot = DucklakeSnapshotResolver.requireActiveSnapshot(catalog, metadataSplit.snapshotId)
         val projectedTypes: List<Type> = projectedColumns.map { it.columnType }
         val rows: List<Map<String, Any?>> = when (metadataSplit.metadataTableType) {
             DucklakeMetadataTableType.FILES -> buildFilesRows(metadataSplit)
             DucklakeMetadataTableType.SNAPSHOTS -> buildSnapshotRows(
                     catalog.listSnapshots().filter { it.snapshotId <= metadataSplit.snapshotId })
-            DucklakeMetadataTableType.CURRENT_SNAPSHOT -> catalog.getSnapshot(metadataSplit.snapshotId)
-                    ?.let { snapshot -> buildSnapshotRows(listOf(snapshot)) }
-                    ?: emptyList()
+            DucklakeMetadataTableType.CURRENT_SNAPSHOT -> buildSnapshotRows(listOf(snapshot))
             DucklakeMetadataTableType.SNAPSHOT_CHANGES -> buildSnapshotChangeRows(
                     catalog.listSnapshotChanges().filter { it.snapshotId <= metadataSplit.snapshotId })
         }

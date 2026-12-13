@@ -32,6 +32,7 @@ internal class DucklakeInlinedPageSourceFactory(
         private val inlinedRows: DucklakeInlinedRowCodec.Selector) {
     fun create(inlinedSplit: DucklakeInlinedSplit, ducklakeColumns: List<DucklakeColumnHandle>): ConnectorPageSource
     {
+        DucklakeSnapshotResolver.requireActiveSnapshot(catalog, inlinedSplit.snapshotId)
         inlinedRows.controlledReads()?.let { return createPaged(inlinedSplit, ducklakeColumns, it) }
 
         // Real (catalog-resident) columns are read from the inlined table; virtuals are woven in

@@ -196,6 +196,82 @@ class TestDucklakeTransactionIsolation : AbstractDucklakeIntegrationTest() {
         }
     }
 
+    @Test
+    fun repeatReadAfterTruncateAndExpireFailsExplicitlyWhilePreservingValidTimeTravel() {
+        val table = "test_schema.iso_expire"
+        try {
+            computeActual("CREATE TABLE $table (id INTEGER, val VARCHAR)")
+            computeActual("INSERT INTO $table VALUES (1, 'keep')")
+            val sKeep = getCurrentSnapshotIdFromCatalog()
+            computeActual("INSERT INTO $table VALUES (2, 'pin')")
+            val sPin = getCurrentSnapshotIdFromCatalog()
+            assertThat(sPin).isGreaterThan(sKeep)
+
+            val txManager = queryRunner.transactionManager
+            val txId = txManager.beginTransaction(IsolationLevel.SERIALIZABLE, true, false)
+            val txSession = Session.builder(session).setTransactionId(txId).build()
+            try {
+                // First read pins the transaction at sPin and observes both rows.
+                assertThat(queryRunner.execute(txSession, "SELECT id, val FROM $table ORDER BY id")
+                        .materializedRows.map { it.fields })
+                        .containsExactly(listOf(1, "keep"), listOf(2, "pin"))
+
+                // Concurrent session truncates the table and expires sPin (keeping sKeep and the post-truncate head).
+                computeActual("TRUNCATE TABLE $table")
+                val sAfterTruncate = getCurrentSnapshotIdFromCatalog()
+                assertThat(sAfterTruncate).isGreaterThan(sPin)
+                computeActual("CALL ducklake.system.expire_snapshots(snapshot_ids => ARRAY[$sPin], dry_run => false)")
+
+                // Repeat read on the expired pinned snapshot must fail loudly rather than silently returning 0 rows.
+                assertThatThrownBy { queryRunner.execute(txSession, "SELECT id, val FROM $table ORDER BY id") }
+                        .hasMessageContaining("no longer exists")
+            }
+            finally {
+                txManager.asyncAbort(txId).get()
+            }
+
+            // Same protection for metadata-table repeat reads after truncate + expire.
+            computeActual("INSERT INTO $table VALUES (3, 'pin2')")
+            val sPin2 = getCurrentSnapshotIdFromCatalog()
+            val txId2 = txManager.beginTransaction(IsolationLevel.SERIALIZABLE, true, false)
+            val txSession2 = Session.builder(session).setTransactionId(txId2).build()
+            try {
+                assertThat(queryRunner.execute(txSession2, "SELECT id, val FROM $table ORDER BY id")
+                        .materializedRows.map { it.fields })
+                        .containsExactly(listOf(3, "pin2"))
+
+                computeActual("TRUNCATE TABLE $table")
+                computeActual("CALL ducklake.system.expire_snapshots(snapshot_ids => ARRAY[$sPin2], dry_run => false)")
+
+                assertThatThrownBy { queryRunner.execute(txSession2, "SELECT count(*) FROM test_schema.\"iso_expire\$files\"") }
+                        .hasMessageContaining("no longer exists")
+            }
+            finally {
+                txManager.asyncAbort(txId2).get()
+            }
+
+            // Valid time travel to surviving snapshots remains intact (both standalone and inside a valid transaction),
+            // while explicit time travel to an expired snapshot fails explicitly.
+            assertThat(computeActual("SELECT id, val FROM $table FOR VERSION AS OF $sKeep ORDER BY id")
+                    .materializedRows.map { it.fields })
+                    .containsExactly(listOf(1, "keep"))
+            inSerializableReadTransaction { validTxSession ->
+                assertThat(queryRunner.execute(validTxSession, "SELECT id, val FROM $table").materializedRows).isEmpty()
+                assertThat(queryRunner.execute(
+                        validTxSession,
+                        "SELECT id, val FROM $table FOR VERSION AS OF $sKeep ORDER BY id")
+                        .materializedRows.map { it.fields })
+                        .containsExactly(listOf(1, "keep"))
+            }
+            assertThatThrownBy { computeActual("SELECT id, val FROM $table FOR VERSION AS OF $sPin") }
+                    .hasMessageContaining("does not exist")
+            assertThat(computeActual("SELECT id, val FROM $table").materializedRows).isEmpty()
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
     private fun inSerializableReadTransaction(action: (Session) -> Unit) {
         val txManager = queryRunner.transactionManager
         val txId = txManager.beginTransaction(IsolationLevel.SERIALIZABLE, true, false)

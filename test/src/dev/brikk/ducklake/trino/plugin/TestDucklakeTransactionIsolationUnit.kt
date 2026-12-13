@@ -27,11 +27,19 @@ import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.READ_
 import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.READ_SNAPSHOT_TIMESTAMP
 import io.airlift.json.JsonCodec
 import io.airlift.slice.Slices.utf8Slice
+import io.trino.filesystem.TrinoFileSystemFactory
+import io.trino.filesystem.cache.NoopSplitAffinityProvider
+import io.trino.filesystem.memory.MemoryFileSystem
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorTableVersion
 import io.trino.spi.connector.ConnectorViewDefinition
+import io.trino.spi.connector.Constraint
+import io.trino.spi.connector.DynamicFilter
 import io.trino.spi.connector.PointerType
 import io.trino.spi.connector.SchemaTableName
 import io.trino.spi.connector.SchemaTablePrefix
@@ -337,6 +345,113 @@ class TestDucklakeTransactionIsolationUnit {
         transactions.commit(tx)
     }
 
+    @Test
+    fun expiredCachedSnapshotFailsMetadataSplitPlanningAndWorkerReadsWhilePreservingValidTimeTravel() {
+        val harness = VersionedCatalogHarness(initialSnapshotId = 10L)
+        val config = DucklakeConfig().setDataPath("memory:///")
+        val transactions = newTransactionManager(harness.catalog, config)
+        val session = testingDucklakeSession()
+
+        val tx = DucklakeTransactionHandle()
+        transactions.begin(tx)
+        val metadata = transactions.getMetadata(tx)
+        val boundHandle = metadata.getTableHandle(
+                session, SchemaTableName("main", "t1"), Optional.empty(), Optional.empty()) as DucklakeTableHandle
+        assertThat(boundHandle.snapshotId).isEqualTo(10L)
+
+        // Advance head to 11 and expire snapshot 10 (simulating truncate + expire_snapshots mid-transaction).
+        harness.advanceHeadTo(11L)
+        harness.expireSnapshot(10L)
+
+        fun assertExpiredConflict(action: () -> Unit) {
+            assertThatThrownBy(action)
+                    .isInstanceOf(TrinoException::class.java)
+                    .satisfies({ error ->
+                        val trinoError = error as TrinoException
+                        assertThat(trinoError.errorCode).isEqualTo(TRANSACTION_CONFLICT.toErrorCode())
+                        assertThat(trinoError.message).contains("10")
+                    })
+        }
+
+        // Cached pinned snapshot lookups in metadata fail explicitly rather than using expired snapshot 10.
+        assertExpiredConflict { metadata.getTableHandle(session, SchemaTableName("main", "t1"), Optional.empty(), Optional.empty()) }
+        assertExpiredConflict { metadata.listTables(session, Optional.of("main")) }
+        assertExpiredConflict { metadata.listSchemaNames(session) }
+        assertExpiredConflict { metadata.getView(session, SchemaTableName("main", "v")) }
+
+        // Already-bound handles fail explicitly in metadata consumers and split planning.
+        assertExpiredConflict { metadata.getTableMetadata(session, boundHandle) }
+        assertExpiredConflict { metadata.getColumnHandles(session, boundHandle) }
+        assertExpiredConflict { metadata.getTableStatistics(session, boundHandle) }
+
+        val splitManager = DucklakeSplitManager(
+                harness.catalog, config, DucklakePathResolver(harness.catalog, config), NoopSplitAffinityProvider())
+        assertExpiredConflict {
+            splitManager.getSplits(tx, session, boundHandle, mutableSetOf(), Constraint.alwaysTrue())
+        }
+        val metaHandle = DucklakeMetadataTableHandle(
+                "main", "t1\$files", "t1", 1L, 10L, DucklakeMetadataTableType.FILES)
+        assertExpiredConflict {
+            splitManager.getSplits(tx, session, metaHandle, mutableSetOf(), Constraint.alwaysTrue())
+        }
+        val idColumn = DucklakeColumnHandle(1L, "id", BIGINT, true)
+        val changeFeedHandle = ChangeFeedTableHandle(
+                ChangeFeedType.INSERTIONS, "main", "t1", 1L, 10L, 11L, listOf(idColumn))
+        assertExpiredConflict {
+            splitManager.getSplits(tx, session, changeFeedHandle, mutableSetOf(), Constraint.alwaysTrue())
+        }
+
+        // Worker-side catalog page sources fail explicitly when their split snapshot expired.
+        val pageSourceProvider = DucklakePageSourceProvider(
+                TrinoFileSystemFactory { MemoryFileSystem() },
+                FileFormatDataSourceStats(),
+                ParquetReaderConfig().toParquetReaderOptions(),
+                harness.catalog,
+                config,
+                typeConverter)
+        for (type in DucklakeMetadataTableType.entries) {
+            val split = DucklakeMetadataSplit(1L, 10L, type)
+            val col = DucklakeMetadataTables.toColumnHandles(DucklakeMetadataTables.getMetadataColumns(type)).values.first()
+            assertExpiredConflict {
+                pageSourceProvider.createPageSource(tx, session, split, metaHandle, Optional.empty(), listOf(col), DynamicFilter.EMPTY)
+            }
+        }
+        assertExpiredConflict {
+            pageSourceProvider.createPageSource(
+                    tx, session, DucklakeInlinedSplit(1L, 1L, 10L), boundHandle, Optional.empty(), listOf(idColumn), DynamicFilter.EMPTY)
+        }
+        assertExpiredConflict {
+            pageSourceProvider.createPageSource(
+                    tx, session, ChangeFeedSplit(1L), changeFeedHandle, Optional.empty(),
+                    changeFeedHandle.outputColumns(), DynamicFilter.EMPTY)
+        }
+
+        // Explicit time travel to surviving snapshot 11 still succeeds within the same transaction.
+        val validOverride = metadata.getTableHandle(
+                session,
+                SchemaTableName("main", "t1"),
+                Optional.of(ConnectorTableVersion(PointerType.TARGET_ID, BIGINT, 11L)),
+                Optional.empty()) as DucklakeTableHandle
+        assertThat(validOverride.snapshotId).isEqualTo(11L)
+        assertThat(validOverride.snapshotPinned).isTrue()
+        transactions.commit(tx)
+
+        // Cached session-timestamp and catalog-timestamp pins also fail explicitly if their snapshot expires.
+        val futureTs = Instant.parse("2099-01-01T00:00:00Z")
+        val tsHarness = VersionedCatalogHarness(initialSnapshotId = 10L)
+        val tsTransactions = newTransactionManager(tsHarness.catalog, DucklakeConfig().setDefaultSnapshotTimestamp(futureTs.toString()))
+        val tsTx = DucklakeTransactionHandle()
+        tsTransactions.begin(tsTx)
+        val tsMeta = tsTransactions.getMetadata(tsTx)
+        assertThat((tsMeta.getTableHandle(
+                session, SchemaTableName("main", "t1"), Optional.empty(), Optional.empty()) as DucklakeTableHandle).snapshotId)
+                .isEqualTo(10L)
+        tsHarness.advanceHeadTo(11L)
+        tsHarness.expireSnapshot(10L)
+        assertExpiredConflict { tsMeta.getTableHandle(session, SchemaTableName("main", "t1"), Optional.empty(), Optional.empty()) }
+        tsTransactions.commit(tsTx)
+    }
+
     private fun newTransactionManager(catalog: DucklakeCatalog, config: DucklakeConfig): DucklakeTransactionManager =
             DucklakeTransactionManager(DucklakeMetadataFactory(
                     catalog,
@@ -352,6 +467,7 @@ class TestDucklakeTransactionIsolationUnit {
         val currentSnapshotCalls = AtomicInteger(0)
         val createdSchemas = mutableListOf<String>()
         private val head = AtomicLong(initialSnapshotId)
+        private val expiredSnapshots = mutableSetOf<Long>()
 
         private val mainSchema = DucklakeSchema(1L, UUID(0, 1), 10L, null, "main", "main/", true)
         private val laterSchema = DucklakeSchema(2L, UUID(0, 2), 11L, null, "s2", "s2/", true)
@@ -393,11 +509,19 @@ class TestDucklakeTransactionIsolationUnit {
             head.set(newHead)
         }
 
+        fun expireSnapshot(snapshotId: Long) {
+            expiredSnapshots += snapshotId
+        }
+
         private fun snapshotsUpToHead(): List<DucklakeSnapshot> =
-                (10L..head.get()).map { id -> DucklakeSnapshot(id, snapshotTime(id), id, 100L, 100L) }
+                (10L..head.get())
+                        .filterNot { it in expiredSnapshots }
+                        .map { id -> DucklakeSnapshot(id, snapshotTime(id), id, 100L, 100L) }
 
         private fun changesUpToHead(): List<DucklakeSnapshotChange> =
-                (10L..head.get()).map { id -> DucklakeSnapshotChange(id, "change_$id", "tester", "msg_$id", null) }
+                (10L..head.get())
+                        .filterNot { it in expiredSnapshots }
+                        .map { id -> DucklakeSnapshotChange(id, "change_$id", "tester", "msg_$id", null) }
 
         val catalog: DucklakeCatalog = Proxy.newProxyInstance(
                 DucklakeCatalog::class.java.classLoader,
@@ -472,12 +596,24 @@ class TestDucklakeTransactionIsolationUnit {
                 "getAllColumnsWithParentage" -> listOf(idCol)
                 "getDataFiles" -> {
                     val snap = args[1] as Long
-                    val base = DucklakeDataFile(100L, 1L, 10L, null, 0L, "f10.parquet", true, "parquet",
-                            1L, 128L, 0L, 0L, null, null, null, null, null, null)
-                    val later = DucklakeDataFile(101L, 1L, 11L, null, 0L, "f11.parquet", true, "parquet",
-                            1L, 128L, 0L, 1L, null, null, null, null, null, null)
-                    if (snap >= 11L) listOf(base, later) else listOf(base)
+                    if (snap in expiredSnapshots) {
+                        emptyList<DucklakeDataFile>()
+                    } else {
+                        val base = DucklakeDataFile(100L, 1L, 10L, null, 0L, "f10.parquet", true, "parquet",
+                                1L, 128L, 0L, 0L, null, null, null, null, null, null)
+                        val later = DucklakeDataFile(101L, 1L, 11L, null, 0L, "f11.parquet", true, "parquet",
+                                1L, 128L, 0L, 1L, null, null, null, null, null, null)
+                        if (snap >= 11L) listOf(base, later) else listOf(base)
+                    }
                 }
+                "getInlinedDataInfos" -> emptyList<Any>()
+                "getTableColumns" -> listOf(idCol)
+                "getColumnComments" -> emptyMap<Long, String>()
+                "getTableComment" -> null
+                "hasInlinedDeletes" -> false
+                "getLiveRowCount" -> 0L
+                "getDataPath" -> "memory:///"
+                "getSpecVersion" -> "1.0"
                 "isEncrypted" -> false
                 "getTableDataFileFormat" -> "parquet"
                 "createSchema" -> {

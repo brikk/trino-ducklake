@@ -75,6 +75,7 @@ class DucklakeSplitManager @Inject constructor(
         specialSplitSource(table)?.let { return@queryReadSession it }
 
         val tableHandle: DucklakeTableHandle = table as DucklakeTableHandle
+        DucklakeSnapshotResolver.requireActiveSnapshot(catalog, tableHandle.snapshotId)
 
         log.debug("Getting splits for table %s at snapshot %d", tableHandle.tableName, tableHandle.snapshotId)
 
@@ -211,11 +212,20 @@ class DucklakeSplitManager @Inject constructor(
      * change-feed PTF scan. Null for ordinary tables.
      */
     private fun specialSplitSource(table: ConnectorTableHandle): ConnectorSplitSource? = when (table) {
-        is DucklakeMetadataTableHandle -> FixedSplitSource(listOf(DucklakeMetadataSplit(
-                table.baseTableId,
-                table.snapshotId,
-                table.metadataTableType)))
-        is ChangeFeedTableHandle -> FixedSplitSource(listOf(ChangeFeedSplit(table.tableId)))
+        is DucklakeMetadataTableHandle -> {
+            DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.snapshotId)
+            FixedSplitSource(listOf(DucklakeMetadataSplit(
+                    table.baseTableId,
+                    table.snapshotId,
+                    table.metadataTableType)))
+        }
+        is ChangeFeedTableHandle -> {
+            DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.startSnapshot)
+            if (table.endSnapshot != table.startSnapshot) {
+                DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.endSnapshot)
+            }
+            FixedSplitSource(listOf(ChangeFeedSplit(table.tableId)))
+        }
         else -> null
     }
 

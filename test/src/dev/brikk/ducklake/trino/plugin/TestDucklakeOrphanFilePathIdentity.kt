@@ -24,6 +24,8 @@ import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.local.LocalFileSystemFactory
 import io.trino.filesystem.manager.FileSystemConfig
+import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
+import io.trino.spi.TrinoException
 import io.trino.spi.security.ConnectorIdentity
 import io.trino.testing.connector.TestingConnectorSession.SESSION
 import org.assertj.core.api.Assertions.assertThat
@@ -211,15 +213,76 @@ class TestDucklakeOrphanFilePathIdentity {
         }
         procedure(manyOrphans).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false)
         assertThat(deleted).hasSize(DucklakeRemoveOrphanFilesProcedure.MAX_ORPHANS_PER_CALL)
-        assertThat(consumed).isEqualTo(DucklakeRemoveOrphanFilesProcedure.MAX_ORPHANS_PER_CALL)
+        // Full bounded enumeration continues past the deletion cap so late invalid entries or budget
+        // exhaustion cannot be hidden behind an early break.
+        assertThat(consumed).isEqualTo(listed)
+    }
+
+    @Test
+    fun budgetExhaustionAtOrphanCapRejectsBeforeApplyingCap() {
+        val aged = Instant.now().minus(8, ChronoUnit.DAYS)
+        val listed = DucklakeRemoveOrphanFilesProcedure.MAX_ORPHANS_PER_CALL + 1
+        var consumed = 0
+        val deleted = mutableListOf<Location>()
+        val manyOrphans = object : TrinoFileSystem by fileSystem {
+            override fun listFiles(location: Location): FileIterator = object : FileIterator {
+                override fun hasNext(): Boolean = consumed < listed
+                override fun next(): FileEntry =
+                        FileEntry(tableLocation.appendPath("ducklake-orphan-${consumed++}.parquet"), 3L, aged, Optional.empty())
+            }
+
+            override fun deleteFiles(locations: Collection<Location>) {
+                deleted += locations
+            }
+        }
+        config.setCleanupMaxReferenceFiles(DucklakeRemoveOrphanFilesProcedure.MAX_ORPHANS_PER_CALL.toLong())
+        assertThatThrownBy { procedure(manyOrphans).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false) }
+                .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
+                    assertThat(failure.errorCode).isEqualTo(GENERIC_USER_ERROR.toErrorCode())
+                    assertThat(failure.message).contains("max-reference-files=", "no files were deleted")
+                }
+        assertThat(deleted).isEmpty()
+    }
+
+    @Test
+    fun invalidListingAfterOrphanCapAbortsBeforeDeletion() {
+        val aged = Instant.now().minus(8, ChronoUnit.DAYS)
+        val total = DucklakeRemoveOrphanFilesProcedure.MAX_ORPHANS_PER_CALL + 1
+        var consumed = 0
+        val invalidAfterCap = object : TrinoFileSystem by fileSystem {
+            override fun listFiles(location: Location): FileIterator = object : FileIterator {
+                override fun hasNext(): Boolean = consumed < total
+                override fun next(): FileEntry {
+                    val idx = consumed++
+                    return if (idx < DucklakeRemoveOrphanFilesProcedure.MAX_ORPHANS_PER_CALL) {
+                        FileEntry(tableLocation.appendPath("ducklake-orphan-$idx.parquet"), 3L, aged, Optional.empty())
+                    }
+                    else {
+                        FileEntry(Location.of("file:///warehouse/../ducklake-ambiguous.parquet"), 1L, aged, Optional.empty())
+                    }
+                }
+            }
+
+            override fun deleteFiles(locations: Collection<Location>) {
+                throw AssertionError("No deletion may occur when an entry past the deletion cap is invalid")
+            }
+        }
+        assertThatThrownBy { procedure(invalidAfterCap).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false) }
+                .hasMessageContaining("noncanonical local/Hadoop paths")
     }
 
     private fun procedure(delegate: TrinoFileSystem): DucklakeRemoveOrphanFilesProcedure {
         val factory = object : DucklakeFileSystemFactory {
             override fun create(identity: ConnectorIdentity): TrinoFileSystem = delegate
         }
-        return DucklakeRemoveOrphanFilesProcedure(catalog, factory, config,
-                DucklakeFilePathIdentity(FileSystemConfig().setLocalEnabled(true)))
+        val fsConfig = FileSystemConfig().setLocalEnabled(true)
+        return DucklakeRemoveOrphanFilesProcedure(
+                catalog,
+                factory,
+                config,
+                DucklakeFilePathIdentity(fsConfig),
+                fsConfig,
+                DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(allowCustomLocalIterator = true))
     }
 
     private fun plantOrphan(relative: String): Path {

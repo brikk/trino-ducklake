@@ -43,8 +43,11 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
 `remove_orphan_files` now pages retained data/delete references and scheduled-deletion queue
 references inside a single pinned `readSession` under `ducklake.cleanup.batch-size` and
 `ducklake.cleanup.max-reference-files` (bounding aggregate catalog references plus filesystem
-entries and resolved path sizes before any deletion), leaving only `flush_inlined_data` without
-paged streaming.
+entries and resolved path sizes before any deletion, streaming standard native-local roots lazily
+rather than calling Trino 483/484's eager `LocalFileIterator`, rechecking catalog head before live
+deletion, and checking thread interruption/shutdown), leaving only `flush_inlined_data` without
+paged streaming. Residual limits: no cross-engine physical lease across the post-recheck deletion
+window, and Trino 483/484 `CallTask` does not propagate `KILL QUERY` into running procedures.
 
 - **Shortcut:** `flush_inlined_data` loads each inlined schema version with
   `getInlinedChangesBetween`, after refusing (`GENERIC_USER_ERROR`, nothing written) a table whose

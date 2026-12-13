@@ -24,6 +24,7 @@ import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import io.airlift.configuration.ConfigBinder.configBinder
 import io.airlift.json.JsonCodecBinder.jsonCodecBinder
 import io.trino.filesystem.cache.SplitAffinityProvider
+import io.trino.filesystem.local.LocalFileSystemConfig
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorPageSinkProvider
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorPageSourceProviderFactory
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorSplitManager
@@ -59,6 +60,8 @@ class DucklakeModule(catalogConfig: Map<String, String>) : Module {
 
         binder.bind(DucklakePathResolver::class.java).`in`(Scopes.SINGLETON)
         binder.bind(DucklakeFilePathIdentity::class.java).`in`(Scopes.SINGLETON)
+        // Exposed only when FileSystemModule binds LocalFileSystemConfig (fs.local.enabled=true).
+        newOptionalBinder(binder, LocalFileSystemConfig::class.java)
 
         // Always-on split affinity. FileSystemModule's setDefault() binds Noop; when
         // fs.cache.enabled=true the Alluxio module's setBinding() supersedes both. We

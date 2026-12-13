@@ -37,9 +37,16 @@ records invariants, not a second copy of every argument.
 ## Important boundaries
 
 - The connector reads/writes Parquet data files; Puffin is supported for deletion vectors.
-- `remove_orphan_files` must not delete arbitrary foreign files placed under a data path.
-- Concurrent cleaners/importers across independent engines have no universal lock. Ambiguous path
-  identity fails closed; simultaneous import/cleanup remains an accepted limitation.
+- `remove_orphan_files` must not delete arbitrary foreign files placed under a data path;
+  `.lance` dataset detection inspects path ancestor segments only (never URI authority/bucket).
+- `remove_orphan_files` rechecks the catalog head snapshot after enumeration and aborts live
+  deletion if the head advanced (closing the stale-snapshot window for committed imports during
+  listing), and checks thread interruption / connector shutdown before effects. Trino 483/484
+  `CallTask` does not deliver query-level `KILL QUERY` to a running procedure.
+- Concurrent cleaners/importers across independent engines have no universal physical lease.
+  Ambiguous path identity fails closed; commits landing after the head recheck and before
+  deletion completes remain an accepted residual race, so concurrent aged-file imports must be
+  excluded operationally.
 - A future sub-file split or row-group-pruning path must preserve authoritative physical row
   positions before enabling mutation scans.
 - Procedure result tables are not implemented; current calls log counts. The 483 SPI uses

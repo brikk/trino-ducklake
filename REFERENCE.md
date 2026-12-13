@@ -294,12 +294,22 @@ outcomes rather than returning structured result tables.
 - Cleanup selects at most one configured batch. Repeat calls for more work. Owner
   reference pages are budgeted; exceeding a bound fails before deletion/cancellation.
 - Orphan removal targets old, unreferenced DuckLake-managed residue, not arbitrary
-  foreign files. Within one pinned read session it pages retained data/delete references
-  and all scheduled-deletion queue entries (including young and undated rows) under
-  `ducklake.cleanup.batch-size`, and bounds aggregate catalog-reference and filesystem
-  traversal (`ducklake.cleanup.max-reference-files`) plus resolved path sizes before any
-  deletion; exceeding a bound or hitting malformed/ambiguous ownership aborts with zero
-  deletions. Empty directories remain. Do not use it as a generic directory cleaner.
+  foreign files (`.lance` dataset detection checks path ancestor segments only, never
+  URI bucket/authority). Within one pinned read session it captures the head snapshot
+  and pages retained data/delete references plus all scheduled-deletion queue entries
+  (including young and undated rows) under `ducklake.cleanup.batch-size`, then bounds
+  aggregate catalog-reference and filesystem traversal (`ducklake.cleanup.max-reference-files`)
+  plus resolved path sizes before any deletion. Standard native-local roots stream
+  lazily under Trino's local-root mapping (ignoring symlinks) instead of using Trino's
+  eager `LocalFileIterator`; non-standard local wrappers fail closed. Enumeration
+  continues through bounds past the 10,000-file deletion cap so budget exhaustion or
+  late invalid entries abort with zero deletions. Before live deletion, a fresh head
+  snapshot check aborts on concurrent catalog commits (`TRANSACTION_CONFLICT`); this
+  is not a cross-engine physical lease, so concurrent aged-file imports (`add_files`)
+  must still be excluded operationally. Cancellation checks honor thread interruption
+  and connector shutdown before effects, though Trino 483/484 `CallTask` does not
+  deliver `KILL QUERY` to a running procedure. Empty directories remain. Do not use it
+  as a generic directory cleaner.
 - Dry runs perform safety checks without mutation. Ambiguous/noncanonical path
   identities fail closed; mixed Hadoop/native namespaces are not silently normalized.
 - Retention is a grace period, not a reader lease or cross-engine import/cleanup lock.

@@ -31,6 +31,8 @@ import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.security.AccessDeniedException
 import io.trino.spi.security.ConnectorIdentity
 import io.trino.spi.type.DecimalType.createDecimalType
+import io.trino.spi.type.DoubleType.DOUBLE
+import io.trino.spi.type.RealType.REAL
 import io.trino.testing.connector.TestingConnectorSession.SESSION
 import org.apache.parquet.format.KeyValue
 import org.apache.parquet.format.Util
@@ -50,7 +52,7 @@ import java.sql.DriverManager
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
-internal class TestDucklakeDecimalStatsGuard {
+internal class TestDucklakeCatalogStatsGuard {
     @Test
     fun largeFileReadsFooterOnlyNeverWholeFileStream(@TempDir tempDir: Path) {
         val parquetFile = writeDuckdbParquet(
@@ -315,12 +317,12 @@ internal class TestDucklakeDecimalStatsGuard {
         // BoundedFooterParquetDataSource must throw EOFException directly before any slicing.
         val rawFs = LocalFileSystemFactory(Path.of("/")).create(SESSION)
         for (path in listOf(truncated3, truncated20, emptyFile)) {
-            DucklakeDecimalStatsGuard.BoundedFooterParquetDataSource(
+            DucklakeCatalogStatsGuard.BoundedFooterParquetDataSource(
                     ParquetDataSourceId(path.toString()),
                     rawFs.newInputFile(DucklakeReadSupport.toLocation(path.toString())).newInput(),
                     1000L,
                     FOUR_MIB,
-                    DucklakeDecimalStatsGuard.SharedBudget(64, SIXTEEN_MIB),
+                    DucklakeCatalogStatsGuard.SharedBudget(64, SIXTEEN_MIB),
                     FileFormatDataSourceStats()).use { source ->
                 assertThatThrownBy { source.readTail(108) }
                         .isInstanceOf(EOFException::class.java)
@@ -339,13 +341,13 @@ internal class TestDucklakeDecimalStatsGuard {
 
     @Test
     fun cacheEnabledPolicyAndCacheFileSystemSkipGuardIoAndRetainWhileUncachedPrunes(@TempDir tempDir: Path) {
-        assertThat(DucklakeDecimalStatsGuardPolicy.fromCatalogConfig(mapOf("fs.cache.enabled" to "true"))
+        assertThat(DucklakeCatalogStatsGuardPolicy.fromCatalogConfig(mapOf("fs.cache.enabled" to "true"))
                 .footerInspectionEnabled).isFalse()
-        assertThat(DucklakeDecimalStatsGuardPolicy.fromCatalogConfig(mapOf("fs.cache.enabled" to " TRUE "))
+        assertThat(DucklakeCatalogStatsGuardPolicy.fromCatalogConfig(mapOf("fs.cache.enabled" to " TRUE "))
                 .footerInspectionEnabled).isFalse()
-        assertThat(DucklakeDecimalStatsGuardPolicy.fromCatalogConfig(mapOf("fs.cache.enabled" to "false"))
+        assertThat(DucklakeCatalogStatsGuardPolicy.fromCatalogConfig(mapOf("fs.cache.enabled" to "false"))
                 .footerInspectionEnabled).isTrue()
-        assertThat(DucklakeDecimalStatsGuardPolicy.fromCatalogConfig(emptyMap())
+        assertThat(DucklakeCatalogStatsGuardPolicy.fromCatalogConfig(emptyMap())
                 .footerInspectionEnabled).isTrue()
 
         val parquetFile = writeDuckdbParquet(
@@ -435,8 +437,8 @@ internal class TestDucklakeDecimalStatsGuard {
 
         val fs1 = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
         val guard1 = newGuard(fs1)
-        val budget1a = transactionManager.decimalStatsGuardBudget(tx1, "query_1", 64, SIXTEEN_MIB)
-        val budget1b = transactionManager.decimalStatsGuardBudget(tx1, "query_1", 64, SIXTEEN_MIB)
+        val budget1a = transactionManager.catalogStatsGuardBudget(tx1, "query_1", 64, SIXTEEN_MIB)
+        val budget1b = transactionManager.catalogStatsGuardBudget(tx1, "query_1", 64, SIXTEEN_MIB)
         assertThat(budget1a).isSameAs(budget1b)
 
         val scan1Session = guard1.newSession(SESSION, tempDir.toString(), listOf(column), nameMaps, budget1a)
@@ -456,7 +458,7 @@ internal class TestDucklakeDecimalStatsGuard {
         val tx2 = DucklakeTransactionHandle()
         transactionManager.begin(tx2)
         val fs2 = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
-        val budget2 = transactionManager.decimalStatsGuardBudget(tx2, "query_2", 64, SIXTEEN_MIB)
+        val budget2 = transactionManager.catalogStatsGuardBudget(tx2, "query_2", 64, SIXTEEN_MIB)
         val freshSession = newGuard(fs2).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps, budget2)
         assertThat(scan2Files.map { freshSession.canSafelyExclude(it, column, predicate) })
                 .containsExactly(true, true, true)
@@ -465,6 +467,117 @@ internal class TestDucklakeDecimalStatsGuard {
         transactionManager.rollback(tx2)
         assertThat(transactionManager.activeTransactionCount()).isZero()
     }
+
+    @Test
+    fun nativeFloatLeafResolutionByFieldIdEraNameAndAmbiguousFallback(@TempDir tempDir: Path) {
+        val finiteDouble = writeDuckdbParquet(
+                tempDir.resolve("native_finite_double.parquet"),
+                "SELECT 10.0::DOUBLE AS old_v UNION ALL SELECT 20.0::DOUBLE")
+        val negInfDouble = writeDuckdbParquet(
+                tempDir.resolve("native_neg_inf_double.parquet"),
+                "SELECT '-Infinity'::DOUBLE AS old_v UNION ALL SELECT (-2.0)::DOUBLE")
+        val fieldIdFinite = tempDir.resolve("native_field_id_finite.parquet")
+        rewriteFooter(finiteDouble, fieldIdFinite) { meta ->
+            meta.schema[1].setField_id(42)
+        }
+        val fieldIdNegInf = tempDir.resolve("native_field_id_neg_inf.parquet")
+        rewriteFooter(negInfDouble, fieldIdNegInf) { meta ->
+            meta.schema[1].setField_id(42)
+        }
+        val wrongFieldId = tempDir.resolve("native_wrong_field_id.parquet")
+        rewriteFooter(finiteDouble, wrongFieldId) { meta ->
+            meta.schema[1].setField_id(99)
+        }
+        val twoCols = writeDuckdbParquet(
+                tempDir.resolve("native_two_cols.parquet"),
+                "SELECT 10.0::DOUBLE AS v, 20.0::DOUBLE AS w")
+        val ambiguousNames = tempDir.resolve("native_ambiguous.parquet")
+        rewriteFooter(twoCols, ambiguousNames) { meta ->
+            meta.schema[2].setName("V")
+        }
+        val finiteReal = writeDuckdbParquet(
+                tempDir.resolve("native_finite_real.parquet"),
+                "SELECT 10.0::FLOAT AS v UNION ALL SELECT 20.0::FLOAT")
+        val negInfReal = writeDuckdbParquet(
+                tempDir.resolve("native_neg_inf_real.parquet"),
+                "SELECT '-Infinity'::FLOAT AS v UNION ALL SELECT (-2.0)::FLOAT")
+
+        val fs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val renamedDoubleCol = DucklakeColumnHandle(42L, "new_v", DOUBLE, true)
+        val predBelowNeg3 = ColumnRangePredicate(42L, null, "-3.0")
+        val eraColumns = listOf(
+                dev.brikk.ducklake.catalog.DucklakeColumn(42L, 1L, null, 1L, 0L, "old_v", "float64", true, null, null))
+
+        // 1. Native files with authoritative Parquet field IDs: finite disjoint prunes, -Infinity retains,
+        //    mismatched/absent field ID retains conservatively (no name fallback when field IDs exist).
+        val idSession = newGuard(fs).newSession(
+                SESSION, tempDir.toString(), listOf(renamedDoubleCol), emptyMap(), eraColumnsProvider = { emptyList() })
+        assertThat(idSession.canSafelyExclude(nativeDataFile(1L, fieldIdFinite), renamedDoubleCol, predBelowNeg3)).isTrue()
+        assertThat(idSession.canSafelyExclude(nativeDataFile(2L, fieldIdNegInf), renamedDoubleCol, predBelowNeg3)).isFalse()
+        assertThat(idSession.canSafelyExclude(nativeDataFile(3L, wrongFieldId), renamedDoubleCol, predBelowNeg3)).isFalse()
+
+        // 2. Legacy ID-less native files: era column name resolves rename; missing era column retains;
+        //    ambiguous case-insensitive duplicate names retain conservatively.
+        val eraSession = newGuard(fs).newSession(
+                SESSION, tempDir.toString(), listOf(renamedDoubleCol), emptyMap(), eraColumnsProvider = { eraColumns })
+        assertThat(eraSession.canSafelyExclude(nativeDataFile(4L, finiteDouble), renamedDoubleCol, predBelowNeg3)).isTrue()
+        assertThat(eraSession.canSafelyExclude(nativeDataFile(5L, negInfDouble), renamedDoubleCol, predBelowNeg3)).isFalse()
+
+        val absentEraSession = newGuard(fs).newSession(
+                SESSION,
+                tempDir.toString(),
+                listOf(renamedDoubleCol),
+                emptyMap(),
+                eraColumnsProvider = {
+                    listOf(dev.brikk.ducklake.catalog.DucklakeColumn(99L, 1L, null, 1L, 0L, "old_v", "float64", true, null, null))
+                })
+        assertThat(absentEraSession.canSafelyExclude(nativeDataFile(6L, finiteDouble), renamedDoubleCol, predBelowNeg3)).isFalse()
+
+        val vCol = DucklakeColumnHandle(1L, "v", DOUBLE, true)
+        val ambigSession = newGuard(fs).newSession(SESSION, tempDir.toString(), listOf(vCol), emptyMap())
+        assertThat(ambigSession.canSafelyExclude(nativeDataFile(7L, ambiguousNames, beginSnapshot = 0L), vCol, ColumnRangePredicate(1L, null, "-3.0")))
+                .isFalse()
+
+        // 3. Native REAL files: finite disjoint prunes, -Infinity retains.
+        val realCol = DucklakeColumnHandle(1L, "v", REAL, true)
+        val realSession = newGuard(fs).newSession(SESSION, tempDir.toString(), listOf(realCol), emptyMap())
+        assertThat(realSession.canSafelyExclude(nativeDataFile(8L, finiteReal, beginSnapshot = 0L), realCol, ColumnRangePredicate(1L, null, "-3.0")))
+                .isTrue()
+        assertThat(realSession.canSafelyExclude(nativeDataFile(9L, negInfReal, beginSnapshot = 0L), realCol, ColumnRangePredicate(1L, null, "-3.0")))
+                .isFalse()
+
+        // 4. Cache-enabled policy skips guard I/O and retains native float files too.
+        val cachedFs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val cachedSession = newGuard(cachedFs, footerInspectionEnabled = false)
+                .newSession(SESSION, tempDir.toString(), listOf(renamedDoubleCol), emptyMap())
+        assertThat(cachedSession.canSafelyExclude(nativeDataFile(10L, fieldIdFinite), renamedDoubleCol, predBelowNeg3))
+                .isFalse()
+        assertThat(cachedFs.createCalls.get()).isZero()
+        assertThat(cachedFs.totalBytesRead.get()).isZero()
+    }
+
+    private fun nativeDataFile(id: Long, path: Path, beginSnapshot: Long = 1L): DucklakeDataFile =
+        DucklakeDataFile(
+                id,
+                1L,
+                beginSnapshot,
+                null,
+                id,
+                path.toAbsolutePath().toString(),
+                false,
+                "parquet",
+                2L,
+                Files.size(path),
+                footerLength(path),
+                0L,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null)
 
     private fun stubCatalog(): DucklakeCatalog =
         java.lang.reflect.Proxy.newProxyInstance(
@@ -481,9 +594,9 @@ internal class TestDucklakeDecimalStatsGuard {
 
     private fun newGuard(
             fsFactory: DucklakeFileSystemFactory,
-            footerInspectionEnabled: Boolean = true): DucklakeDecimalStatsGuard {
+            footerInspectionEnabled: Boolean = true): DucklakeCatalogStatsGuard {
         val config = DucklakeConfig().setDataPath("/tmp")
-        return DucklakeDecimalStatsGuard(
+        return DucklakeCatalogStatsGuard(
                 fsFactory,
                 DucklakePathResolver(stubCatalog(), config),
                 ParquetReaderConfig().toParquetReaderOptions(),

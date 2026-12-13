@@ -44,7 +44,6 @@ import io.trino.spi.connector.FixedSplitSource
 import io.trino.spi.predicate.Domain
 import io.trino.spi.predicate.Range
 import io.trino.spi.predicate.TupleDomain
-import io.trino.spi.type.DecimalType
 import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
 import io.trino.spi.type.Type
@@ -64,7 +63,7 @@ class DucklakeSplitManager private constructor(
         private val pathResolver: DucklakePathResolver,
         private val splitAffinityProvider: SplitAffinityProvider,
         private val transactionManager: DucklakeTransactionManager?,
-        private val decimalStatsGuard: DucklakeDecimalStatsGuard) : ConnectorSplitManager {
+        private val catalogStatsGuard: DucklakeCatalogStatsGuard) : ConnectorSplitManager {
     private val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding = config.getTemporalPartitionEncoding()
     private val temporalPartitionEncodingReadLeniency: Boolean = config.isTemporalPartitionEncodingReadLeniency()
     private val readWorkLimits = DucklakeReadWorkLimits(config)
@@ -80,41 +79,27 @@ class DucklakeSplitManager private constructor(
             fileSystemFactory: DucklakeFileSystemFactory,
             parquetReaderConfig: ParquetReaderConfig,
             fileFormatDataSourceStats: FileFormatDataSourceStats,
-            decimalStatsGuardPolicy: DucklakeDecimalStatsGuardPolicy) : this(
-            catalog,
-            config,
-            pathResolver,
-            splitAffinityProvider,
-            transactionManager,
-            DucklakeDecimalStatsGuard(
-                    fileSystemFactory,
-                    pathResolver,
-                    parquetReaderConfig.toParquetReaderOptions(),
-                    fileFormatDataSourceStats,
-                    footerInspectionEnabled = decimalStatsGuardPolicy.footerInspectionEnabled))
+            catalogStatsGuardPolicy: DucklakeCatalogStatsGuardPolicy) : this(
+            catalog, config, pathResolver, splitAffinityProvider,
+            fileSystemFactory, parquetReaderConfig, fileFormatDataSourceStats,
+            transactionManager = transactionManager,
+            footerInspectionEnabled = catalogStatsGuardPolicy.footerInspectionEnabled)
 
     internal constructor(
             catalog: DucklakeCatalog,
             config: DucklakeConfig,
             pathResolver: DucklakePathResolver,
             splitAffinityProvider: SplitAffinityProvider,
-            fileSystemFactory: DucklakeFileSystemFactory,
+            fileSystemFactory: DucklakeFileSystemFactory?,
             parquetReaderConfig: ParquetReaderConfig,
             fileFormatDataSourceStats: FileFormatDataSourceStats,
-            maxDecimalFooterInspections: Int = DucklakeDecimalStatsGuard.DEFAULT_MAX_INSPECTED_FILES,
+            maxStatsGuardFooterInspections: Int = DucklakeCatalogStatsGuard.DEFAULT_MAX_INSPECTED_FILES,
             transactionManager: DucklakeTransactionManager? = null,
             footerInspectionEnabled: Boolean = true) : this(
-            catalog,
-            config,
-            pathResolver,
-            splitAffinityProvider,
-            transactionManager,
-            DucklakeDecimalStatsGuard(
-                    fileSystemFactory,
-                    pathResolver,
-                    parquetReaderConfig.toParquetReaderOptions(),
-                    fileFormatDataSourceStats,
-                    maxInspectedFiles = maxDecimalFooterInspections,
+            catalog, config, pathResolver, splitAffinityProvider, transactionManager,
+            DucklakeCatalogStatsGuard(
+                    fileSystemFactory, pathResolver, parquetReaderConfig.toParquetReaderOptions(),
+                    fileFormatDataSourceStats, maxInspectedFiles = maxStatsGuardFooterInspections,
                     footerInspectionEnabled = footerInspectionEnabled))
 
     constructor(
@@ -122,16 +107,10 @@ class DucklakeSplitManager private constructor(
             config: DucklakeConfig,
             pathResolver: DucklakePathResolver,
             splitAffinityProvider: SplitAffinityProvider) : this(
-            catalog,
-            config,
-            pathResolver,
-            splitAffinityProvider,
-            transactionManager = null,
-            DucklakeDecimalStatsGuard(
-                    fileSystemFactory = null,
-                    pathResolver = pathResolver,
-                    parquetReaderOptions = ParquetReaderConfig().toParquetReaderOptions(),
-                    fileFormatDataSourceStats = FileFormatDataSourceStats()))
+            catalog, config, pathResolver, splitAffinityProvider,
+            fileSystemFactory = null,
+            parquetReaderConfig = ParquetReaderConfig(),
+            fileFormatDataSourceStats = FileFormatDataSourceStats())
 
     override fun getSplits(
             transaction: ConnectorTransactionHandle?,
@@ -364,12 +343,12 @@ class DucklakeSplitManager private constructor(
         val primaryFileById: Map<Long, DucklakeDataFile> = dataFiles.associateBy { it.dataFileId }
         val candidateFileIds: MutableSet<Long> = primaryFileById.keys.toMutableSet()
         var pruningApplied = false
-        var decimalGuardSession: DucklakeDecimalStatsGuard.Session? = null
+        var statsGuardSession: DucklakeCatalogStatsGuard.Session? = null
 
-        // Evaluate non-decimal predicates first to narrow candidateFileIds before any bounded
-        // footer check on imported decimal files.
-        val orderedCandidates = candidates.sortedBy { it.first.columnType is DecimalType }
-        val decimalColumns = orderedCandidates.map { it.first }.filter { it.columnType is DecimalType }
+        // Evaluate unguarded predicates first to narrow candidateFileIds before any bounded
+        // footer check on decimal or floating-point columns.
+        val orderedCandidates = candidates.sortedBy { DucklakeCatalogStatsGuard.requiresGuard(it.first) }
+        val guardedColumns = orderedCandidates.map { it.first }.filter { DucklakeCatalogStatsGuard.requiresGuard(it) }
 
         // Lazy, so each range is rendered just before its catalog query, as the loop reaches it.
         val ranges = orderedCandidates.asSequence().mapNotNull { (column, span) ->
@@ -381,15 +360,16 @@ class DucklakeSplitManager private constructor(
                     tableHandle.snapshotId,
                     range).toSet()
             pruningApplied = true
-            val guardSession = if (column.columnType is DecimalType) {
-                val missingIds = DucklakeDecimalStatsGuard.missingExcludedNameMapIds(
+            val guardSession = if (DucklakeCatalogStatsGuard.requiresGuard(column)) {
+                val missingIds = DucklakeCatalogStatsGuard.missingExcludedNameMapIds(
                         candidateFileIds, matchingFileIds, stored.beginSnapshot, primaryFileById, cachedNameMaps)
                 if (missingIds.isNotEmpty()) {
                     cachedNameMaps.putAll(fetchNameMaps(missingIds))
                 }
-                decimalGuardSession ?: decimalStatsGuard.newSessionForTransaction(
-                        transactionManager, transaction, session, tableDataPath, decimalColumns, cachedNameMaps)
-                        .also { decimalGuardSession = it }
+                statsGuardSession ?: catalogStatsGuard.newSessionForTransaction(
+                        transactionManager, transaction, session, tableDataPath, guardedColumns, cachedNameMaps) {
+                    catalog.getTableColumns(tableHandle.tableId, it)
+                }.also { statsGuardSession = it }
             }
             else {
                 null

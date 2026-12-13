@@ -551,6 +551,67 @@ internal class TestDucklakeStatsCorrectnessCrossEngine : AbstractDucklakeCrossEn
         }
     }
 
+    @Test
+    fun legacySeededFloatBoundsWithNegativeInfinityRetainMatchingRowAndPruneFiniteDisjointControl() {
+        val dir = outputDir("legacy_seeded_float_inf_bounds")
+        val importedMultiRgInf = writeMultiRowGroupParquet(
+                dir.resolve("imported_double_inf_multi_rg.parquet"),
+                "SELECT CASE WHEN i = 1 THEN '-Infinity'::DOUBLE WHEN i <= 2048 THEN (-2.0)::DOUBLE " +
+                        "WHEN i = 2049 THEN (-1.0)::DOUBLE ELSE (-0.5)::DOUBLE END AS v " +
+                        "FROM range(1, 4097) t(i) ORDER BY i",
+                rowGroupSize = 2048)
+        val importedFiniteControl = writeParquet(
+                dir.resolve("imported_double_finite_control.parquet"),
+                "SELECT 30.0::DOUBLE AS v UNION ALL SELECT 40.0::DOUBLE")
+        assertThat(readParquetFooter(importedMultiRgInf).row_groups).hasSize(2)
+
+        val doubleTableName = "legacy_seeded_double_inf"
+        val doubleTable = "test_schema.$doubleTableName"
+        val realTableName = "legacy_seeded_real_inf"
+        val realTable = "test_schema.$realTableName"
+        computeActual("CREATE TABLE $doubleTable (v DOUBLE)")
+        computeActual("CREATE TABLE $realTable (v REAL)")
+        try {
+            // Native (mapping_id IS NULL) -Infinity file + native finite disjoint control.
+            computeActual("INSERT INTO $doubleTable VALUES (-infinity()), (-2.0e0), (-1.0e0), (-0.5e0)")
+            val nativeInfPath = storedStats(doubleTableName, "v").keys.single()
+            computeActual("INSERT INTO $doubleTable VALUES (10.0e0), (20.0e0)")
+            // Imported (mapping_id IS NOT NULL) multi-RG -Infinity file + imported finite disjoint control.
+            addFiles(doubleTableName, importedMultiRgInf, importedFiniteControl)
+
+            // Seed legacy pre-RV-20a lexical-fallback bounds (min = -1.0, max = -0.5, contains_nan = false)
+            // on BOTH the native file and the imported multi-RG file.
+            seedColumnStatBounds(doubleTableName, "v", nativeInfPath, "-1.0", "-0.5")
+            seedColumnStatBounds(doubleTableName, "v", importedMultiRgInf.toString(), "-1.0", "-0.5")
+
+            val seededDouble = storedStats(doubleTableName, "v")
+            assertThat(seededDouble.getValue(nativeInfPath).minValue).isEqualTo("-1.0")
+            assertThat(seededDouble.getValue(importedMultiRgInf.toString()).minValue).isEqualTo("-1.0")
+
+            // Finite predicate v < -3.0 MUST retain BOTH -Infinity files (native + imported) and
+            // STILL prune BOTH finite disjoint controls (native [10,20] + imported [30,40]).
+            assertScan("SELECT count(*) FROM $doubleTable WHERE v < -3.0e0", rows = 2L, splits = 2L)
+            assertScan("SELECT count(*) FROM $doubleTable WHERE v = -2.0e0", rows = 2048L, splits = 2L)
+            assertScan("SELECT count(*) FROM $doubleTable WHERE v = 10.0e0", rows = 1L, splits = 1L)
+            assertScan("SELECT count(*) FROM $doubleTable WHERE v = 30.0e0", rows = 1L, splits = 1L)
+            assertScan("SELECT count(*) FROM $doubleTable WHERE v = 25.0e0", rows = 0L, splits = 0L)
+
+            // Same regression on native REAL table (mapping_id IS NULL).
+            computeActual("INSERT INTO $realTable VALUES (CAST(-infinity() AS REAL)), (REAL '-2.0'), (REAL '-1.0'), (REAL '-0.5')")
+            val nativeRealInfPath = storedStats(realTableName, "v").keys.single()
+            computeActual("INSERT INTO $realTable VALUES (REAL '10.0'), (REAL '20.0')")
+            seedColumnStatBounds(realTableName, "v", nativeRealInfPath, "-1.0", "-0.5")
+
+            assertScan("SELECT count(*) FROM $realTable WHERE v < REAL '-3.0'", rows = 1L, splits = 1L)
+            assertScan("SELECT count(*) FROM $realTable WHERE v = REAL '10.0'", rows = 1L, splits = 1L)
+            assertScan("SELECT count(*) FROM $realTable WHERE v = REAL '25.0'", rows = 0L, splits = 0L)
+        }
+        finally {
+            tryDropTable(doubleTable)
+            tryDropTable(realTable)
+        }
+    }
+
     private fun updateCatalogFileSizes(tableName: String, filePath: String, fileSize: Long, footerSize: Long) =
         updateIsolatedCatalogFileSizes(getIsolatedCatalog(), tableName, filePath, fileSize, footerSize)
 
@@ -790,8 +851,8 @@ private fun collectIsolatedSplitPaths(
                     DefaultDucklakeFileSystemFactory(LocalFileSystemFactory(Path.of("/"))),
                     ParquetReaderConfig(),
                     FileFormatDataSourceStats(),
-                    maxDecimalFooterInspections = maxDecimalFooterInspections
-                            ?: DucklakeDecimalStatsGuard.DEFAULT_MAX_INSPECTED_FILES,
+                    maxStatsGuardFooterInspections = maxDecimalFooterInspections
+                            ?: DucklakeCatalogStatsGuard.DEFAULT_MAX_INSPECTED_FILES,
                     footerInspectionEnabled = footerInspectionEnabled)
         }
         splitManager.getSplits(null, SESSION, tableHandle, mutableSetOf(), Constraint.alwaysTrue()).use { source ->

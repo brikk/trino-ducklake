@@ -48,16 +48,16 @@ open class DucklakeTransactionManager @Inject constructor(private val metadataFa
             session: io.trino.spi.connector.ConnectorSession): Long =
         getMetadata(transaction).resolveSnapshotId(session)
 
-    internal fun decimalStatsGuardBudget(
+    internal fun catalogStatsGuardBudget(
             transaction: io.trino.spi.connector.ConnectorTransactionHandle?,
             queryId: String?,
             maxFiles: Int,
-            maxBytes: Long): DucklakeDecimalStatsGuard.SharedBudget
+            maxBytes: Long): DucklakeCatalogStatsGuard.SharedBudget
     {
         @Suppress("UNCHECKED_CAST")
         val state = transaction?.let { (transactions as Map<Any, TransactionState>)[it] }
-                ?: return DucklakeDecimalStatsGuard.SharedBudget(maxFiles, maxBytes)
-        return state.decimalStatsGuardBudget(queryId, maxFiles, maxBytes)
+                ?: return DucklakeCatalogStatsGuard.SharedBudget(maxFiles, maxBytes)
+        return state.catalogStatsGuardBudget(queryId, maxFiles, maxBytes)
     }
 
     internal fun activeTransactionCount(): Int = transactions.size
@@ -76,14 +76,14 @@ open class DucklakeTransactionManager @Inject constructor(private val metadataFa
         transactions.remove(transaction)?.metadata ?: throw IllegalArgumentException("Unknown transaction: $transaction")
 
     private class TransactionState(val metadata: DucklakeMetadata) {
-        private val decimalGuardBudgets: MutableMap<String, DucklakeDecimalStatsGuard.SharedBudget> = ConcurrentHashMap()
+        private val statsGuardBudgets: MutableMap<String, DucklakeCatalogStatsGuard.SharedBudget> = ConcurrentHashMap()
 
-        fun decimalStatsGuardBudget(
+        fun catalogStatsGuardBudget(
                 queryId: String?,
                 maxFiles: Int,
-                maxBytes: Long): DucklakeDecimalStatsGuard.SharedBudget =
-            decimalGuardBudgets.computeIfAbsent(queryId ?: TRANSACTION_SCOPE_KEY) {
-                DucklakeDecimalStatsGuard.SharedBudget(maxFiles, maxBytes)
+                maxBytes: Long): DucklakeCatalogStatsGuard.SharedBudget =
+            statsGuardBudgets.computeIfAbsent(queryId ?: TRANSACTION_SCOPE_KEY) {
+                DucklakeCatalogStatsGuard.SharedBudget(maxFiles, maxBytes)
             }
     }
 

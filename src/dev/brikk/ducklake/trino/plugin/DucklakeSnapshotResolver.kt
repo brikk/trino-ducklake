@@ -97,6 +97,17 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
             return resolveSnapshotIdAtOrBefore(querySnapshotTimestamp)
         }
 
+        // Resolve lazily, outside Connector.beginTransaction's engine-side monitor. JDBC I/O
+        // there would prevent Trino's cancellation path from acquiring that monitor.
+        return resolvePinnedSnapshotId(session)
+                ?: if (pinCurrentSnapshot) resolvePinnedCurrentSnapshot() else notInitializedAware { catalog.currentSnapshotId }
+    }
+
+    /**
+     * Resolves an explicit session or catalog snapshot pin, or returns `null` when reads follow
+     * the live current snapshot (or per-transaction default snapshot pin).
+     */
+    fun resolvePinnedSnapshotId(session: ConnectorSession): Long? {
         val sessionSnapshotId = DucklakeSessionProperties.getReadSnapshotId(session)
         val sessionSnapshotTimestamp = DucklakeSessionProperties.getReadSnapshotTimestamp(session)
         if (sessionSnapshotId.isPresent && sessionSnapshotTimestamp.isPresent) {
@@ -124,10 +135,7 @@ open class DucklakeSnapshotResolver @JvmOverloads constructor(
                 resolveSnapshotIdAtOrBefore(catalogDefaultSnapshotTimestamp)
             }
         }
-
-        // Resolve lazily, outside Connector.beginTransaction's engine-side monitor. JDBC I/O
-        // there would prevent Trino's cancellation path from acquiring that monitor.
-        return if (pinCurrentSnapshot) resolvePinnedCurrentSnapshot() else notInitializedAware { catalog.currentSnapshotId }
+        return null
     }
 
     private fun resolvePinnedCurrentSnapshot(): Long {

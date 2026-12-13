@@ -48,6 +48,14 @@ open class DucklakeTransactionManager @Inject constructor(private val metadataFa
             session: io.trino.spi.connector.ConnectorSession): Long =
         getMetadata(transaction).resolveSnapshotId(session)
 
+    internal fun resolvePinnedSnapshotId(
+            transaction: io.trino.spi.connector.ConnectorTransactionHandle,
+            session: io.trino.spi.connector.ConnectorSession): Long? {
+        @Suppress("UNCHECKED_CAST")
+        val state = (transactions as Map<Any, TransactionState>)[transaction]
+        return state?.metadata?.resolvePinnedSnapshotId(session)
+    }
+
     internal fun catalogStatsGuardBudget(
             transaction: io.trino.spi.connector.ConnectorTransactionHandle?,
             queryId: String?,

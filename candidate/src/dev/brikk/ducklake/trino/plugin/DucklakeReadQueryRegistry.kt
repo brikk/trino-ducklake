@@ -568,7 +568,8 @@ internal class PlanningBudget(
     fun node() {
         synchronized(lock) {
             checkActiveLocked()
-            if (++nodes > 16384) refuseLocked("total planning node budget")
+            // Sized for default read.max-files (10,000) data files plus per-file partition values and schema nodes.
+            if (++nodes > 32768) refuseLocked("total planning node budget")
             workLocked(1)
         }
     }

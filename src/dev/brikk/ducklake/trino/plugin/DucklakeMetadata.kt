@@ -99,6 +99,8 @@ class DucklakeMetadata(
 
     internal fun resolveSnapshotId(session: ConnectorSession): Long = snapshotResolver.resolveSnapshotId(session)
 
+    internal fun resolvePinnedSnapshotId(session: ConnectorSession): Long? = snapshotResolver.resolvePinnedSnapshotId(session)
+
     override fun listSchemaNames(session: ConnectorSession): List<String>
     = catalog.queryReadSession(session.queryId) {
         val snapshotId = snapshotResolver.resolveSnapshotId(session)

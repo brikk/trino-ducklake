@@ -319,7 +319,13 @@ class TestDucklakeTransactionIsolationUnit {
         val function = TableChangesTableFunction(harness.catalog, typeConverter, transactions)
         val allowAll = Proxy.newProxyInstance(
                 ConnectorAccessControl::class.java.classLoader,
-                arrayOf(ConnectorAccessControl::class.java)) { _, _, _ -> null } as ConnectorAccessControl
+                arrayOf(ConnectorAccessControl::class.java)) { _, method, _ ->
+            when (method.name) {
+                "getRowFilters" -> emptyList<Any>()
+                "getColumnMasks" -> emptyMap<Any, Any>()
+                else -> null
+            }
+        } as ConnectorAccessControl
         val session = testingDucklakeSession()
 
         val tx = DucklakeTransactionHandle()
@@ -343,7 +349,9 @@ class TestDucklakeTransactionIsolationUnit {
         val pinnedAnalysis = function.analyze(session, tx, noEndArgs, allowAll)
         val pinnedHandle = pinnedAnalysis.handle as ChangeFeedFunctionHandle
         assertThat(pinnedHandle.endSnapshot).isEqualTo(10L)
-        assertThat(harness.currentSnapshotCalls.get()).isEqualTo(1)
+        // One getCurrentSnapshotId pinned the transaction at 10; ChangeFeedAccessControl reads live
+        // head (11) as the upper policy bound without advancing the pinned data window past 10.
+        assertThat(harness.currentSnapshotCalls.get()).isEqualTo(2)
 
         // Explicit END_SNAPSHOT overrides the transaction pin.
         val explicitEndArgs = noEndArgs + (AbstractChangeFeedTableFunction.ARG_END_SNAPSHOT to ScalarArgument(BIGINT, 11L))
@@ -690,7 +698,7 @@ class TestDucklakeTransactionIsolationUnit {
 
         val catalog: DucklakeCatalog = Proxy.newProxyInstance(
                 DucklakeCatalog::class.java.classLoader,
-                arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
+                arrayOf(DucklakeCatalog::class.java, DucklakeVersionHistoryReader::class.java)) { _, method, args ->
             if (method.name == "readSession") {
                 return@newProxyInstance (args[0] as Supplier<*>).get()
             }
@@ -762,6 +770,22 @@ class TestDucklakeTransactionIsolationUnit {
                     allColumnsCalls.incrementAndGet()
                     listOf(idCol)
                 }
+                "listTableVersions" -> {
+                    when (args[0] as Long) {
+                        1L -> listOf(t1)
+                        2L -> listOf(t2)
+                        3L -> listOf(tLater)
+                        else -> emptyList<DucklakeTable>()
+                    }
+                }
+                "listSchemaVersions" -> {
+                    when (args[0] as Long) {
+                        1L -> listOf(mainSchema)
+                        2L -> listOf(laterSchema)
+                        else -> emptyList<DucklakeSchema>()
+                    }
+                }
+                "listColumnVersions" -> listOf(idCol)
                 "getDataFiles" -> {
                     val snap = args[1] as Long
                     if (snap in expiredSnapshots) {

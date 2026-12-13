@@ -20,6 +20,7 @@ import dev.brikk.ducklake.catalog.DucklakeTable
 import io.airlift.slice.Slice
 import io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.ColumnSchema
 import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.connector.ConnectorTransactionHandle
@@ -82,6 +83,7 @@ abstract class AbstractChangeFeedTableFunction(
                 ?: invalidArgument("A start bound is required: pass $ARG_START_SNAPSHOT or $ARG_START_TIMESTAMP")
         val endSnapshot: Long = resolveBound(arguments, ARG_END_SNAPSHOT, ARG_END_TIMESTAMP)
                 ?: transactionManager.resolveSnapshotId(transaction, session)
+        val currentSnapshot: Long = catalog.currentSnapshotId
         if (startSnapshot > endSnapshot) {
             invalidArgument("Start snapshot $startSnapshot is after end snapshot $endSnapshot")
         }
@@ -91,20 +93,15 @@ abstract class AbstractChangeFeedTableFunction(
         val table: DucklakeTable = catalog.getTable(schemaName, tableName, endSnapshot)
                 ?: invalidArgument("Table not found at snapshot $endSnapshot: $schemaName.$tableName")
 
-        val (columns, allColumns) = DucklakeTableColumns.load(catalog, table.tableId, endSnapshot)
-        accessControl.checkCanSelectFromColumns(
-                null,
-                SchemaTableName(schemaName, tableName),
-                columns.map { it.columnName }.toSet())
-
-        val dataColumns: List<DucklakeColumnHandle> = columns.map { column ->
-            DucklakeColumnHandle(
-                    column.columnId,
-                    column.columnName,
-                    typeConverter.toTrinoType(column, allColumns),
-                    column.nullsAllowed,
-                    catalogColumnType = DucklakeColumnHandle.catalogTypeMetadata(column.columnType))
-        }
+        val accessWindow = ChangeFeedAccessControl.AccessWindow(
+                table.tableId,
+                startSnapshot,
+                endSnapshot,
+                currentSnapshot,
+                transactionManager.resolvePinnedSnapshotId(transaction, session),
+                includesDeletions = feedType != ChangeFeedType.INSERTIONS)
+        val dataColumns: List<DucklakeColumnHandle> = ChangeFeedAccessControl.authorizeAndResolveEndColumns(
+                catalog, typeConverter, accessControl, accessWindow)
         val outputColumns: List<DucklakeColumnHandle> = ChangeFeedColumns.outputColumns(feedType, dataColumns)
 
         TableFunctionAnalysis.builder()
@@ -152,6 +149,21 @@ abstract class AbstractChangeFeedTableFunction(
         const val ARG_END_SNAPSHOT: String = "END_SNAPSHOT"
         const val ARG_START_TIMESTAMP: String = "START_TIMESTAMP"
         const val ARG_END_TIMESTAMP: String = "END_TIMESTAMP"
+
+        internal fun checkSelectAndRowFilters(
+                accessControl: ConnectorAccessControl,
+                tableName: SchemaTableName,
+                columnNames: Collection<String>) =
+            ChangeFeedAccessControl.checkSelectAndRowFilters(accessControl, tableName, columnNames)
+
+        internal fun checkColumnMasks(
+                accessControl: ConnectorAccessControl,
+                tableName: SchemaTableName,
+                columnSchemas: List<ColumnSchema>) =
+            ChangeFeedAccessControl.checkColumnMasks(accessControl, tableName, columnSchemas)
+
+        internal fun columnSchemasWithRowId(columns: List<DucklakeColumnHandle>): List<ColumnSchema> =
+            ChangeFeedAccessControl.columnSchemasWithRowId(columns)
 
         private fun invalidArgument(message: String): Nothing =
             throw TrinoException(INVALID_FUNCTION_ARGUMENT, message)

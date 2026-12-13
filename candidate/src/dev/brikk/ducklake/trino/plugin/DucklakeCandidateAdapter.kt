@@ -18,7 +18,9 @@ import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeChangeFeedDeletion
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeColumnBounds
+import dev.brikk.ducklake.catalog.DucklakeColumnMapping
 import dev.brikk.ducklake.catalog.DucklakeColumnStats
+import dev.brikk.ducklake.catalog.DucklakeColumnVersionCursor
 import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeDataFileCursor
 import dev.brikk.ducklake.catalog.DucklakeDataFilePageEntry
@@ -31,10 +33,13 @@ import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
 import dev.brikk.ducklake.catalog.DucklakeInlinedFileDelete
 import dev.brikk.ducklake.catalog.DucklakeInlinedFileDeleteCursor
+import dev.brikk.ducklake.catalog.DucklakeNameMappingCursor
+import dev.brikk.ducklake.catalog.DucklakeNameMappingPageEntry
 import dev.brikk.ducklake.catalog.DucklakeNameMappingRow
 import dev.brikk.ducklake.catalog.DucklakePartitionFieldCursor
 import dev.brikk.ducklake.catalog.DucklakePartitionFieldPageEntry
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
+import dev.brikk.ducklake.catalog.DucklakeResolvedNameMap
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeSnapshot
 import dev.brikk.ducklake.catalog.DucklakeSnapshotChange
@@ -486,8 +491,11 @@ internal class PagedDucklakeCatalog internal constructor(
         }
     }
 
-    override fun getDeletionsBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeChangeFeedDeletion> =
-        if (!paged()) jdbc.getDeletionsBetween(tableId, startSnapshot, endSnapshot)
+    override fun deletionEntriesBetween(
+            tableId: Long,
+            startSnapshot: Long,
+            endSnapshot: Long): List<DucklakeDeletionPageEntry>? =
+        if (!paged()) null
         else drain<DucklakeDeletionCursor, DucklakeDeletionPageEntry>({ after, limit ->
             // Up to two main arms, a lookahead, and LIMIT2 predecessor per candidate.
             budget().work(2 + (limit + 1) * 3)
@@ -499,7 +507,11 @@ internal class PagedDucklakeCatalog internal constructor(
             budget().events(d.recordCount, config.getReadMaxCdcEvents())
             budget().path(d.dataFilePath, d.currentDeletePath, d.previousDeletePath)
             budget().text(d.dataFileFormat, d.currentDeleteFormat, d.previousDeleteFormat)
-        }).map { it.deletion }
+        })
+
+    override fun getDeletionsBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeChangeFeedDeletion> =
+        if (!paged()) jdbc.getDeletionsBetween(tableId, startSnapshot, endSnapshot)
+        else deletionEntriesBetween(tableId, startSnapshot, endSnapshot).orEmpty().map { it.deletion }
 
     override fun getInlinedFileDeletesBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeInlinedFileDelete> =
         if (!paged()) jdbc.getInlinedFileDeletesBetween(tableId, startSnapshot, endSnapshot)
@@ -586,9 +598,7 @@ internal class PagedDucklakeCatalog internal constructor(
             { it.schemaVersion }, { budget().text(it.tableName); repeat(8) { budget().work() } }
         )
 
-    private fun names(mappingIds: Set<Long>, partition: Boolean): Map<Long, Map<Long, String>> = mappingIds.associateWith { id ->
-        val rows = drain<Long, DucklakeNameMappingRow>({ after, limit -> jdbc.readPlanningMetadata().getNameMappingPage(id, after, limit) },
-            { it.mappingColumnId }, { budget().text(it.sourceName) })
+    private fun validateNameMappingRows(rows: List<DucklakeNameMappingRow>) {
         val byId = rows.associateBy { it.mappingColumnId }
         if (byId.size != rows.size) refuse("duplicate mapping ID")
         rows.forEach { row ->
@@ -602,9 +612,19 @@ internal class PagedDucklakeCatalog internal constructor(
             if (row.isPartition == null) refuse("unknown name mapping partition flag")
         }
         if (rows.any { it.isPartition == true && it.parentMappingColumnId != null }) refuse("nested Hive partition mapping")
+    }
+
+    private fun extractTargetNames(rows: List<DucklakeNameMappingRow>, partition: Boolean): Map<Long, String> {
         val selected = rows.filter { it.isPartition == partition }
         if (selected.map { it.targetFieldId }.toSet().size != selected.size) refuse("ambiguous target name mapping")
-        selected.associate { it.targetFieldId to it.sourceName }
+        return selected.associate { it.targetFieldId to it.sourceName }
+    }
+
+    private fun names(mappingIds: Set<Long>, partition: Boolean): Map<Long, Map<Long, String>> = mappingIds.associateWith { id ->
+        val rows = drain<Long, DucklakeNameMappingRow>({ after, limit -> jdbc.readPlanningMetadata().getNameMappingPage(id, after, limit) },
+            { it.mappingColumnId }, { budget().text(it.sourceName) })
+        validateNameMappingRows(rows)
+        extractTargetNames(rows, partition)
     }
 
     override fun getNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> =
@@ -612,4 +632,77 @@ internal class PagedDucklakeCatalog internal constructor(
 
     override fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> =
         if (!paged()) jdbc.getPartitionNameMaps(mappingIds) else names(mappingIds, true)
+
+    override fun getNameMapsByIds(mappingIds: Collection<Long>): Map<Long, DucklakeResolvedNameMap> {
+        if (!paged()) return jdbc.getNameMapsByIds(mappingIds)
+        if (mappingIds.isEmpty()) return emptyMap()
+        val uniqueIds = mappingIds.toCollection(LinkedHashSet())
+        if (uniqueIds.size > config.getReadMaxFiles()) refuse("name map lookup input budget")
+        val batchSize = minOf(config.getReadPageSize(), 1024)
+        val headers = LinkedHashMap<Long, DucklakeColumnMapping>(uniqueIds.size)
+        for (ids in uniqueIds.chunked(batchSize)) {
+            val pageHeaders = drain<Long, DucklakeColumnMapping>(
+                { after, limit -> jdbc.readPlanningMetadata().getColumnMappingsByIdsPage(ids, after, limit) },
+                { it.mappingId }, { budget().text(it.type) })
+            for (header in pageHeaders) {
+                if (header.type != "map_by_name") refuse("unsupported column mapping type ${header.type}")
+                if (headers.put(header.mappingId, header) != null) refuse("duplicate column mapping ID")
+            }
+        }
+        if (headers.isEmpty()) return emptyMap()
+        val rowsByMappingId = LinkedHashMap<Long, MutableList<DucklakeNameMappingRow>>(headers.size)
+        for (ids in headers.keys.chunked(batchSize)) {
+            val entries = drain<DucklakeNameMappingCursor, DucklakeNameMappingPageEntry>(
+                { after, limit -> jdbc.readPlanningMetadata().getNameMappingsByIdsPage(ids, after, limit) },
+                { it.cursor }, { budget().text(it.row.sourceName) })
+            for (entry in entries) {
+                rowsByMappingId.getOrPut(entry.cursor.mappingId) { mutableListOf() }.add(entry.row)
+            }
+        }
+        val resolved = LinkedHashMap<Long, DucklakeResolvedNameMap>(headers.size)
+        for ((mappingId, header) in headers) {
+            val rows = rowsByMappingId[mappingId].orEmpty()
+            validateNameMappingRows(rows)
+            resolved[mappingId] = DucklakeResolvedNameMap(
+                mappingId,
+                header.tableId,
+                header.type,
+                extractTargetNames(rows, partition = false),
+                extractTargetNames(rows, partition = true))
+        }
+        return resolved
+    }
+
+    override fun listTableVersions(
+            tableId: Long,
+            fromSnapshot: Long,
+            toSnapshot: Long,
+            textBudget: VersionHistoryTextBudget): List<DucklakeTable> =
+        if (!paged()) BoundedVersionHistory.tableVersions(jdbc, tableId, fromSnapshot, toSnapshot, textBudget)
+        else drain<Long, DucklakeTable>(
+            { after, limit -> jdbc.readPlanningMetadata().listTableVersionsPage(tableId, fromSnapshot, toSnapshot, after, limit) },
+            { it.beginSnapshot },
+            { budget().text(it.tableName); budget().path(it.path) })
+
+    override fun listSchemaVersions(
+            schemaId: Long,
+            fromSnapshot: Long,
+            toSnapshot: Long,
+            textBudget: VersionHistoryTextBudget): List<DucklakeSchema> =
+        if (!paged()) BoundedVersionHistory.schemaVersions(jdbc, schemaId, fromSnapshot, toSnapshot, textBudget)
+        else drain<Long, DucklakeSchema>(
+            { after, limit -> jdbc.readPlanningMetadata().listSchemaVersionsPage(schemaId, fromSnapshot, toSnapshot, after, limit) },
+            { it.beginSnapshot },
+            { budget().text(it.schemaName); budget().path(it.path) })
+
+    override fun listColumnVersions(
+            tableId: Long,
+            fromSnapshot: Long,
+            toSnapshot: Long,
+            textBudget: VersionHistoryTextBudget): List<DucklakeColumn> =
+        if (!paged()) BoundedVersionHistory.columnVersions(jdbc, tableId, fromSnapshot, toSnapshot, textBudget)
+        else drain<DucklakeColumnVersionCursor, DucklakeColumn>(
+            { after, limit -> jdbc.readPlanningMetadata().listColumnVersionsPage(tableId, fromSnapshot, toSnapshot, after, limit) },
+            { DucklakeColumnVersionCursor(it.beginSnapshot, it.columnId) },
+            { budget().text(it.columnName, it.columnType, it.initialDefault) })
 }

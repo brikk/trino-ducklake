@@ -18,6 +18,7 @@ import dev.brikk.ducklake.catalog.DucklakeCatalogCorruptionException
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeColumnStats
 import dev.brikk.ducklake.catalog.DucklakeDataFile
+import dev.brikk.ducklake.catalog.DucklakeDeletionPageEntry
 import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
@@ -406,7 +407,13 @@ class TestDucklakeCatalogReadGrouping {
         val function = TableChangesTableFunction(harness.catalog, typeConverter, transactions)
         val allowAll = Proxy.newProxyInstance(
                 ConnectorAccessControl::class.java.classLoader,
-                arrayOf(ConnectorAccessControl::class.java)) { _, _, _ -> null } as ConnectorAccessControl
+                arrayOf(ConnectorAccessControl::class.java)) { _, method, _ ->
+            when (method.name) {
+                "getRowFilters" -> emptyList<Any>()
+                "getColumnMasks" -> emptyMap<Any, Any>()
+                else -> null
+            }
+        } as ConnectorAccessControl
         val args = mapOf(
                 AbstractChangeFeedTableFunction.ARG_SCHEMA_NAME to ScalarArgument(VARCHAR, utf8Slice("main")),
                 AbstractChangeFeedTableFunction.ARG_TABLE_NAME to ScalarArgument(VARCHAR, utf8Slice("t")),
@@ -415,10 +422,14 @@ class TestDucklakeCatalogReadGrouping {
                 AbstractChangeFeedTableFunction.ARG_START_TIMESTAMP to ScalarArgument(TIMESTAMP_TZ_MILLIS, null),
                 AbstractChangeFeedTableFunction.ARG_END_TIMESTAMP to ScalarArgument(TIMESTAMP_TZ_MILLIS, null))
 
-        val analysis = function.analyze(session, DucklakeTransactionHandle(), args, allowAll)
+        val tx = DucklakeTransactionHandle()
+        transactions.begin(tx)
+        val analysis = function.analyze(session, tx, args, allowAll)
+        transactions.commit(tx)
 
         assertThat(harness.getTableColumnsCalls).isZero()
-        assertThat(harness.getAllColumnsCalls).isEqualTo(1)
+        assertThat(harness.getAllColumnsCalls).isZero()
+        assertThat(harness.listColumnVersionsCalls).isEqualTo(1)
         assertThat(harness.topLevelReadSessions).isEqualTo(1)
         assertThat(harness.readCallsOutsideSession).isEmpty()
 
@@ -681,6 +692,24 @@ class TestDucklakeCatalogReadGrouping {
             override fun chargePhysicalRows(rows: Long) = Unit
             override fun chargeCdcEvents(events: Long) = Unit
             override fun refusePlanning(reason: String) = Unit
+            override fun deletionEntriesBetween(tableId: Long, startSnapshot: Long, endSnapshot: Long): List<DucklakeDeletionPageEntry>? = null
+            override fun listTableVersions(
+                    tableId: Long,
+                    fromSnapshot: Long,
+                    toSnapshot: Long,
+                    textBudget: VersionHistoryTextBudget): List<DucklakeTable> = emptyList()
+
+            override fun listSchemaVersions(
+                    schemaId: Long,
+                    fromSnapshot: Long,
+                    toSnapshot: Long,
+                    textBudget: VersionHistoryTextBudget): List<DucklakeSchema> = emptyList()
+
+            override fun listColumnVersions(
+                    tableId: Long,
+                    fromSnapshot: Long,
+                    toSnapshot: Long,
+                    textBudget: VersionHistoryTextBudget): List<DucklakeColumn> = emptyList()
         }
         val metadata = testingDucklakeMetadata(controlledCatalog, typeConverter)
 
@@ -818,6 +847,8 @@ class TestDucklakeCatalogReadGrouping {
             private set
         var getAllColumnsCalls = 0
             private set
+        var listColumnVersionsCalls = 0
+            private set
         var planningAllColumnsCalls = 0
             private set
         var createTableCalls = 0
@@ -852,6 +883,7 @@ class TestDucklakeCatalogReadGrouping {
             getTableColumnsCalls = 0
             getTableCalls = 0
             getAllColumnsCalls = 0
+            listColumnVersionsCalls = 0
             planningAllColumnsCalls = 0
             createTableCalls = 0
             sawFileIo = false
@@ -881,7 +913,7 @@ class TestDucklakeCatalogReadGrouping {
 
         val catalog: DucklakeCatalog = Proxy.newProxyInstance(
                 DucklakeCatalog::class.java.classLoader,
-                arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
+                arrayOf(DucklakeCatalog::class.java, DucklakeVersionHistoryReader::class.java)) { _, method, args ->
             when (method.name) {
                 "readSession" -> {
                     if (sessionDepth == 0) {
@@ -960,6 +992,24 @@ class TestDucklakeCatalogReadGrouping {
                     if (!sawFileIo) {
                         planningAllColumnsCalls++
                     }
+                    if ((args[0] as Long) == 2L) listOf(DucklakeColumn(100L, 1L, null, 2L, 0L, "k", "int32", true, null))
+                    else rawColumns
+                }
+                "listTableVersions" -> {
+                    recordRead(method.name)
+                    when (args[0] as Long) {
+                        1L -> listOf(table1)
+                        2L -> listOf(table2)
+                        else -> emptyList<DucklakeTable>()
+                    }
+                }
+                "listSchemaVersions" -> {
+                    recordRead(method.name)
+                    (schemas ?: listOf(schema)).filter { it.schemaId == (args[0] as Long) }
+                }
+                "listColumnVersions" -> {
+                    recordRead(method.name)
+                    listColumnVersionsCalls++
                     if ((args[0] as Long) == 2L) listOf(DucklakeColumn(100L, 1L, null, 2L, 0L, "k", "int32", true, null))
                     else rawColumns
                 }

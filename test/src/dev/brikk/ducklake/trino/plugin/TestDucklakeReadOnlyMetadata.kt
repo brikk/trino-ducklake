@@ -98,6 +98,25 @@ class TestDucklakeReadOnlyMetadata {
             override fun chargePhysicalRows(rows: Long) = Unit
             override fun chargeCdcEvents(events: Long) = Unit
             override fun refusePlanning(reason: String) { refused += reason }
+            override fun deletionEntriesBetween(
+                    tableId: Long,
+                    startSnapshot: Long,
+                    endSnapshot: Long): List<dev.brikk.ducklake.catalog.DucklakeDeletionPageEntry>? = null
+            override fun listTableVersions(
+                    tableId: Long,
+                    fromSnapshot: Long,
+                    toSnapshot: Long,
+                    textBudget: VersionHistoryTextBudget): List<dev.brikk.ducklake.catalog.DucklakeTable> = emptyList()
+            override fun listSchemaVersions(
+                    schemaId: Long,
+                    fromSnapshot: Long,
+                    toSnapshot: Long,
+                    textBudget: VersionHistoryTextBudget): List<dev.brikk.ducklake.catalog.DucklakeSchema> = emptyList()
+            override fun listColumnVersions(
+                    tableId: Long,
+                    fromSnapshot: Long,
+                    toSnapshot: Long,
+                    textBudget: VersionHistoryTextBudget): List<dev.brikk.ducklake.catalog.DucklakeColumn> = emptyList()
         }
         val wrapped = DucklakeReadOnlyMetadata.wrap(fixture.metadata, controlled, 1)
         wrapped.beginQuery(SESSION)

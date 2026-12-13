@@ -53,19 +53,39 @@ import java.util.regex.Pattern
 open class DucklakeTypeConverter @Inject constructor(private val typeManager: TypeManager) {
 
     /**
+     * Pre-indexed parent->children view of a catalog column tree so converting all top-level
+     * columns of a wide table is O(N) instead of rescanning the full column list per column.
+     */
+    internal class ColumnTreeIndex(private val childrenByParent: Map<Long, List<DucklakeColumn>>) {
+        fun childrenOf(columnId: Long): List<DucklakeColumn> = childrenByParent[columnId].orEmpty()
+    }
+
+    internal fun indexColumnTree(allColumns: List<DucklakeColumn>): ColumnTreeIndex {
+        val grouped = HashMap<Long, MutableList<DucklakeColumn>>()
+        for (column in allColumns) {
+            val parent = column.parentColumn ?: continue
+            grouped.getOrPut(parent) { mutableListOf() }.add(column)
+        }
+        for (children in grouped.values) {
+            if (children.size > 1) {
+                children.sortWith(compareBy<DucklakeColumn> { it.columnOrder }.thenBy { it.columnId })
+            }
+        }
+        return ColumnTreeIndex(grouped)
+    }
+
+    /**
      * Convert a catalog column using the identity-bearing parent/child rows rather than parsing a
      * rendered type string. Struct names retain exact case and punctuation, and nested shape stays
      * tied to column_id. Primitive leaves still use [toTrinoType].
      */
-    open fun toTrinoType(column: DucklakeColumn, allColumns: List<DucklakeColumn>): Type {
-        val childrenByParent = allColumns
-                .mapNotNull { column -> column.parentColumn?.let { parent -> parent to column } }
-                .groupBy({ it.first }, { it.second })
-                .mapValues { (_, children) -> children.sortedBy { it.columnOrder } }
+    open fun toTrinoType(column: DucklakeColumn, allColumns: List<DucklakeColumn>): Type =
+        toTrinoType(column, indexColumnTree(allColumns))
 
+    internal fun toTrinoType(column: DucklakeColumn, treeIndex: ColumnTreeIndex): Type {
         fun convert(node: DucklakeColumn): Type {
             val base = node.columnType.trim().substringBefore('<').lowercase(Locale.ROOT)
-            val children = childrenByParent[node.columnId].orEmpty()
+            val children = treeIndex.childrenOf(node.columnId)
             return when (base) {
                 "struct" -> RowType.from(children.map { child ->
                     RowType.Field(Optional.of(child.columnName), convert(child))

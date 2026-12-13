@@ -13,8 +13,10 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import dev.brikk.ducklake.catalog.DucklakeFileColumnStats
 import io.trino.parquet.GroupField
 import io.trino.parquet.PrimitiveField
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.spi.TrinoException
 import io.trino.spi.block.ArrayBlockBuilder
@@ -23,7 +25,9 @@ import io.trino.spi.block.RowBlockBuilder
 import io.trino.spi.type.ArrayType
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.DateType.DATE
+import io.trino.spi.type.DecimalType
 import io.trino.spi.type.DoubleType.DOUBLE
+import io.trino.spi.type.Int128
 import io.trino.spi.type.IntegerType.INTEGER
 import io.trino.spi.type.LongTimestamp
 import io.trino.spi.type.LongTimestampWithTimeZone
@@ -53,6 +57,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
+import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Optional
@@ -253,6 +258,25 @@ class TestDucklakeParquetPromotedCoercion {
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsTs, tsLeaf, 0, TimestampType.TIMESTAMP_MICROS)).isTrue()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsTs, tsLeaf, 0, TIMESTAMP_TZ_MICROS)).isTrue()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, int32Leaf, 0, BIGINT)).isTrue()
+
+        // Unsigned INT32/INT64 and unannotated integer leaves under DECIMAL(20,0) must skip worker pushdown,
+        // while genuine Parquet DECIMAL(20,0) leaves remain prunable.
+        val uint32Leaf = Types.optional(PrimitiveTypeName.INT32)
+                .`as`(LogicalTypeAnnotation.intType(32, false)).named("v")
+        val uint64Leaf = Types.optional(PrimitiveTypeName.INT64)
+                .`as`(LogicalTypeAnnotation.intType(64, false)).named("v")
+        val dec20 = DecimalType.createDecimalType(20, 0)
+        val dec20Leaf = Types.optional(PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(9)
+                .`as`(LogicalTypeAnnotation.decimalType(0, 20)).named("v")
+        val withStatsDec20 = singleChunkFile(
+                org.apache.parquet.format.Type.FIXED_LEN_BYTE_ARRAY,
+                BigInteger.valueOf(10L).toByteArray(),
+                BigInteger.valueOf(20L).toByteArray())
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, uint32Leaf, 0, BIGINT)).isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt64, uint64Leaf, 0, dec20)).isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, uint32Leaf, 0, dec20)).isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt64, int64Leaf, 0, dec20)).isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsDec20, dec20Leaf, 0, dec20)).isTrue()
     }
 
     @Test
@@ -310,6 +334,224 @@ class TestDucklakeParquetPromotedCoercion {
         assertThat(TIMESTAMP_TZ_MICROS.getObject(sqlRow.getRawFieldBlock(0), sqlRow.rawIndex))
                 .isEqualTo(LongTimestampWithTimeZone.fromEpochMillisAndFraction(-1L, 0, UTC_KEY))
     }
+
+    @Test
+    fun unsignedInt32ToBigintAndUnsignedInt64ToDecimalCoerceBoundariesAndContainers() {
+        val dec20 = DecimalType.createDecimalType(20, 0)
+        val dec38 = DecimalType.createDecimalType(38, 0)
+        val dec22Scale2 = DecimalType.createDecimalType(22, 2)
+        val dec20Scale2 = DecimalType.createDecimalType(20, 2)
+        val mapFactory: (io.trino.spi.type.Type, io.trino.spi.type.Type) -> MapType =
+                { k, v -> MapType(k, v, typeOperators) }
+
+        val uint32Leaf = Types.optional(PrimitiveTypeName.INT32)
+                .`as`(LogicalTypeAnnotation.intType(32, false)).named("u32")
+        val uint64Leaf = Types.optional(PrimitiveTypeName.INT64)
+                .`as`(LogicalTypeAnnotation.intType(64, false)).named("u64")
+        val signedInt32Leaf = Types.optional(PrimitiveTypeName.INT32)
+                .`as`(LogicalTypeAnnotation.intType(32, true)).named("i32")
+
+        // Signed INT32 -> BIGINT needs no coercion (trino-parquet widens natively).
+        assertThat(DucklakeParquetPromotedCoercion.primitiveCoercion(BIGINT, signedInt32Leaf)).isNull()
+        // Too-narrow decimal targets must fail explicitly with NOT_SUPPORTED rather than return null.
+        for (narrow in listOf(dec20Scale2, DecimalType.createDecimalType(18, 0))) {
+            assertThatThrownBy { DucklakeParquetPromotedCoercion.primitiveCoercion(narrow, uint64Leaf) }
+                    .isInstanceOfSatisfying(TrinoException::class.java) {
+                        assertThat(it.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                    }
+        }
+
+        // UINT32 -> BIGINT across signed boundary and NULLs.
+        val u32ToBigint = DucklakeParquetPromotedCoercion.primitiveCoercion(BIGINT, uint32Leaf)!!
+        assertThat(u32ToBigint.readType).isEqualTo(INTEGER)
+        val u32Builder = INTEGER.createBlockBuilder(null, 7)
+        INTEGER.writeInt(u32Builder, 0)
+        INTEGER.writeInt(u32Builder, 1)
+        INTEGER.writeInt(u32Builder, Int.MAX_VALUE)
+        INTEGER.writeInt(u32Builder, Int.MIN_VALUE) // 2147483648u
+        INTEGER.writeInt(u32Builder, 3_000_000_000L.toInt())
+        INTEGER.writeInt(u32Builder, -1) // 4294967295u
+        u32Builder.appendNull()
+        val coercedU32 = u32ToBigint.coerce(u32Builder.build())
+        assertThat(List(coercedU32.positionCount) { i ->
+            if (coercedU32.isNull(i)) null else BIGINT.getLong(coercedU32, i)
+        }).containsExactly(0L, 1L, 2_147_483_647L, 2_147_483_648L, 3_000_000_000L, 4_294_967_295L, null)
+
+        // UINT64 -> DECIMAL(20, 0) across signed 64-bit boundary and NULLs.
+        val u64ToDec20 = DucklakeParquetPromotedCoercion.primitiveCoercion(dec20, uint64Leaf)!!
+        assertThat(u64ToDec20.readType).isEqualTo(BIGINT)
+        val tenQuintillionRaw = BigInteger("10000000000000000000").toLong()
+        val u64Builder = BIGINT.createBlockBuilder(null, 8)
+        BIGINT.writeLong(u64Builder, 0L)
+        BIGINT.writeLong(u64Builder, 1L)
+        BIGINT.writeLong(u64Builder, Long.MAX_VALUE)
+        BIGINT.writeLong(u64Builder, Long.MIN_VALUE) // 9223372036854775808u
+        BIGINT.writeLong(u64Builder, tenQuintillionRaw)
+        BIGINT.writeLong(u64Builder, -2L) // 18446744073709551614u
+        BIGINT.writeLong(u64Builder, -1L) // 18446744073709551615u
+        u64Builder.appendNull()
+        val coercedU64 = u64ToDec20.coerce(u64Builder.build())
+        assertThat(List(coercedU64.positionCount) { i ->
+            if (coercedU64.isNull(i)) null else (dec20.getObject(coercedU64, i) as Int128).toBigInteger().toString()
+        }).containsExactly(
+                "0",
+                "1",
+                "9223372036854775807",
+                "9223372036854775808",
+                "10000000000000000000",
+                "18446744073709551614",
+                "18446744073709551615",
+                null)
+
+        // Wider decimals: UINT64 -> DECIMAL(38, 0) and DECIMAL(22, 2); UINT32 -> DECIMAL(20, 0).
+        val u64ToDec38 = DucklakeParquetPromotedCoercion.primitiveCoercion(dec38, uint64Leaf)!!
+        val u64MaxBlock = BIGINT.createBlockBuilder(null, 1).also { BIGINT.writeLong(it, -1L) }.build()
+        val coercedDec38 = u64ToDec38.coerce(u64MaxBlock)
+        assertThat((dec38.getObject(coercedDec38, 0) as Int128).toBigInteger().toString())
+                .isEqualTo("18446744073709551615")
+
+        val u64ToDec22Scale2 = DucklakeParquetPromotedCoercion.primitiveCoercion(dec22Scale2, uint64Leaf)!!
+        val coercedDec22 = u64ToDec22Scale2.coerce(u64MaxBlock)
+        assertThat((dec22Scale2.getObject(coercedDec22, 0) as Int128).toBigInteger().toString())
+                .isEqualTo("1844674407370955161500")
+
+        val u32ToDec20 = DucklakeParquetPromotedCoercion.primitiveCoercion(dec20, uint32Leaf)!!
+        val u32MaxBlock = INTEGER.createBlockBuilder(null, 2).also {
+            INTEGER.writeInt(it, Int.MIN_VALUE)
+            INTEGER.writeInt(it, -1)
+        }.build()
+        val coercedU32Dec = u32ToDec20.coerce(u32MaxBlock)
+        assertThat(List(2) { i -> (dec20.getObject(coercedU32Dec, i) as Int128).toBigInteger().toString() })
+                .containsExactly("2147483648", "4294967295")
+
+        // Nested containers: ROW(u32, u64, label), ARRAY(u64), MAP(u32, u64) with values above signed limits.
+        val nestedSchema = Types.buildMessage()
+                .addField(Types.optionalGroup()
+                        .addField(uint32Leaf)
+                        .addField(uint64Leaf)
+                        .addField(Types.optional(PrimitiveTypeName.BINARY)
+                                .`as`(LogicalTypeAnnotation.stringType()).named("label"))
+                        .named("r"))
+                .addField(Types.optionalGroup()
+                        .`as`(LogicalTypeAnnotation.mapType())
+                        .addField(Types.repeatedGroup()
+                                .addField(Types.required(PrimitiveTypeName.INT32)
+                                        .`as`(LogicalTypeAnnotation.intType(32, false)).named("key"))
+                                .addField(Types.optional(PrimitiveTypeName.INT64)
+                                        .`as`(LogicalTypeAnnotation.intType(64, false)).named("value"))
+                                .named("key_value"))
+                        .named("m"))
+                .named("root")
+        val columnIO = ColumnIOFactory().getColumnIO(nestedSchema)
+
+        val targetRowType = RowType.from(listOf(
+                RowType.Field(Optional.of("u32"), BIGINT),
+                RowType.Field(Optional.of("u64"), dec20),
+                RowType.Field(Optional.of("label"), VARCHAR)))
+        val rowPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                targetRowType, columnIO.getChild(0), mapFactory).orElseThrow()
+        val readRowType = (rowPlan.field as GroupField).type as RowType
+        assertThat(readRowType.fields.map { it.type }).containsExactly(INTEGER, BIGINT, VARCHAR)
+        val rowBuilder = readRowType.createBlockBuilder(null, 2) as RowBlockBuilder
+        rowBuilder.buildEntry<RuntimeException> { fields ->
+            INTEGER.writeInt(fields[0], -1)
+            BIGINT.writeLong(fields[1], -1L)
+            VARCHAR.writeString(fields[2], "max")
+        }
+        rowBuilder.appendNull()
+        val coercedRow = rowPlan.coercion!!.coerce(rowBuilder.build())
+        val sqlRow = targetRowType.getObject(coercedRow, 0)
+        assertThat(BIGINT.getLong(sqlRow.getRawFieldBlock(0), sqlRow.rawIndex)).isEqualTo(4_294_967_295L)
+        assertThat((dec20.getObject(sqlRow.getRawFieldBlock(1), sqlRow.rawIndex) as Int128).toBigInteger().toString())
+                .isEqualTo("18446744073709551615")
+        assertThat(VARCHAR.getSlice(sqlRow.getRawFieldBlock(2), sqlRow.rawIndex).toStringUtf8()).isEqualTo("max")
+        assertThat(coercedRow.isNull(1)).isTrue()
+
+        val targetMapType = MapType(BIGINT, dec20, typeOperators)
+        val mapPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                targetMapType, columnIO.getChild(1), mapFactory).orElseThrow()
+        val readMapType = (mapPlan.field as GroupField).type as MapType
+        assertThat(readMapType.keyType).isEqualTo(INTEGER)
+        assertThat(readMapType.valueType).isEqualTo(BIGINT)
+        val mapBuilder = readMapType.createBlockBuilder(null, 1) as MapBlockBuilder
+        mapBuilder.buildEntry<RuntimeException> { keys, values ->
+            INTEGER.writeInt(keys, 3_000_000_000L.toInt())
+            BIGINT.writeLong(values, Long.MIN_VALUE)
+        }
+        val coercedMap = mapPlan.coercion!!.coerce(mapBuilder.build())
+        val sqlMap = targetMapType.getObject(coercedMap, 0)
+        assertThat(BIGINT.getLong(sqlMap.rawKeyBlock, sqlMap.rawOffset)).isEqualTo(3_000_000_000L)
+        assertThat((dec20.getObject(sqlMap.rawValueBlock, sqlMap.rawOffset) as Int128).toBigInteger().toString())
+                .isEqualTo("9223372036854775808")
+    }
+
+    @Test
+    fun unsignedIntLeavesUnderDecimalKeepBoundsUnknownAndPreserveCounts() {
+        val dec20 = DecimalType.createDecimalType(20, 0)
+        val schema = Types.buildMessage()
+                .addField(Types.optional(PrimitiveTypeName.INT64)
+                        .`as`(LogicalTypeAnnotation.intType(64, false)).named("u64_high"))
+                .addField(Types.optional(PrimitiveTypeName.INT32)
+                        .`as`(LogicalTypeAnnotation.intType(32, false)).named("u32_high"))
+                .named("root")
+        // Both unsigned bounds have the MSB set so naive signed decoding sees min <= max (both negative)
+        // and would persist corrupt negative stats into ducklake_file_column_stats.
+        val tenQuintillion = BigInteger("10000000000000000000").toLong()
+        val u64Chunk = columnChunk(
+                org.apache.parquet.format.Type.INT64, "u64_high", 4L, 1L, 110L, longBytes(tenQuintillion), longBytes(-1L))
+        val u32Chunk = columnChunk(
+                org.apache.parquet.format.Type.INT32, "u32_high", 4L, 2L, 70L, intBytes(3_000_000_000L.toInt()), intBytes(-1))
+        val file = FileMetaData().apply {
+            setVersion(1)
+            setSchema(listOf(SchemaElement("root")))
+            setNum_rows(4L)
+            setRow_groups(listOf(RowGroup().apply {
+                setColumns(listOf(u64Chunk, u32Chunk))
+                setNum_rows(4L)
+                setTotal_byte_size(0L)
+            }))
+        }
+
+        val stats = DucklakeStatsExtractor.extractStats(
+                file,
+                listOf(
+                        LeafStatsTarget(1L, dec20, 0),
+                        LeafStatsTarget(2L, dec20, 1)),
+                schema)
+
+        assertThat(stats[0]).isEqualTo(DucklakeFileColumnStats(1L, 110L, 3L, 1L, null, null, null))
+        assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(2L, 70L, 2L, 2L, null, null, null))
+    }
+
+    private fun columnChunk(
+            type: org.apache.parquet.format.Type,
+            name: String,
+            numValues: Long,
+            nullCount: Long,
+            compressedSize: Long,
+            minValue: ByteArray,
+            maxValue: ByteArray): ColumnChunk =
+        ColumnChunk().apply {
+            setFile_offset(0L)
+            setMeta_data(ColumnMetaData().apply {
+                setType(type)
+                setEncodings(listOf(Encoding.PLAIN))
+                setPath_in_schema(listOf(name))
+                setCodec(CompressionCodec.UNCOMPRESSED)
+                setNum_values(numValues)
+                setTotal_uncompressed_size(compressedSize)
+                setTotal_compressed_size(compressedSize)
+                setData_page_offset(0L)
+                setStatistics(Statistics().apply {
+                    setMin_value(minValue)
+                    setMax_value(maxValue)
+                    setNull_count(nullCount)
+                })
+            })
+        }
+
+    private fun intBytes(v: Int): ByteArray =
+        ByteBuffer.allocate(Int.SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
 
     private fun singleChunkFile(
             type: org.apache.parquet.format.Type,

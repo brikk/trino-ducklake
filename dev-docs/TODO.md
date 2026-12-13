@@ -41,11 +41,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] Q-06 upgrade adoption: connector decoding, footer validation and worker guards
   landed in 1448b0f. Adopt catalog range-pruning guard 3337069 with the next qualified
   catalog release to protect legacy persisted contradictory per-file statistics.
-- [ ] RV-18c/d: DuckDB-written UINT32/UINT64 Parquet has no unsigned decoding (`uint32 -> BIGINT`;
-  `uint64 -> DECIMAL(20,0)` expects a decimal annotation). Add fixtures above the signed limit;
-  decode or refuse. Corpus: `compaction/merge_adjacent_target_size_heuristics.test:64`
-  `SELECT count(*), count(DISTINCT i) FROM t` (oracle `1000 1000`) fails with `Unsupported Trino
-  column type (decimal(20,0)) for Parquet column ([i] required int64 i (INTEGER(64,false)))`.
 - [ ] RV-18f: Parquet INTERVAL bytes reach VARCHAR undecoded. Decode months/days/millis or refuse.
   Silently wrong in the corpus: `add_files/add_files_legacy_parquet_types.test:86`
   `SELECT iv FROM intervals ORDER BY iv` gives oracle `[1 day], [3 months]`, Trino two
@@ -66,8 +61,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
   `ROW(u SMALLINT)` accepts 300. Recurse into ROW/ARRAY/MAP.
 - [ ] RV-19b: `add_files` type compatibility compares widened Trino types, losing the unsigned
   source constraint.
-- [ ] RV-20d: `add_files` checks decimal precision and scale separately; also require enough
-  integer digits in the target.
 - [ ] RV-G06: `add_files.allow_missing => false` is enforced for top-level columns only; enforce
   it recursively for missing STRUCT children (including inside arrays and maps) without
   bypassing type validation or changing existing NULL projection.

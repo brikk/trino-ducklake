@@ -571,26 +571,68 @@ internal class TestDucklakePartitionValueContract {
     }
 
     @Test
-    fun parseDateEnforcesSignedIntEpochDayBounds() {
-        val minValid = LocalDate.ofEpochDay(Int.MIN_VALUE.toLong()).toString()
-        val maxValid = LocalDate.ofEpochDay(Int.MAX_VALUE.toLong()).toString()
-        val parsedMin = DucklakePartitionValueParser.parseIdentity(DATE, minValid)
-        val parsedMax = DucklakePartitionValueParser.parseIdentity(DATE, maxValid)
-        assertThat(parsedMin).isEqualTo(Int.MIN_VALUE.toLong())
-        assertThat(parsedMax).isEqualTo(Int.MAX_VALUE.toLong())
-        // Both boundary values must serialize into Trino DATE blocks without throwing.
-        assertThat(DATE.getInt(writeNativeValue(DATE, parsedMin), 0)).isEqualTo(Int.MIN_VALUE)
-        assertThat(DATE.getInt(writeNativeValue(DATE, parsedMax), 0)).isEqualTo(Int.MAX_VALUE)
+    fun parseDateEnforcesDuckdbCalendarRangeAndGrammarBounds() {
+        // DuckDB 2.0.1 finite DATE bounds (date.hpp): -5877641-06-25 (-2^31+2) .. 5881580-07-10 (2^31-2).
+        val minEpochDay = LocalDate.of(-5877641, 6, 25).toEpochDay()
+        val maxEpochDay = LocalDate.of(5881580, 7, 10).toEpochDay()
+        assertThat(minEpochDay).isEqualTo(Int.MIN_VALUE.toLong() + 2L)
+        assertThat(maxEpochDay).isEqualTo(Int.MAX_VALUE.toLong() - 1L)
 
-        val overflowDates = listOf(
-            LocalDate.ofEpochDay(Int.MAX_VALUE.toLong() + 1L).toString(),
-            LocalDate.ofEpochDay(Int.MIN_VALUE.toLong() - 1L).toString(),
-            "+999999999-01-01",
+        val parsedMinIso = DucklakePartitionValueParser.parseIdentity(DATE, "-5877641-06-25")
+        val parsedMinBc = DucklakePartitionValueParser.parseIdentity(DATE, "5877642-06-25 (BC)")
+        val parsedMax = DucklakePartitionValueParser.parseIdentity(DATE, "5881580-07-10")
+        assertThat(parsedMinIso).isEqualTo(minEpochDay)
+        assertThat(parsedMinBc).isEqualTo(minEpochDay)
+        assertThat(parsedMax).isEqualTo(maxEpochDay)
+        assertThat(DucklakePartitionValueParser.parseIdentity(DATE, "10000-01-01"))
+            .isEqualTo(LocalDate.of(10000, 1, 1).toEpochDay())
+        // Both DuckDB boundary values must serialize into Trino DATE blocks without throwing.
+        assertThat(DATE.getInt(writeNativeValue(DATE, parsedMinIso), 0)).isEqualTo(minEpochDay.toInt())
+        assertThat(DATE.getInt(writeNativeValue(DATE, parsedMax), 0)).isEqualTo(maxEpochDay.toInt())
+
+        // Just-outside DuckDB bounds (including Trino's extreme Int endpoints) must fail loudly.
+        val outOfRangeDates = listOf(
+            "5881580-07-11",
+            "-5877641-06-24",
+            "-5877641-06-23",
+            "5877642-06-24 (BC)",
+            "999999999-01-01",
             "-999999999-01-01",
         )
-        for (badDate in overflowDates) {
+        for (badDate in outOfRangeDates) {
             assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(DATE, badDate) }
-                .`as`("DATE epoch-day overflow must fail for %s", badDate)
+                .`as`("DATE DuckDB calendar range overflow must fail for %s", badDate)
+                .isInstanceOf(ArithmeticException::class.java)
+        }
+        // Leading '+' extended years and infinity sentinels must fail loudly.
+        for (badFormat in listOf("+10000-01-01", "+2024-01-15", "+5881580-07-10", "+999999999-01-01", "infinity", "-infinity")) {
+            assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(DATE, badFormat) }
+                .`as`("DATE DuckDB grammar must reject %s", badFormat)
+                .isInstanceOf(java.time.DateTimeException::class.java)
+        }
+    }
+
+    @Test
+    fun parseTimestampWithTimeZoneEnforcesTrino52BitPackedMillisBounds() {
+        val tzType = io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS
+        val minPackedMillis = -(1L shl 51)
+        val maxPackedMillis = (1L shl 51) - 1L
+
+        val minParsed = DucklakePartitionValueParser.parseIdentity(tzType, "69388-04-22 (BC) 03:45:14.752000+00")
+        val maxParsed = DucklakePartitionValueParser.parseIdentity(tzType, "73326-09-11 20:14:45.247999+00")
+        assertThat(tzType.getObject(writeNativeValue(tzType, minParsed), 0))
+            .isEqualTo(io.trino.spi.type.LongTimestampWithTimeZone.fromEpochMillisAndFraction(minPackedMillis, 0, io.trino.spi.type.TimeZoneKey.UTC_KEY))
+        assertThat(tzType.getObject(writeNativeValue(tzType, maxParsed), 0))
+            .isEqualTo(io.trino.spi.type.LongTimestampWithTimeZone.fromEpochMillisAndFraction(maxPackedMillis, 999_000_000, io.trino.spi.type.TimeZoneKey.UTC_KEY))
+
+        for (outOfRange in listOf(
+            "69388-04-22 (BC) 03:45:14.751999+00",
+            "73326-09-11 20:14:45.248000+00",
+            "294247-01-10 04:00:54.775806+00",
+            "290309-12-21 (BC) 19:59:05.224192+00",
+        )) {
+            assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(tzType, outOfRange) }
+                .`as`("TIMESTAMPTZ outside Trino 52-bit packed millis must fail loudly for %s", outOfRange)
                 .isInstanceOf(ArithmeticException::class.java)
         }
     }

@@ -137,7 +137,7 @@ object DucklakePartitionComputer {
         when (type) {
             is DateType -> {
                 val days = DATE.getInt(block, position)
-                return LocalDate.ofEpochDay(days.toLong()).toString()
+                return LocalDate.ofEpochDay(days.toLong()).toString().removePrefix("+")
             }
             BOOLEAN -> return BOOLEAN.getBoolean(block, position).toString()
             TINYINT -> return TINYINT.getLong(block, position).toString()

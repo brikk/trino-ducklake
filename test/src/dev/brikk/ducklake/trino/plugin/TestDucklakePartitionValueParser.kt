@@ -127,7 +127,7 @@ class TestDucklakePartitionValueParser {
 
         assertThatThrownBy {
             DucklakePartitionValueParser.parseIdentity(tsType, "0000-01-01 (BC) 00:00:00")
-        }.isInstanceOf(IllegalArgumentException::class.java)
+        }.isInstanceOf(java.time.DateTimeException::class.java)
     }
 
     @Test

@@ -251,7 +251,8 @@ internal class DucklakePartitionPruner(
                 nonNullValue,
                 domain,
                 mapping.transform,
-                hiveContext.catalogColumnType)
+                hiveContext.catalogColumnType,
+                isHivePartition = true)
     }
 
     private fun partitionValueMatchesDomain(
@@ -259,10 +260,16 @@ internal class DucklakePartitionPruner(
             partitionValue: String,
             domain: Domain,
             transform: DucklakePartitionTransform,
-            catalogColumnType: String? = null): Boolean {
+            catalogColumnType: String? = null,
+            isHivePartition: Boolean = false): Boolean {
         try {
             if (transform.isIdentity()) {
-                return identityPartitionValueMatchesDomain(columnType, partitionValue, domain, catalogColumnType)
+                return identityPartitionValueMatchesDomain(
+                        columnType,
+                        partitionValue,
+                        domain,
+                        catalogColumnType,
+                        isHivePartition)
             }
             if (transform.isTemporal()) {
                 return DucklakeTemporalPartitionMatcher.partitionValueMatchesDomain(
@@ -281,21 +288,22 @@ internal class DucklakePartitionPruner(
     }
 
     /**
-     * Matches an identity partition value against [domain]. For `TIMESTAMP` and `TIMESTAMPTZ`,
-     * unsigned or `+`-prefixed positive-year values without an explicit `(BC)` era marker are
-     * ambiguous with legacy Trino metadata (where `yyyy` formatted year `0` as `0001`, `-43` as
-     * `0044`, `-9999` as `+10000`, etc.): test both the CE value and, if valid, its legacy BCE
-     * counterpart so matching BCE rows are never pruned while CE queries retain exact pruning.
-     * Exclude only when at least one valid interpretation proves non-match and no other
-     * interpretation matches or is unevaluable; if neither interpretation is valid (e.g.
-     * `0002-02-29`), retain conservatively.
+     * Matches an identity partition value against [domain]. For non-Hive `TIMESTAMP` and
+     * `TIMESTAMPTZ` catalog values, unsigned or `+`-prefixed positive-year values without an
+     * explicit `(BC)` era marker are ambiguous with legacy Trino metadata (where `yyyy` formatted
+     * year `0` as `0001`, `-43` as `0044`, `-9999` as `+10000`, etc.): test both the CE value and,
+     * if valid, its legacy BCE counterpart so matching BCE rows are never pruned while CE queries
+     * retain exact pruning. Hive-mapped columns (`isHivePartition = true`) use strict DuckDB
+     * temporal parsing directly (no legacy `+` BCE rewrite), retaining conservatively on any
+     * invalid legacy path value.
      */
     fun identityPartitionValueMatchesDomain(
             columnType: Type,
             partitionValue: String,
             domain: Domain,
-            catalogColumnType: String? = null): Boolean {
-        if (columnType !is TimestampType && columnType !is TimestampWithTimeZoneType) {
+            catalogColumnType: String? = null,
+            isHivePartition: Boolean = false): Boolean {
+        if (isHivePartition || (columnType !is TimestampType && columnType !is TimestampWithTimeZoneType)) {
             return domain.includesNullableValue(
                     DucklakePartitionValueParser.parseIdentity(columnType, partitionValue, catalogColumnType))
         }

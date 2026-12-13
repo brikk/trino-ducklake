@@ -225,4 +225,144 @@ class TestDucklakeTimestampValues {
         assertThat(DucklakeTimestampValues.parseForPruning(ts6, "10000-02-29 (BC) 00:00:00"))
                 .isEqualTo(ParsedIdentityTimestamp.InvalidCalendarDate)
     }
+
+    @Test
+    fun differentialCheckAgainstLiveDuckdbCastMatchesOnDateAndTimestampEdgeCases() {
+        val dateInputs = listOf(
+            "2024-01-15", "2024-1-5", "2024/01/15", "2024 01 15", " 2024-01-15 ",
+            "0001-01-01", "0000-01-01", "-0001-01-01", "0001-01-01 (BC)", "0044-03-15 (BC)",
+            "0000-01-01 (BC)", "-0001-01-01 (BC)", "1-1-1", "10000-01-01", "+10000-01-01",
+            "+2024-01-15", "-10000-01-01", "10000-01-01 (BC)",
+            "5881580-07-10", "5881580-07-11", "+5881580-07-10",
+            "-5877641-06-25", "-5877641-06-24", "-5877641-06-23",
+            "5877642-06-25 (BC)", "5877642-06-24 (BC)", "epoch",
+            "2024-01-15 10:30:00", "2024-01-15T10:30:00Z", "2024-01-15 24:00:00", "2024-01-15 24:00:01",
+            "2024-01-15 extra", "2024-02-29", "2023-02-29", "2024-13-01", "2024-01-32",
+            "２０２４-01-15", "2024-01-15T", "",
+        )
+        val tsInputs = listOf(
+            "2024-01-15 10:30:00", "2024-01-15T10:30:00", "2024-01-15", "2024-01-15 10:30",
+            "2024-1-5 9:5:3", "2024-01-15  10:30:00", "2024-01-15 10:30:00.", "2024-01-15 10:30:",
+            "2024-01-15 10:30:00.4", "2024-01-15 10:30:00.5", "1969-12-31 23:59:59.5", "1969-12-31 23:59:59.4",
+            "2024-01-15 10:30:00.1234", "2024-01-15 10:30:00.1235",
+            "2024-01-15 10:30:00.1234565", "2024-01-15 10:30:00.1234569", "2024-01-15 10:30:00.1234567899",
+            "2024-01-15 10:30:00+00", "2024-01-15 10:30:00+02", "2024-01-15 10:30:00+2",
+            "2024-01-15 10:30:00+0230", "2024-01-15 10:30:00+02:30", "2024-01-15 10:30:00-05:30:15",
+            "2024-01-15 10:30:00+25:00", "2024-01-15 10:30:00-25:00", "2024-01-15 10:30:00+23:60",
+            "2024-01-15 10:30:00+023015", "2024-01-15 10:30:00+02:3015",
+            "2024-01-15 10:30:00Z", "2024-01-15 10:30:00z", "2024-01-15 10:30:00 ", "2024-01-15 10:30:00+02 ",
+            "2024-01-15 10:30:00Z ", "2024-01-15 10:30:00 +02", "2024-01-15 10:30:00 Z",
+            "2024-01-15 10:30:00   UTC", "2024-01-15 10:30:00\tUTC", "2024-01-15\t10:30:00",
+            "2024-01-15 10:30:00 UTC", "2024-01-15 10:30:00 utc", "2024-01-15 10:30:00 America/New_York",
+            "2024-01-15 10:30:00 PST", "2024-07-15 10:30:00 PST", "2024-07-15 10:30:00 EST",
+            "2024-07-15 10:30:00 PDT", "2024-01-15 10:30:00 Etc/GMT+5",
+            "2024-03-10 02:30:00 America/New_York", "2024-11-03 01:30:00 America/New_York",
+            "2024-03-31 02:30:00 Europe/Berlin", "2024-10-27 02:30:00 Europe/Berlin",
+            "2024-01-15 10:30:00 Not/A_Zone", "2024-01-15t10:30:00",
+            "2024-01-15 24:00:00", "2024-01-15 24:00:00.000000001", "2024-01-15 24:00:01",
+            "2024-01-15 23:59:60", "2024-01-15 24:00:00+02",
+            "1969-12-31 23:59:59.123456789", "1969-12-31 23:59:59.500000", "1969-12-31 23:59:59.499999",
+            "1969-12-31 23:59:59.999500", "2024-01-15 10:30:00.9999999",
+            "10000-01-01 00:00:00", "+10000-01-01 00:00:00", "+10000-01-01 00:00:00+00", "+2024-01-15 00:00:00",
+            "10000-01-01 00:00:00+02", "0001-01-01 (BC) 00:00:00", "0001-01-01 (BC) 00:00:00+02",
+            "0001-01-01 (BC)T00:00:00", "0000-01-01 00:00:00", "0000-01-01 (BC) 00:00:00", "-0001-01-01 00:00:00",
+            "294247-01-10 04:00:54.499999", "294247-01-10 04:00:54.500000",
+            "294247-01-10 04:00:54.775499", "294247-01-10 04:00:54.775500",
+            "294247-01-10 04:00:54.775806", "294247-01-10 04:00:54.775807",
+            "73326-09-11 20:14:45.247999+00", "73326-09-11 20:14:45.248000+00",
+            "69388-04-22 (BC) 03:45:14.752000+00", "69388-04-22 (BC) 03:45:14.751999+00",
+            "290309-12-21 (BC) 19:59:06", "290309-12-21 (BC) 19:59:05.500001", "290309-12-21 (BC) 19:59:05.500000",
+            "290309-12-21 (BC) 19:59:05.224501", "290309-12-21 (BC) 19:59:05.224500",
+            "290309-12-21 (BC) 19:59:05.224192", "290309-12-21 (BC) 19:59:05.224193", "290309-12-21 (BC) 19:59:05.224194",
+            "2262-04-11 23:47:16.854775806", "2262-04-11 23:47:16.854775807",
+            "1677-09-21 00:12:43.145224192", "1677-09-21 00:12:43.145224193", "1677-09-21 00:12:43.145224194",
+            "epoch", "",
+        )
+        java.sql.DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+            conn.createStatement().use { it.execute("SET TimeZone = 'UTC'") }
+            verifyDifferentialTemporalType(
+                conn,
+                io.trino.spi.type.DateType.DATE,
+                "DATE",
+                "datediff('day', DATE '1970-01-01', TRY_CAST(? AS DATE))",
+                dateInputs,
+            )
+            val tsSpecs = listOf(
+                Triple(
+                    TimestampType.createTimestampType(0),
+                    "TIMESTAMP_S",
+                    "epoch_us(CAST(TRY_CAST(? AS TIMESTAMP_S) AS TIMESTAMP))",
+                ),
+                Triple(
+                    TimestampType.createTimestampType(3),
+                    "TIMESTAMP_MS",
+                    "epoch_us(CAST(TRY_CAST(? AS TIMESTAMP_MS) AS TIMESTAMP))",
+                ),
+                Triple(TimestampType.createTimestampType(6), "TIMESTAMP", "epoch_us(TRY_CAST(? AS TIMESTAMP))"),
+                Triple(TimestampType.createTimestampType(9), "TIMESTAMP_NS", "epoch_ns(TRY_CAST(? AS TIMESTAMP_NS))"),
+                Triple(
+                    TimestampWithTimeZoneType.createTimestampWithTimeZoneType(6),
+                    "TIMESTAMPTZ",
+                    "epoch_us(TRY_CAST(? AS TIMESTAMPTZ))",
+                ),
+            )
+            for ((trinoType, label, expr) in tsSpecs) {
+                verifyDifferentialTemporalType(conn, trinoType, label, expr, tsInputs)
+            }
+        }
+    }
+
+    private fun verifyDifferentialTemporalType(
+        conn: java.sql.Connection,
+        trinoType: io.trino.spi.type.Type,
+        label: String,
+        duckExpr: String,
+        inputs: List<String>,
+    ) {
+        conn.prepareStatement("SELECT $duckExpr").use { ps ->
+            for (raw in inputs) {
+                val duckUnits = queryDuckdbLong(ps, raw)
+                val expectedUnits = if (trinoType is TimestampWithTimeZoneType && duckUnits != null) {
+                    // Trino packs TIMESTAMP WITH TIME ZONE epochMillis in 52 signed bits across both
+                    // Trino 483 and 484; values outside that range must fail loudly rather than wrap.
+                    val ms = Math.floorDiv(duckUnits, 1_000L)
+                    if (((ms shl 12) shr 12) == ms) duckUnits else null
+                } else {
+                    duckUnits
+                }
+                val trinoUnits = evalTrinoTemporalUnits(trinoType, raw)
+                assertThat(trinoUnits)
+                    .`as`("DuckDB vs Trino %s mismatch on '%s'", label, raw)
+                    .isEqualTo(expectedUnits)
+            }
+        }
+    }
+
+    private fun queryDuckdbLong(ps: java.sql.PreparedStatement, raw: String): Long? {
+        ps.setString(1, raw)
+        return ps.executeQuery().use { rs ->
+            rs.next()
+            val v = rs.getObject(1)
+            if (v == null) null else (v as Number).toLong()
+        }
+    }
+
+    private fun evalTrinoTemporalUnits(type: io.trino.spi.type.Type, raw: String): Long? = try {
+        val parsed = DucklakePartitionValueParser.parseIdentity(type, raw)
+        when {
+            type is TimestampType && type.precision == 9 -> {
+                val lt = parsed as io.trino.spi.type.LongTimestamp
+                val nanos = lt.picosOfMicro / 1_000L
+                if (lt.epochMicros < 0L && nanos > 0L) (lt.epochMicros + 1L) * 1_000L - (1_000L - nanos)
+                else lt.epochMicros * 1_000L + nanos
+            }
+            type is TimestampWithTimeZoneType -> {
+                val tz = parsed as LongTimestampWithTimeZone
+                tz.epochMillis * 1_000L + tz.picosOfMilli / 1_000_000L
+            }
+            else -> parsed as Long
+        }
+    } catch (_: RuntimeException) {
+        null
+    }
 }

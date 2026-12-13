@@ -17,7 +17,6 @@ import io.airlift.slice.Slices
 import io.trino.spi.type.Type
 import io.trino.spi.type.VarcharType
 
-import java.time.LocalDate
 import java.util.Locale
 
 import io.trino.spi.type.BigintType.BIGINT
@@ -82,8 +81,8 @@ object DucklakePartitionValueParser
             } else {
                 parseDecimal(type, value)
             }
-            is TimestampType -> DucklakeTimestampValues.timestamp(value, type)
-            is TimestampWithTimeZoneType -> DucklakeTimestampValues.timestampWithTimeZone(value, type)
+            is TimestampType -> DucklakeDuckdbTemporalParser.parseTimestamp(type, value)
+            is TimestampWithTimeZoneType -> DucklakeDuckdbTemporalParser.parseTimestampWithTimeZone(type, value)
             else -> throw IllegalArgumentException("Unsupported partition value type: $type")
         }
 
@@ -136,9 +135,8 @@ object DucklakePartitionValueParser
     private fun trimAsciiSpace(value: String): String =
         value.trim { DucklakeDuckdbNumericParser.isAsciiSpace(it) }
 
-    // Trino DATE stores epoch days in a signed 32-bit Int (DateType.writeLong uses toIntExact).
     private fun parseDate(value: String): Long =
-        Math.toIntExact(LocalDate.parse(value).toEpochDay()).toLong()
+        DucklakeDuckdbTemporalParser.parseDate(value)
 
     private fun parseDecimal(type: DecimalType, value: String): Any =
         DucklakeDuckdbNumericParser.parseDecimal(type, value)

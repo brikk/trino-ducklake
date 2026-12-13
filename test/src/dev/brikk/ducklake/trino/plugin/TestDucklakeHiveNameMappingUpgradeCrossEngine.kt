@@ -16,6 +16,7 @@ package dev.brikk.ducklake.trino.plugin
 import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
 import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import org.junit.jupiter.api.parallel.Execution
@@ -174,17 +175,28 @@ class TestDucklakeHiveNameMappingUpgradeCrossEngine : AbstractDucklakeCrossEngin
     }
 
     @Test
-    fun addFilesAcceptsExactTrinoDateIntBoundariesAndProjectsCleanly() {
+    fun addFilesAcceptsExactDuckdbDateCalendarBoundariesAndProjectsCleanly() {
         val baseDir = getIsolatedCatalog().dataDir.parent.resolve("rv16_date_boundaries")
-        val minDate = LocalDate.ofEpochDay(Int.MIN_VALUE.toLong())
-        val maxDate = LocalDate.ofEpochDay(Int.MAX_VALUE.toLong())
+        // DuckDB 2.0.1 finite DATE range (date.hpp): -5877641-06-25 (-2^31+2) .. 5881580-07-10 (2^31-2).
+        val minDate = LocalDate.of(-5877641, 6, 25)
+        val maxDate = LocalDate.of(5881580, 7, 10)
+        val minLiteral = "-5877641-06-25"
+        val maxLiteral = "5881580-07-10"
         val minFile = writeParquet(
-            baseDir.resolve("d=$minDate").resolve("min_date.parquet"),
+            baseDir.resolve("d=$minLiteral").resolve("min_date.parquet"),
             "SELECT 1 AS id",
         )
         val maxFile = writeParquet(
-            baseDir.resolve("d=$maxDate").resolve("max_date.parquet"),
+            baseDir.resolve("d=$maxLiteral").resolve("max_date.parquet"),
             "SELECT 2 AS id",
+        )
+        val trinoIntMinFile = writeParquet(
+            baseDir.resolve("d=${LocalDate.ofEpochDay(Int.MIN_VALUE.toLong())}").resolve("int_min.parquet"),
+            "SELECT 3 AS id",
+        )
+        val trinoIntMaxFile = writeParquet(
+            baseDir.resolve("d=${LocalDate.ofEpochDay(Int.MAX_VALUE.toLong())}").resolve("int_max.parquet"),
+            "SELECT 4 AS id",
         )
 
         val tableName = "rv16_date_bounds"
@@ -197,9 +209,21 @@ class TestDucklakeHiveNameMappingUpgradeCrossEngine : AbstractDucklakeCrossEngin
                 .materializedRows.map { it.getField(0) to it.getField(1) }
             assertThat(rows).containsExactly(1 to minDate, 2 to maxDate)
 
-            assertScan("SELECT id FROM $table WHERE d = DATE '$minDate'", setOf(1), expectedSplits = 1L)
-            assertScan("SELECT id FROM $table WHERE d = DATE '$maxDate'", setOf(2), expectedSplits = 1L)
+            assertScan("SELECT id FROM $table WHERE d = DATE '$minLiteral'", setOf(1), expectedSplits = 1L)
+            assertScan("SELECT id FROM $table WHERE d = DATE '$maxLiteral'", setOf(2), expectedSplits = 1L)
             assertScan("SELECT id FROM $table WHERE d = DATE '2024-01-15'", emptySet(), expectedSplits = 0L)
+
+            // Same Trino-added DuckDB boundary files must read identically in DuckDB.
+            val duckRows = queryDuckdb("SELECT id, CAST(d AS VARCHAR) FROM ducklake_db.$table ORDER BY id") { rs ->
+                rs.getInt(1) to rs.getString(2)
+            }
+            assertThat(duckRows).containsExactly(1 to "5877642-06-25 (BC)", 2 to "5881580-07-10")
+
+            // Extreme Trino Int endpoints outside DuckDB's finite DATE range must fail pre-commit.
+            for (badFile in listOf(trinoIntMinFile, trinoIntMaxFile)) {
+                assertThatThrownBy { addHiveFiles(tableName, listOf(badFile)) }
+                    .isInstanceOf(RuntimeException::class.java)
+            }
         }
         finally {
             tryDropTable(table)

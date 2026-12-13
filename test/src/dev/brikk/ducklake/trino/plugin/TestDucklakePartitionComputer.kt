@@ -141,14 +141,28 @@ internal class TestDucklakePartitionComputer {
         assertThat(msEncoded).isEqualTo("0001-01-01 (BC) 00:00:00.123")
         assertThat(DucklakePartitionValueParser.parseIdentity(TIMESTAMP_MILLIS, msEncoded!!)).isEqualTo(msMicros)
 
-        // TIMESTAMP(9) (LongTimestamp in memory; Parquet INT64 nanos file-body overflow is a separate layer)
-        val nsSeconds = LocalDateTime.of(-1, 12, 31, 23, 59, 59).toEpochSecond(ZoneOffset.UTC)
-        val longTs = LongTimestamp(nsSeconds * 1_000_000L + 999_999L, 123_000)
-        val nsBlock = TIMESTAMP_NANOS.createBlockBuilder(null, 1).also { TIMESTAMP_NANOS.writeObject(it, longTs) }.build()
-        val nsEncoded = DucklakePartitionComputer.computePartitionValue(
-                TIMESTAMP_NANOS, nsBlock, 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR)
-        assertThat(nsEncoded).isEqualTo("0002-12-31 (BC) 23:59:59.999999123")
-        assertThat(DucklakePartitionValueParser.parseIdentity(TIMESTAMP_NANOS, nsEncoded!!)).isEqualTo(longTs)
+        // TIMESTAMP(9): valid DuckDB INT64-nanos range (1677-09-21 00:12:43.145224192 .. 2262-04-11 23:47:16.854775806)
+        // round-trips through both computePartitionValue and parseIdentity; BCE values outside INT64 nanos
+        // still format consistently in memory while parseIdentity enforces DuckDB's TIMESTAMP_NS bounds.
+        val validPreEpochNsSeconds = LocalDateTime.of(1969, 12, 31, 23, 59, 59).toEpochSecond(ZoneOffset.UTC)
+        val validLongTs = LongTimestamp(validPreEpochNsSeconds * 1_000_000L + 999_999L, 123_000)
+        val validNsBlock = TIMESTAMP_NANOS.createBlockBuilder(null, 1)
+                .also { TIMESTAMP_NANOS.writeObject(it, validLongTs) }.build()
+        val validNsEncoded = DucklakePartitionComputer.computePartitionValue(
+                TIMESTAMP_NANOS, validNsBlock, 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR)
+        assertThat(validNsEncoded).isEqualTo("1969-12-31 23:59:59.999999123")
+        assertThat(DucklakePartitionValueParser.parseIdentity(TIMESTAMP_NANOS, validNsEncoded!!)).isEqualTo(validLongTs)
+
+        val bceNsSeconds = LocalDateTime.of(-1, 12, 31, 23, 59, 59).toEpochSecond(ZoneOffset.UTC)
+        val bceLongTs = LongTimestamp(bceNsSeconds * 1_000_000L + 999_999L, 123_000)
+        val bceNsBlock = TIMESTAMP_NANOS.createBlockBuilder(null, 1)
+                .also { TIMESTAMP_NANOS.writeObject(it, bceLongTs) }.build()
+        val bceNsEncoded = DucklakePartitionComputer.computePartitionValue(
+                TIMESTAMP_NANOS, bceNsBlock, 0, DucklakePartitionTransform.IDENTITY, DucklakeTemporalPartitionEncoding.CALENDAR)
+        assertThat(bceNsEncoded).isEqualTo("0002-12-31 (BC) 23:59:59.999999123")
+        org.assertj.core.api.Assertions.assertThatThrownBy {
+            DucklakePartitionValueParser.parseIdentity(TIMESTAMP_NANOS, bceNsEncoded!!)
+        }.isInstanceOf(ArithmeticException::class.java)
     }
 
     @Test

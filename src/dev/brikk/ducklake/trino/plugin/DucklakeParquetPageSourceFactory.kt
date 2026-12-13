@@ -90,6 +90,9 @@ internal class DucklakeParquetPageSourceFactory(
                     "Data file '${ducklakeSplit.dataFilePath}' has format '$format', but this connector reads only " +
                             "parquet data files.")
         }
+        if (table is DucklakeTableHandle) {
+            DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.snapshotId)
+        }
         val inputFile: TrinoInputFile = fileSystem.newInputFile(DucklakeReadSupport.toLocation(ducklakeSplit.dataFilePath))
         val currentTree = if (table is DucklakeTableHandle)
             readStrategy.fileColumnTree(catalog, columnTrees, table.tableId, table.snapshotId)

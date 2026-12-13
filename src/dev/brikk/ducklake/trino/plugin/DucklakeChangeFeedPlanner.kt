@@ -625,6 +625,10 @@ internal class DucklakeChangeFeedPlanner(
         return try {
             val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
             catalog.queryReadSession(session.queryId) {
+                DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.startSnapshot)
+                if (table.endSnapshot != table.startSnapshot) {
+                    DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.endSnapshot)
+                }
                 parquetPageSources.create(split, syntheticHandle, readColumns, TupleDomain.all(), fileSystem,
                         files.get(resolvedPath, footerSize, fileFormat).metadata)
             }

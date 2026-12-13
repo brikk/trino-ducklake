@@ -604,6 +604,7 @@ class TestDucklakeColumnTreeCache {
                 arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
             when (method.name) {
                 "readSession" -> (args[0] as Supplier<*>).get()
+                "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(args[0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
                 "getAllColumnsWithParentage" -> {
                     val tableId = args[0] as Long
                     val snapshotId = args[1] as Long

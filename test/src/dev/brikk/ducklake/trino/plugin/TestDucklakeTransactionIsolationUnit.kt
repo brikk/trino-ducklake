@@ -27,11 +27,17 @@ import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.READ_
 import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.READ_SNAPSHOT_TIMESTAMP
 import io.airlift.json.JsonCodec
 import io.airlift.slice.Slices.utf8Slice
+import io.trino.filesystem.Location
+import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.TrinoFileSystemFactory
 import io.trino.filesystem.cache.NoopSplitAffinityProvider
 import io.trino.filesystem.memory.MemoryFileSystem
+import io.trino.parquet.writer.ParquetSchemaConverter
+import io.trino.parquet.writer.ParquetWriter
+import io.trino.parquet.writer.ParquetWriterOptions
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
+import io.trino.spi.Page
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT
 import io.trino.spi.TrinoException
@@ -50,8 +56,10 @@ import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone
 import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS
+import io.trino.spi.type.TypeUtils.writeNativeValue
 import io.trino.spi.type.VarcharType.VARCHAR
 import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
+import org.apache.parquet.format.CompressionCodec
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -452,6 +460,159 @@ class TestDucklakeTransactionIsolationUnit {
         tsTransactions.commit(tsTx)
     }
 
+    @Test
+    fun parquetWorkerAndLazyCdcFactoryRejectExpiredBoundSnapshotEvenWithCachedTreeWhileAllowingExpiredFileBeginSnapshot() {
+        val fs = FailureTrackingFileSystem()
+        val file10Path = "memory:///main/t1/f10.parquet"
+        val file11Path = "memory:///main/t1/f11.parquet"
+        val size10 = writeSingleBigintParquet(fs, file10Path, 100L)
+        val size11 = writeSingleBigintParquet(fs, file11Path, 200L)
+
+        val harness = VersionedCatalogHarness(
+                initialSnapshotId = 11L,
+                file10SizeBytes = size10,
+                file11SizeBytes = size11)
+        val config = DucklakeConfig().setDataPath("memory:///")
+        val splitManager = DucklakeSplitManager(
+                harness.catalog, config, DucklakePathResolver(harness.catalog, config), NoopSplitAffinityProvider())
+        val pageSourceProvider = DucklakePageSourceProvider(
+                TrinoFileSystemFactory { fs },
+                FileFormatDataSourceStats(),
+                ParquetReaderConfig().toParquetReaderOptions(),
+                harness.catalog,
+                config,
+                typeConverter)
+        val session = testingDucklakeSession()
+        val tx = DucklakeTransactionHandle()
+        val idColumn = DucklakeColumnHandle(1L, "id", BIGINT, true)
+        val handle10 = DucklakeTableHandle("main", "t1", 1L, 10L)
+        val handle11 = DucklakeTableHandle("main", "t1", 1L, 11L)
+
+        // Plan splits at snapshot 10 and warm the worker's DucklakeColumnTreeCache for (tableId=1, snapshotId=10).
+        val plannedSplits10 = allSplits(splitManager, handle10)
+        assertThat(plannedSplits10).hasSize(1)
+        val split10 = plannedSplits10.single()
+        assertThat(readSingleBigintPageSource(
+                pageSourceProvider.createPageSource(tx, session, split10, handle10, Optional.empty(), listOf(idColumn), DynamicFilter.EMPTY)))
+                .containsExactly(100L)
+
+        // Plan splits at surviving snapshot 11 (which references f10.parquet with beginSnapshot=10 and f11.parquet with beginSnapshot=11).
+        val plannedSplits11 = allSplits(splitManager, handle11)
+        val split10UnderLive11 = plannedSplits11.single { it.beginSnapshot == 10L }
+
+        // Expire snapshot 10 AFTER planning & warming the column-tree cache, while snapshot 11 remains active.
+        harness.expireSnapshot(10L)
+        val opensBeforeExpiredRead = fs.openedInputs.size
+
+        // Ordinary Parquet worker must fail explicitly for expired bound snapshot 10 even though its column tree is cached,
+        // and must also fail before loading column metadata on a cold provider cache.
+        val coldProvider = DucklakePageSourceProvider(
+                TrinoFileSystemFactory { fs },
+                FileFormatDataSourceStats(),
+                ParquetReaderConfig().toParquetReaderOptions(),
+                harness.catalog,
+                config,
+                typeConverter)
+        val columnLoadsBeforeExpiredRead = harness.allColumnsCalls.get()
+        for (provider in listOf(pageSourceProvider, coldProvider)) {
+            assertThatThrownBy {
+                provider.createPageSource(tx, session, split10, handle10, Optional.empty(), listOf(idColumn), DynamicFilter.EMPTY)
+            }
+                    .isInstanceOf(TrinoException::class.java)
+                    .satisfies({ error ->
+                        val trinoError = error as TrinoException
+                        assertThat(trinoError.errorCode).isEqualTo(TRANSACTION_CONFLICT.toErrorCode())
+                        assertThat(trinoError.message).contains("10")
+                    })
+        }
+        assertThat(harness.allColumnsCalls.get()).isEqualTo(columnLoadsBeforeExpiredRead)
+        assertThat(fs.openedInputs).hasSize(opensBeforeExpiredRead)
+
+        // Live snapshot 11 reading a file whose beginSnapshot (10) was expired MUST still succeed.
+        assertThat(readSingleBigintPageSource(
+                pageSourceProvider.createPageSource(
+                        tx, session, split10UnderLive11, handle11, Optional.empty(), listOf(idColumn), DynamicFilter.EMPTY)))
+                .containsExactly(100L)
+
+        // Lazy CDC factory: create ChangeFeedPageSource while snapshots 11..12 are active, then expire endSnapshot=11 before opening file.
+        harness.advanceHeadTo(12L)
+        val cdcHandleEnd11 = ChangeFeedTableHandle(
+                ChangeFeedType.INSERTIONS, "main", "t1", 1L, 11L, 11L, listOf(idColumn))
+        val cdcSourceEnd11 = pageSourceProvider.createPageSource(
+                tx, session, ChangeFeedSplit(1L), cdcHandleEnd11, Optional.empty(),
+                cdcHandleEnd11.outputColumns(), DynamicFilter.EMPTY)
+
+        // Also prepare a CDC source spanning [11, 12] to test startSnapshot expiring after createPageSource.
+        val cdcHandleRange11To12 = ChangeFeedTableHandle(
+                ChangeFeedType.INSERTIONS, "main", "t1", 1L, 11L, 12L, listOf(idColumn))
+        val cdcSourceRange11To12 = pageSourceProvider.createPageSource(
+                tx, session, ChangeFeedSplit(1L), cdcHandleRange11To12, Optional.empty(),
+                cdcHandleRange11To12.outputColumns(), DynamicFilter.EMPTY)
+
+        harness.expireSnapshot(11L)
+
+        // Opening the lazy CDC baseSource after endSnapshot=11 expired must fail explicitly.
+        cdcSourceEnd11.use { ps ->
+            assertThatThrownBy {
+                while (!ps.isFinished) {
+                    ps.nextSourcePage
+                }
+            }
+                    .isInstanceOf(TrinoException::class.java)
+                    .satisfies({ error ->
+                        val trinoError = error as TrinoException
+                        assertThat(trinoError.errorCode).isEqualTo(TRANSACTION_CONFLICT.toErrorCode())
+                        assertThat(trinoError.message).contains("11")
+                    })
+        }
+
+        // Opening the lazy CDC baseSource after startSnapshot=11 expired (even though endSnapshot=12 is live) must fail explicitly.
+        cdcSourceRange11To12.use { ps ->
+            assertThatThrownBy {
+                while (!ps.isFinished) {
+                    ps.nextSourcePage
+                }
+            }
+                    .isInstanceOf(TrinoException::class.java)
+                    .satisfies({ error ->
+                        val trinoError = error as TrinoException
+                        assertThat(trinoError.errorCode).isEqualTo(TRANSACTION_CONFLICT.toErrorCode())
+                        assertThat(trinoError.message).contains("11")
+                    })
+        }
+    }
+
+    private fun writeSingleBigintParquet(fs: TrinoFileSystem, path: String, value: Long): Long {
+        val location = Location.of(path)
+        val converter = ParquetSchemaConverter(listOf(BIGINT), listOf("id"), false, false)
+        ParquetWriter(
+                fs.newOutputFile(location).create(),
+                converter.messageType,
+                converter.primitiveTypes,
+                ParquetWriterOptions.builder().build(),
+                CompressionCodec.UNCOMPRESSED,
+                "test",
+                Optional.empty(),
+                Optional.empty()).use { writer ->
+            writer.write(Page(writeNativeValue(BIGINT, value)))
+        }
+        return fs.newInputFile(location).length()
+    }
+
+    private fun readSingleBigintPageSource(source: io.trino.spi.connector.ConnectorPageSource): List<Long> {
+        val values = mutableListOf<Long>()
+        source.use { ps ->
+            while (!ps.isFinished) {
+                val page = ps.nextSourcePage ?: continue
+                val block = page.getBlock(0)
+                for (pos in 0 until page.positionCount) {
+                    values += BIGINT.getLong(block, pos)
+                }
+            }
+        }
+        return values
+    }
+
     private fun newTransactionManager(catalog: DucklakeCatalog, config: DucklakeConfig): DucklakeTransactionManager =
             DucklakeTransactionManager(DucklakeMetadataFactory(
                     catalog,
@@ -462,9 +623,13 @@ class TestDucklakeTransactionIsolationUnit {
                     DucklakePathResolver(catalog, config),
                     config))
 
-    private class VersionedCatalogHarness(initialSnapshotId: Long) {
+    private class VersionedCatalogHarness(
+            initialSnapshotId: Long,
+            private val file10SizeBytes: Long = 128L,
+            private val file11SizeBytes: Long = 128L) {
         val totalCatalogCalls = AtomicInteger(0)
         val currentSnapshotCalls = AtomicInteger(0)
+        val allColumnsCalls = AtomicInteger(0)
         val createdSchemas = mutableListOf<String>()
         private val head = AtomicLong(initialSnapshotId)
         private val expiredSnapshots = mutableSetOf<Long>()
@@ -593,24 +758,48 @@ class TestDucklakeTransactionIsolationUnit {
                         else -> null
                     }
                 }
-                "getAllColumnsWithParentage" -> listOf(idCol)
+                "getAllColumnsWithParentage" -> {
+                    allColumnsCalls.incrementAndGet()
+                    listOf(idCol)
+                }
                 "getDataFiles" -> {
                     val snap = args[1] as Long
                     if (snap in expiredSnapshots) {
                         emptyList<DucklakeDataFile>()
                     } else {
                         val base = DucklakeDataFile(100L, 1L, 10L, null, 0L, "f10.parquet", true, "parquet",
-                                1L, 128L, 0L, 0L, null, null, null, null, null, null)
+                                1L, file10SizeBytes, 0L, 0L, null, null, null, null, null, null)
                         val later = DucklakeDataFile(101L, 1L, 11L, null, 0L, "f11.parquet", true, "parquet",
-                                1L, 128L, 0L, 1L, null, null, null, null, null, null)
+                                1L, file11SizeBytes, 0L, 1L, null, null, null, null, null, null)
                         if (snap >= 11L) listOf(base, later) else listOf(base)
                     }
                 }
+                "getDataFilesAddedBetween" -> {
+                    val start = args[1] as Long
+                    val end = args[2] as Long
+                    buildList {
+                        if (10L in start..end) {
+                            add(DucklakeDataFile(100L, 1L, 10L, null, 0L, "f10.parquet", true, "parquet",
+                                    1L, file10SizeBytes, 0L, 0L, null, null, null, null, null, null))
+                        }
+                        if (11L in start..end) {
+                            add(DucklakeDataFile(101L, 1L, 11L, null, 0L, "f11.parquet", true, "parquet",
+                                    1L, file11SizeBytes, 0L, 1L, null, null, null, null, null, null))
+                        }
+                    }
+                }
+                "getTableById" -> when (args[0] as Long) {
+                    1L -> t1
+                    2L -> t2
+                    3L -> tLater
+                    else -> null
+                }
+                "getPartitionSpecs", "getDeletionsBetween", "getInlinedFileDeletesBetween" -> emptyList<Any>()
                 "getInlinedDataInfos" -> emptyList<Any>()
                 "getTableColumns" -> listOf(idCol)
                 "getColumnComments" -> emptyMap<Long, String>()
                 "getTableComment" -> null
-                "hasInlinedDeletes" -> false
+                "hasInlinedDeletes", "hasPartialDeleteFilesRequiringSnapshotFilter" -> false
                 "getLiveRowCount" -> 0L
                 "getDataPath" -> "memory:///"
                 "getSpecVersion" -> "1.0"

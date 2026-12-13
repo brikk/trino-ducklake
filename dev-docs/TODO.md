@@ -26,12 +26,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Values, history and transactions
 
-- [ ] RV-07: `rewrite_data_files` builds column handles without `initialDefault`, so files from
-  before `ADD COLUMN ... DEFAULT` are rewritten with NULL. Pass the default; add a cross-engine
-  test with files from before and after the ADD.
-- [ ] RV-06: partial `rewrite_data_files` writes only the current schema; values of columns
-  (or nested fields) dropped since a retained snapshot are lost. Refuse partial rewrite then,
-  or keep the historical physical schema.
 - [ ] RV-09a: SERIALIZABLE is advertised, but the 1.0 path resolves the current snapshot on each
   call (`DucklakeSnapshotResolver`). Pin the default snapshot per transaction or stop claiming it.
 - [ ] RV-14a-d adoption: shared per-file mappings, partition constants, inline era-aware
@@ -42,25 +36,12 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
   values; split planning drops explicit NULL partition values, which then fall back to
   `initialDefault`. Use one decode rule for registration, projection and pruning, with distinct
   absent / NULL / empty-string states.
-- [ ] RV-13a: on 1.0 reads a name-map miss for a nested field falls back to the current name
-  (`DucklakeParquetTypeUtils`); after dropping and re-adding `s.x` the new field can read the
-  old value. A mapped miss must mean absent.
-- [ ] RV-13b: on 1.0 reads a struct whose current children are all physically absent becomes
-  NULL instead of a non-NULL row of NULL children. Use the parent's definition levels.
 - [ ] RV-17a: current column defaults are not exposed through `ColumnMetadata`, so Trino INSERT
   writes NULL for an omitted column that has a DuckDB `DEFAULT`. Expose supported current
   defaults (distinct from initial defaults).
-- [ ] RV-17b: nested inline initial defaults that fail to parse become NULL
-  (`InlinedNestedFieldMapper`, `runCatching {}.getOrNull()`); UUID/BLOB/TIME defaults are
-  refused rather than decoded. Fail loudly; decode those types.
 
 ### Reads, types and statistics
 
-- [ ] A row-group predicate on a column promoted `REAL -> DOUBLE` fails the scan of REAL-era
-  files: `TupleDomainParquetPredicate` casts the file's Float statistics to Double
-  (`ParquetCorruptionException: Corrupted statistics`). Skip the Parquet domain for columns read
-  through a widening coercion. Reproduced by any `WHERE c = <double>` on such a table; possibly
-  the cause of the `stats/float_to_double_retype_stats.test` mirror errors (unverified).
 - [ ] RV-20a: written DOUBLE statistics drop `-Infinity` (row groups `[-Infinity,-2]` and
   `[-1,-0.5]` give min `-1.0`): `DucklakeStatsExtractor` uses the catalog's
   `DucklakeStatTypes.compare`, which falls back to code-point order for non-finite values. Now
@@ -76,10 +57,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] RV-21a-c: bucket partitions hash microseconds for every timestamp precision and the
   widened signed value of unsigned types; DuckLake hashes the stored
   representation (`ducklake_murmur3.cpp`). Match per storage type and verify against DuckDB.
-- [ ] RV-22b-e: `DucklakeDeleteFileReader` skips NULL origin markers (rows stay visible), skips
-  NULL positions/snapshots outside the change feed, detects legacy schemas by the first integer
-  column, and finds the snapshot marker by name only (R-N6). Reject malformed markers, recognize
-  `pos` / legacy `row_id` explicitly, and resolve markers by field ID.
 - [ ] RV-18c/d: DuckDB-written UINT32/UINT64 Parquet has no unsigned decoding (`uint32 -> BIGINT`;
   `uint64 -> DECIMAL(20,0)` expects a decimal annotation). Add fixtures above the signed limit;
   decode or refuse. Corpus: `compaction/merge_adjacent_target_size_heuristics.test:64`
@@ -92,11 +69,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] RV-G08: 1.0 inline reads and `flush_inlined_data` still parse raw JDBC values, which is
   backend-sensitive (typed CAST strings); only 1.1 catalogs use the decoded API
   (`DucklakeInlinedRowCodec`). Move both to decoded catalog values.
-- [ ] RV-18i: 1.0 inline TIME/TIMETZ values fall back to a UTF-8 slice
-  (`DucklakeInlinedValueConverter`), so reads of inlined TIME rows and `flush_inlined_data` fail
-  with a ClassCastException. Convert to Trino's native values.
-- [ ] RV-18j: ALTER allows integer `-> REAL/DOUBLE`, but old integer files have no reader
-  coercion. Add one or disallow the promotion.
 - [ ] Files written before a DuckDB `ALTER ... TYPE` to HUGEINT or TIMESTAMP cannot be read:
   trino-parquet has no reader from the old physical type to the promoted Trino type and the
   scan fails with `Unsupported Trino column type (decimal(38,0)) for Parquet column ([c] optional

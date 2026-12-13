@@ -14,10 +14,13 @@
 package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
+import io.trino.spi.type.TimeType.TIME_MICROS
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
+import java.time.LocalTime
+import java.util.function.Supplier
 
 /**
  * Cross-engine regressions for Format 1.0 typed `initial_default` decoding (UUID, BLOB, TIME)
@@ -179,15 +182,17 @@ class TestDucklakeRewriteTypedDefaults : AbstractDucklakeCrossEngineTest() {
                             "ADD COLUMN s.t TIME DEFAULT TIME '07:08:09.654321'")
 
                     // Newer inlined rows with explicit NULLs and explicit non-NULL TIME/UUID/BLOB values.
-                    // Top-level t uses millisecond precision because catalog 0.19.0 legacy readInlinedData
-                    // materializes PG TIME via java.sql.Time; nested s.t retains full microsecond text.
                     statement.execute("INSERT INTO ducklake_db.$table VALUES " +
                             "(3, {'a': 30, 'u': NULL, 'b': NULL, 't': NULL}, NULL), " +
                             "(4, {'a': 40, 'u': UUID 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'b': '\\xDE\\xAD'::BLOB, " +
-                            "'t': TIME '23:59:59.000001'}, TIME '00:00:01.123000')")
+                            "'t': TIME '23:59:59.000001'}, TIME '00:00:01.123456')")
                 }
             }
             assertRowsStayedInlined(tableName, 4L)
+
+            // Verify the legacy catalog readInlinedData contract directly returns lossless TIME text
+            // (preserving full .123456 microseconds, never truncated java.sql.Time).
+            verifyDirectLegacyCatalogInlinedTime(tableName, "00:00:01.123456")
 
             val trinoQuery = """
                 SELECT
@@ -226,7 +231,7 @@ class TestDucklakeRewriteTypedDefaults : AbstractDucklakeCrossEngineTest() {
                     listOf<Any?>(3, null, false, 30, null, null, null),
                     listOf<Any?>(
                             4,
-                            "00:00:01.123000",
+                            "00:00:01.123456",
                             false,
                             40,
                             "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
@@ -242,6 +247,35 @@ class TestDucklakeRewriteTypedDefaults : AbstractDucklakeCrossEngineTest() {
         }
         finally {
             tryDropTable(table)
+        }
+    }
+
+    private fun verifyDirectLegacyCatalogInlinedTime(tableName: String, expectedTimeText: String) {
+        val isolated = getIsolatedCatalog()
+        val config = DucklakeConfig()
+                .setCatalogDatabaseUrl(isolated.jdbcUrl)
+                .setCatalogDatabaseUser(isolated.user)
+                .setCatalogDatabasePassword(isolated.password)
+                .setDataPath(isolated.dataDir.toAbsolutePath().toString())
+        JdbcDucklakeCatalog(config.toCatalogConfig()).use { catalog ->
+            catalog.readSession(Supplier {
+                val snapshot = catalog.currentSnapshotId
+                val table = checkNotNull(catalog.getTable("test_schema", tableName, snapshot))
+                val cols = catalog.getTableColumns(table.tableId, snapshot)
+                val idCol = cols.single { it.columnName == "id" }
+                val timeCol = cols.single { it.columnName == "t" }
+                val infos = catalog.getInlinedDataInfos(table.tableId, snapshot).filter { it.hasLiveRows }
+                val rawById = infos.flatMap { info ->
+                    catalog.readInlinedData(table.tableId, info.schemaVersion, snapshot, listOf(idCol, timeCol))
+                }.associate { row -> (row[0] as Number).toInt() to row[1] }
+
+                assertThat(rawById[3]).isNull()
+                assertThat(rawById[4])
+                        .`as`("legacy readInlinedData must return lossless String text for top-level TIME")
+                        .isEqualTo(expectedTimeText)
+                assertThat(DucklakeInlinedValueConverter.convertJdbcValue(rawById[4], TIME_MICROS))
+                        .isEqualTo(LocalTime.parse(expectedTimeText).toNanoOfDay() * 1_000L)
+            })
         }
     }
 

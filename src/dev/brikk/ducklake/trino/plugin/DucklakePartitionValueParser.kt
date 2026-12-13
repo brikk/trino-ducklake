@@ -59,7 +59,7 @@ object DucklakePartitionValueParser
             type == TINYINT -> java.lang.Byte.parseByte(value).toLong()
             type == DOUBLE -> java.lang.Double.parseDouble(value)
             type == REAL -> java.lang.Float.floatToIntBits(java.lang.Float.parseFloat(value)).toLong()
-            type == DATE -> LocalDate.parse(value).toEpochDay()
+            type == DATE -> parseDate(value)
             type == BOOLEAN -> parseBoolean(value)
             else -> parseWideType(type, value)
         }
@@ -72,6 +72,10 @@ object DucklakePartitionValueParser
             is TimestampWithTimeZoneType -> DucklakeTimestampValues.timestampWithTimeZone(value, type)
             else -> throw IllegalArgumentException("Unsupported partition value type: $type")
         }
+
+    // Trino DATE stores epoch days in a signed 32-bit Int (DateType.writeLong uses toIntExact).
+    private fun parseDate(value: String): Long =
+        Math.toIntExact(LocalDate.parse(value).toEpochDay()).toLong()
 
     // Reject scale mismatches and precision overflows instead of rounding or truncating catalog values.
     private fun parseDecimal(type: DecimalType, value: String): Any {

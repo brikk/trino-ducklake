@@ -69,6 +69,7 @@ import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import java.time.Instant
+import java.time.LocalDate
 import java.util.Optional
 import java.util.function.Supplier
 
@@ -584,5 +585,30 @@ internal class TestDucklakePartitionValueContract {
         // 4) Explicit Hive guard blocks body binding even if a conflicting physical entry is present.
         val hiveGuardSplit = hiveOnlySplit.copy(fieldIdToParquetSourceName = mapOf(1L to "region"))
         assertThat(readRegion(hiveGuardSplit)).containsExactly("us east")
+    }
+
+    @Test
+    fun parseDateEnforcesSignedIntEpochDayBounds() {
+        val minValid = LocalDate.ofEpochDay(Int.MIN_VALUE.toLong()).toString()
+        val maxValid = LocalDate.ofEpochDay(Int.MAX_VALUE.toLong()).toString()
+        val parsedMin = DucklakePartitionValueParser.parseIdentity(DATE, minValid)
+        val parsedMax = DucklakePartitionValueParser.parseIdentity(DATE, maxValid)
+        assertThat(parsedMin).isEqualTo(Int.MIN_VALUE.toLong())
+        assertThat(parsedMax).isEqualTo(Int.MAX_VALUE.toLong())
+        // Both boundary values must serialize into Trino DATE blocks without throwing.
+        assertThat(DATE.getInt(writeNativeValue(DATE, parsedMin), 0)).isEqualTo(Int.MIN_VALUE)
+        assertThat(DATE.getInt(writeNativeValue(DATE, parsedMax), 0)).isEqualTo(Int.MAX_VALUE)
+
+        val overflowDates = listOf(
+            LocalDate.ofEpochDay(Int.MAX_VALUE.toLong() + 1L).toString(),
+            LocalDate.ofEpochDay(Int.MIN_VALUE.toLong() - 1L).toString(),
+            "+999999999-01-01",
+            "-999999999-01-01",
+        )
+        for (badDate in overflowDates) {
+            assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(DATE, badDate) }
+                .`as`("DATE epoch-day overflow must fail for %s", badDate)
+                .isInstanceOf(ArithmeticException::class.java)
+        }
     }
 }

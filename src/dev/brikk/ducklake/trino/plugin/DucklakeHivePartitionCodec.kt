@@ -79,21 +79,28 @@ internal object DucklakeHivePartitionCodec {
             return value
         }
         val bytes = ByteArrayOutputStream(value.length)
+        var literalStart = 0
         var i = 0
         while (i < value.length) {
-            val c: Char = value[i]
-            if (c == '%' && i + 2 < value.length) {
+            if (value[i] == '%' && i + 2 < value.length) {
                 val hi: Int = Character.digit(value[i + 1], 16)
                 val lo: Int = Character.digit(value[i + 2], 16)
                 if (hi >= 0 && lo >= 0) {
+                    if (literalStart < i) {
+                        // Encode complete literal spans as UTF-8 so UTF-16 surrogate pairs
+                        // (e.g. supplementary emoji mixed with %20) are never split apart.
+                        bytes.write(value.substring(literalStart, i).toByteArray(Charsets.UTF_8))
+                    }
                     bytes.write((hi shl 4) + lo)
                     i += 3
+                    literalStart = i
                     continue
                 }
             }
-            // Literal character: emit its UTF-8 bytes verbatim (leaves `+` untouched).
-            bytes.write(c.toString().toByteArray(Charsets.UTF_8))
             i++
+        }
+        if (literalStart < value.length) {
+            bytes.write(value.substring(literalStart).toByteArray(Charsets.UTF_8))
         }
         return String(bytes.toByteArray(), Charsets.UTF_8)
     }

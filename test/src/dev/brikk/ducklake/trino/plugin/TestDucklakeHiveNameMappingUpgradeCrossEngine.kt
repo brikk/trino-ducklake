@@ -22,6 +22,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.sql.DriverManager
+import java.time.LocalDate
 
 /**
  * Cross-engine regressions for Hive name-map authority and pre-RV-16 legacy catalog upgrades:
@@ -191,6 +192,45 @@ class TestDucklakeHiveNameMappingUpgradeCrossEngine : AbstractDucklakeCrossEngin
             tryDropTable(partTable)
             tryDropTable(unpartTable)
             tryDropTable(unmappedCtrlTable)
+        }
+    }
+
+    @Test
+    fun addFilesAcceptsExactTrinoDateIntBoundariesAndProjectsCleanly() {
+        val baseDir = getIsolatedCatalog().dataDir.parent.resolve("rv16_date_boundaries")
+        val minDate = LocalDate.ofEpochDay(Int.MIN_VALUE.toLong())
+        val maxDate = LocalDate.ofEpochDay(Int.MAX_VALUE.toLong())
+        val minFile = writeParquet(
+            baseDir.resolve("d=$minDate").resolve("min_date.parquet"),
+            "SELECT 1 AS id",
+        )
+        val maxFile = writeParquet(
+            baseDir.resolve("d=$maxDate").resolve("max_date.parquet"),
+            "SELECT 2 AS id",
+        )
+
+        val tableName = "rv16_date_bounds"
+        val table = "test_schema.$tableName"
+        computeActual("CREATE TABLE $table (d DATE, id INTEGER) WITH (partitioned_by = ARRAY['d'])")
+        try {
+            computeActual(
+                "CALL ducklake.system.add_files(" +
+                    "schema_name => 'test_schema', " +
+                    "table_name => '$tableName', " +
+                    "files => ARRAY['$minFile', '$maxFile'], " +
+                    "hive_partitioning => true)",
+            )
+
+            val rows = computeActual("SELECT id, d FROM $table ORDER BY id")
+                .materializedRows.map { it.getField(0) to it.getField(1) }
+            assertThat(rows).containsExactly(1 to minDate, 2 to maxDate)
+
+            assertScan("SELECT id FROM $table WHERE d = DATE '$minDate'", setOf(1), expectedSplits = 1L)
+            assertScan("SELECT id FROM $table WHERE d = DATE '$maxDate'", setOf(2), expectedSplits = 1L)
+            assertScan("SELECT id FROM $table WHERE d = DATE '2024-01-15'", emptySet(), expectedSplits = 0L)
+        }
+        finally {
+            tryDropTable(table)
         }
     }
 

@@ -79,6 +79,18 @@ internal class TestDucklakeHivePartitionCodec {
     }
 
     @Test
+    fun decodePreservesSupplementaryAndMultibyteLiteralsMixedWithPercentEscapes() {
+        assertThat(DucklakeHivePartitionCodec.decode("🌍%20east")).isEqualTo("🌍 east")
+        assertThat(DucklakeHivePartitionCodec.decode("a%20🌍%2Fb")).isEqualTo("a 🌍/b")
+        assertThat(DucklakeHivePartitionCodec.decode("café%20🌍+日本語%25")).isEqualTo("café 🌍+日本語%")
+        assertThat(DucklakeHivePartitionCodec.decode("%F0%9F%8C%8D%20east")).isEqualTo("🌍 east")
+        assertThat(DucklakeHivePartitionCodec.decode("🌍%2")).isEqualTo("🌍%2")
+        assertThat(DucklakeHivePartitionCodec.decode("🌍%zz")).isEqualTo("🌍%zz")
+        assertThat(DucklakeHivePartitionCodec.decode("%20+a%2")).isEqualTo(" +a%2")
+        assertThat(DucklakeHivePartitionCodec.decode("🌍")).isEqualTo("🌍")
+    }
+
+    @Test
     fun sentinelEncodesToItself() {
         // All chars in the NULL sentinel are unreserved, so a genuine value equal to it is
         // byte-identical to the NULL marker on disk (a hive-format ambiguity we match DuckDB on).

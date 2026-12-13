@@ -50,6 +50,8 @@ class TestDucklakePartitionValuesCrossEngine : AbstractDucklakeCrossEngineTest()
             "k%3Dv" to "2024-04-01%2012%3A00%3A00" to (4 to "equals"),
             "a+b" to "2024-05-01%2006%3A00%3A00" to (5 to "plus"),
             "caf%C3%A9" to "2024-06-01%2018%3A45%3A00" to (6 to "unicode"),
+            "🌍%20east" to "2024-07-01%2009%3A00%3A00" to (7 to "emoji_mixed"),
+            "🌍%zz" to "2024-08-01%2010%3A00%3A00" to (8 to "emoji_malformed"),
         )
         val parquetPaths = files.map { (keys, row) ->
             val (encodedRegion, encodedTs) = keys
@@ -73,15 +75,18 @@ class TestDucklakePartitionValuesCrossEngine : AbstractDucklakeCrossEngineTest()
                     "hive_partitioning => true)",
             )
 
-            // Catalog must store decoded values, never raw percent-escapes.
+            // Catalog must store decoded values, never raw percent-escapes or corrupted surrogates.
             val storedRegions = storedPartitionValues("rv16a_encoded_part", 0)
             assertThat(storedRegions)
-                .containsExactlyInAnyOrder("us east", "a/b", "50% off", "k=v", "a+b", "café")
-                .doesNotContain("us%20east", "a%2Fb", "50%25%20off", "k%3Dv", "caf%C3%A9")
+                .containsExactlyInAnyOrder("us east", "a/b", "50% off", "k=v", "a+b", "café", "🌍 east", "🌍%zz")
+                .doesNotContain("us%20east", "a%2Fb", "50%25%20off", "k%3Dv", "caf%C3%A9", "?? east", "??%zz")
 
             // Projection + pruning must match decoded values and reject raw escaped spellings.
             assertScan("SELECT id FROM $table WHERE \"my region\" = 'us east'", setOf(1), expectedSplits = 1L)
             assertScan("SELECT id FROM $table WHERE \"my region\" = 'us%20east'", emptySet(), expectedSplits = 0L)
+            assertScan("SELECT id FROM $table WHERE \"my region\" = '🌍 east'", setOf(7), expectedSplits = 1L)
+            assertScan("SELECT id FROM $table WHERE \"my region\" = '?? east'", emptySet(), expectedSplits = 0L)
+            assertScan("SELECT id FROM $table WHERE \"my region\" = '🌍%zz'", setOf(8), expectedSplits = 1L)
             assertThat(computeScalar("SELECT id FROM $table WHERE \"my region\" = 'us east'")).isEqualTo(1)
             assertThat(computeScalar("SELECT count(*) FROM $table WHERE \"my region\" = 'us%20east'")).isEqualTo(0L)
             assertThat(computeScalar("SELECT id FROM $table WHERE \"my region\" = 'a/b'")).isEqualTo(2)
@@ -106,14 +111,16 @@ class TestDucklakePartitionValuesCrossEngine : AbstractDucklakeCrossEngineTest()
                 Triple(4, "k=v", LocalDateTime.parse("2024-04-01T12:00:00")),
                 Triple(5, "a+b", LocalDateTime.parse("2024-05-01T06:00:00")),
                 Triple(6, "café", LocalDateTime.parse("2024-06-01T18:45:00")),
+                Triple(7, "🌍 east", LocalDateTime.parse("2024-07-01T09:00:00")),
+                Triple(8, "🌍%zz", LocalDateTime.parse("2024-08-01T10:00:00")),
             )
 
             // Cross-engine verification: DuckDB reads and filters the exact same decoded values.
             val duckRows = queryDuckdb(
                 "SELECT id, \"my region\" FROM ducklake_db.$table " +
-                    "WHERE \"my region\" IN ('us east', 'a/b', 'café') ORDER BY id",
+                    "WHERE \"my region\" IN ('us east', 'a/b', 'café', '🌍 east') ORDER BY id",
             ) { rs -> rs.getInt(1) to rs.getString(2) }
-            assertThat(duckRows).containsExactly(1 to "us east", 2 to "a/b", 6 to "café")
+            assertThat(duckRows).containsExactly(1 to "us east", 2 to "a/b", 6 to "café", 7 to "🌍 east")
 
             val rawEscapedCount = queryDuckdb(
                 "SELECT count(*) FROM ducklake_db.$table WHERE \"my region\" = 'us%20east'",
@@ -303,7 +310,11 @@ class TestDucklakePartitionValuesCrossEngine : AbstractDucklakeCrossEngineTest()
         val cases = listOf(
             Triple("rv16e_int", "p INTEGER", listOf("p=not-an-int", "p=12.5", "p=")),
             Triple("rv16e_bool", "p BOOLEAN", listOf("p=maybe", "p=")),
-            Triple("rv16e_date", "p DATE", listOf("p=2024-02-30", "p=not-a-date", "p=")),
+            Triple("rv16e_date", "p DATE", listOf(
+                "p=2024-02-30", "p=not-a-date", "p=",
+                "p=+999999999-01-01", "p=%2B999999999-01-01", "p=-999999999-01-01",
+                "p=+5881580-07-12", "p=-5877641-06-22",
+            )),
             Triple("rv16e_dec", "p DECIMAL(5, 2)", listOf("p=1.234", "p=999999.99", "p=abc", "p=")),
             Triple("rv16e_dbl", "p DOUBLE", listOf("p=not-a-double", "p=")),
             Triple("rv16e_ts", "p TIMESTAMP(6)", listOf("p=not-a-ts", "p=")),

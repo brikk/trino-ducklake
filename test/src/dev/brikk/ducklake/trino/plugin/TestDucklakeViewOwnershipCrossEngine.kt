@@ -18,11 +18,14 @@ import dev.brikk.ducklake.catalog.DucklakeDeleteFragment
 import dev.brikk.ducklake.catalog.DucklakeView
 import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
+import dev.brikk.ducklake.catalog.LogicalConflictException
+import dev.brikk.ducklake.catalog.ViewMetadataPrecondition
 import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.READ_SNAPSHOT_ID
 import io.airlift.json.JsonCodec
 import io.trino.Session
 import io.trino.spi.StandardErrorCode.ALREADY_EXISTS
 import io.trino.spi.StandardErrorCode.INVALID_VIEW
+import io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.connector.ConnectorViewDefinition
@@ -38,6 +41,9 @@ import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
 import java.sql.Connection
 import java.util.Optional
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Cross-engine view ownership regressions (A-02):
@@ -417,6 +423,101 @@ class TestDucklakeViewOwnershipCrossEngine : AbstractDucklakeCrossEngineTest() {
             for (name in listOf(owned, unreadableReplace, unreadableDrop, variantReplace, variantDrop, variantDirectDrop)) {
                 tryDropTrinoView("test_schema.$name")
             }
+        }
+    }
+
+    @Test
+    fun parkedViewColumnCommentConflictsAgainstRealTrinoSqlReplaceOnPostgres() {
+        val viewName = "cas_pg_lead_race"
+        val trinoName = "test_schema.$viewName"
+        val schemaTableName = SchemaTableName("test_schema", viewName)
+
+        try {
+            computeActual("CREATE VIEW $trinoName AS SELECT 1 AS old_col")
+
+            val parked = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val config = isolatedConfig()
+            val connectorSession = TestingConnectorSession.builder()
+                .setPropertyMetadata(DucklakeSessionProperties().getSessionProperties())
+                .build()
+
+            JdbcDucklakeCatalog(config.toCatalogConfig()).use { rawCatalog ->
+                val parkedCatalog = object : DucklakeCatalog by rawCatalog {
+                    override fun setViewTag(
+                        schemaName: String,
+                        viewName: String,
+                        tagKey: String,
+                        tagValue: String?,
+                        precondition: ViewMetadataPrecondition,
+                    ) {
+                        parked.countDown()
+                        assertThat(resume.await(10, TimeUnit.SECONDS)).isTrue()
+                        rawCatalog.setViewTag(schemaName, viewName, tagKey, tagValue, precondition)
+                    }
+                }
+                val metadata = DucklakeMetadataFactory(
+                    parkedCatalog,
+                    DucklakeTypeConverter(TESTING_TYPE_MANAGER),
+                    DucklakeSnapshotResolver(parkedCatalog, config),
+                    JsonCodec.jsonCodec(DucklakeWriteFragment::class.java),
+                    JsonCodec.jsonCodec(DucklakeDeleteFragment::class.java),
+                    DucklakePathResolver(parkedCatalog, config),
+                    config,
+                ).create()
+
+                val executor = Executors.newSingleThreadExecutor()
+                try {
+                    val failureFuture = executor.submit<Throwable?> {
+                        try {
+                            metadata.setViewColumnComment(
+                                connectorSession,
+                                schemaTableName,
+                                "old_col",
+                                Optional.of("stale v1 col comment"),
+                            )
+                            null
+                        }
+                        catch (t: Throwable) {
+                            t
+                        }
+                    }
+                    assertThat(parked.await(10, TimeUnit.SECONDS)).isTrue()
+                    try {
+                        computeActual("CREATE OR REPLACE VIEW $trinoName AS SELECT 2 AS new_col")
+                        computeActual("COMMENT ON VIEW $trinoName IS 'v2 comment'")
+                    }
+                    finally {
+                        resume.countDown()
+                    }
+                    val failure = failureFuture.get(10, TimeUnit.SECONDS)
+                    assertThat(failure)
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasCauseInstanceOf(LogicalConflictException::class.java)
+                    assertThat((failure as TrinoException).errorCode).isEqualTo(TRANSACTION_CONFLICT.toErrorCode())
+                }
+                finally {
+                    resume.countDown()
+                    executor.shutdownNow()
+                }
+            }
+
+            assertThat(computeScalar("SELECT new_col FROM $trinoName")).isEqualTo(2)
+            assertThat(computeActual("SHOW CREATE VIEW $trinoName").onlyValue as String)
+                .contains("COMMENT 'v2 comment'")
+            withCatalog { catalog ->
+                val active = requireNotNull(catalog.getView("test_schema", viewName, catalog.currentSnapshotId))
+                assertThat(active.columnAliases).containsExactly("new_col")
+                assertThat(active.comment).isEqualTo("v2 comment")
+                assertThat(active.tags).doesNotContainKey(DucklakeTrinoViewCodec.TAG_COLUMN_COMMENTS)
+            }
+            createDuckdbConnection().use { duck ->
+                assertThat(queryLong(duck, "SELECT count(*) FROM ducklake_snapshots('ducklake_db')"))
+                    .isGreaterThan(0L)
+            }
+        }
+        finally {
+            tryDropTrinoView(trinoName)
         }
     }
 

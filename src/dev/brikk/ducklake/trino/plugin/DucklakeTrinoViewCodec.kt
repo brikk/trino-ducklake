@@ -80,9 +80,7 @@ internal object DucklakeTrinoViewCodec {
         val tags = LinkedHashMap<String, String?>()
         tags[DucklakeView.COMMENT_TAG_KEY] = definition.comment.orElse(null)
         tags[TAG_COLUMN_TYPES] = DucklakeQuotedList.encode(columns.map { it.type.id })
-        if (columns.any { it.comment.isPresent }) {
-            tags[TAG_COLUMN_COMMENTS] = DucklakeQuotedList.encode(columns.map { it.comment.orElse("") })
-        }
+        encodeColumnComments(columns)?.let { tags[TAG_COLUMN_COMMENTS] = it }
         tags[TAG_CATALOG] = definition.catalog.orElse(null)
         tags[TAG_SCHEMA] = definition.schema.orElse(null)
         tags[TAG_OWNER] = definition.owner.orElse(null)
@@ -92,6 +90,15 @@ internal object DucklakeTrinoViewCodec {
         }
         return Encoded(columns.map { it.name }, tags)
     }
+
+    /** Encodes [TAG_COLUMN_COMMENTS] aligned with [columns], or returns `null` when no column has a comment. */
+    fun encodeColumnComments(columns: List<ViewColumn>): String? =
+        if (columns.any { it.comment.isPresent }) {
+            DucklakeQuotedList.encode(columns.map { it.comment.orElse("") })
+        }
+        else {
+            null
+        }
 
     /**
      * Rebuilds the definition, or throws [TrinoException] ([INVALID_VIEW]) with a precise

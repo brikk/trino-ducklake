@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableMap
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeView
+import dev.brikk.ducklake.catalog.ViewMetadataPrecondition
 import dev.brikk.ducklake.trino.plugin.DucklakeCatalogExceptions.translateCatalogExceptions
 import io.airlift.log.Logger
 import io.trino.spi.StandardErrorCode.ALREADY_EXISTS
@@ -106,28 +107,27 @@ internal class DucklakeViewMetadata(
 
     fun createView(viewName: SchemaTableName, definition: ConnectorViewDefinition, replace: Boolean)
     {
-        // An existing Trino-family view is replaced in one catalog snapshot, so readers never see
-        // it missing and a failed replace leaves the old definition. A hidden non-Trino view
-        // (e.g. dialect = 'duckdb') is owned by another engine and must not be overwritten; atomic
-        // ownership enforcement across concurrent writers requires catalog-side CAS (separate work).
-        // A concurrent DROP between this check and the replace fails the statement rather than
-        // silently creating the view.
-        val existing = if (replace) {
-            catalog.getView(viewName.schemaName, viewName.tableName, catalog.currentSnapshotId)
-        }
-        else {
-            null
-        }
-        if (existing != null) {
-            if (!isViewAccessible(existing)) {
-                throw TrinoException(
-                    ALREADY_EXISTS,
-                    "View $viewName already exists with non-Trino dialect '${existing.dialect}' " +
-                        "and cannot be replaced from Trino",
-                )
+        // An existing Trino-family view is replaced in one catalog snapshot with an optimistic
+        // CAS precondition, so readers never see it missing, a failed replace leaves the old
+        // definition, and concurrent replacements, drops, or non-Trino dialect swaps fail with a
+        // conflict rather than silently overwriting. A hidden non-Trino view (e.g. dialect =
+        // 'duckdb') is owned by another engine and must not be overwritten. A concurrent DROP
+        // between this check and the replace fails the statement rather than silently creating
+        // the view.
+        if (replace) {
+            val readSnapshotId = catalog.currentSnapshotId
+            val existing = catalog.getView(viewName.schemaName, viewName.tableName, readSnapshotId)
+            if (existing != null) {
+                if (!isViewAccessible(existing)) {
+                    throw TrinoException(
+                        ALREADY_EXISTS,
+                        "View $viewName already exists with non-Trino dialect '${existing.dialect}' " +
+                            "and cannot be replaced from Trino",
+                    )
+                }
+                replaceTrinoView(viewName, definition, ViewMetadataPrecondition.fromRead(existing, readSnapshotId))
+                return
             }
-            replaceTrinoView(viewName, definition)
-            return
         }
 
         // sql = the Trino SQL, dialect = 'trino', column_aliases = the spec quoted list of column
@@ -176,48 +176,55 @@ internal class DucklakeViewMetadata(
 
     fun setViewComment(session: ConnectorSession, viewName: SchemaTableName, comment: Optional<String>)
     {
-        val definition: ConnectorViewDefinition = getRequiredViewDefinition(session, viewName)
-        val updated = ConnectorViewDefinition(
-                definition.originalSql,
-                definition.catalog,
-                definition.schema,
-                definition.columns,
-                comment,
-                definition.owner,
-                definition.isRunAsInvoker,
-                definition.path
-        )
-
-        replaceTrinoView(viewName, updated)
+        val current = readMutableTrinoView(session, viewName)
+        DucklakeTrinoViewCodec.decode(current.view, viewName)
+        val precondition = ViewMetadataPrecondition.fromRead(current.view, current.snapshotId)
+        translateCatalogExceptions {
+            catalog.setViewTag(
+                viewName.schemaName,
+                viewName.tableName,
+                DucklakeView.COMMENT_TAG_KEY,
+                comment.orElse(null),
+                precondition,
+            )
+        }
     }
 
     fun setViewColumnComment(session: ConnectorSession, viewName: SchemaTableName, columnName: String, comment: Optional<String>)
     {
-        val definition: ConnectorViewDefinition = getRequiredViewDefinition(session, viewName)
+        val current = readMutableTrinoView(session, viewName)
+        val definition = DucklakeTrinoViewCodec.decode(current.view, viewName)
 
         if (definition.columns.none { it.name == columnName }) {
             throw ColumnNotFoundException(viewName, columnName)
         }
         val columns: List<ConnectorViewDefinition.ViewColumn> = definition.columns.map { column ->
-            if (column.name == columnName) ConnectorViewDefinition.ViewColumn(column.name, column.type, comment) else column
+            if (column.name == columnName) {
+                ConnectorViewDefinition.ViewColumn(column.name, column.type, comment)
+            }
+            else {
+                column
+            }
         }
 
-        val updatedDefinition = ConnectorViewDefinition(
-                definition.originalSql,
-                definition.catalog,
-                definition.schema,
-                columns,
-                definition.comment,
-                definition.owner,
-                definition.isRunAsInvoker,
-                definition.path
-        )
-
-        replaceTrinoView(viewName, updatedDefinition)
+        val encodedComments = DucklakeTrinoViewCodec.encodeColumnComments(columns)
+        val precondition = ViewMetadataPrecondition.fromRead(current.view, current.snapshotId)
+        translateCatalogExceptions {
+            catalog.setViewTag(
+                viewName.schemaName,
+                viewName.tableName,
+                DucklakeTrinoViewCodec.TAG_COLUMN_COMMENTS,
+                encodedComments,
+                precondition,
+            )
+        }
     }
 
-    private fun replaceTrinoView(viewName: SchemaTableName, definition: ConnectorViewDefinition)
-    {
+    private fun replaceTrinoView(
+        viewName: SchemaTableName,
+        definition: ConnectorViewDefinition,
+        precondition: ViewMetadataPrecondition,
+    ) {
         val encoded = DucklakeTrinoViewCodec.encode(definition)
         translateCatalogExceptions {
             catalog.replaceViewMetadata(
@@ -227,6 +234,7 @@ internal class DucklakeViewMetadata(
                 DucklakeTrinoViewCodec.DIALECT,
                 encoded.columnAliases,
                 encoded.tags,
+                precondition,
             )
         }
     }
@@ -239,20 +247,24 @@ internal class DucklakeViewMetadata(
         translateCatalogExceptions { catalog.dropView(viewName.schemaName, viewName.tableName) }
     }
 
-    private fun getRequiredViewDefinition(session: ConnectorSession, viewName: SchemaTableName): ConnectorViewDefinition
+    private data class CurrentViewRead(
+        val view: DucklakeView,
+        val snapshotId: Long,
+    )
+
+    private fun readMutableTrinoView(session: ConnectorSession, viewName: SchemaTableName): CurrentViewRead
     {
         val snapshotId = snapshotResolver.resolveSnapshotId(session)
-        val currentView: DucklakeView = requireMutableTrinoView(snapshotId, viewName)
-        return DucklakeTrinoViewCodec.decode(currentView, viewName)
+        return requireMutableTrinoView(snapshotId, viewName)
     }
 
     /**
      * Verifies [viewName] is an accessible Trino-family view at both [snapshotId] (the resolved
      * read snapshot) and the current snapshot that catalog mutations target by name. Returns the
-     * current active [DucklakeView]. Atomic ownership enforcement across concurrent writers
-     * requires catalog-side CAS (separate work).
+     * current active [DucklakeView] together with the snapshot at which it was read so callers can
+     * supply a [ViewMetadataPrecondition].
      */
-    private fun requireMutableTrinoView(snapshotId: Long, viewName: SchemaTableName): DucklakeView
+    private fun requireMutableTrinoView(snapshotId: Long, viewName: SchemaTableName): CurrentViewRead
     {
         val view: DucklakeView? = catalog.getView(viewName.schemaName, viewName.tableName, snapshotId)
         if (view == null || !isViewAccessible(view)) {
@@ -260,13 +272,13 @@ internal class DucklakeViewMetadata(
         }
         val currentSnapshotId = catalog.currentSnapshotId
         if (currentSnapshotId == snapshotId) {
-            return view
+            return CurrentViewRead(view, snapshotId)
         }
         val currentView: DucklakeView? = catalog.getView(viewName.schemaName, viewName.tableName, currentSnapshotId)
         if (currentView == null || !isViewAccessible(currentView)) {
             throw ViewNotFoundException(viewName)
         }
-        return currentView
+        return CurrentViewRead(currentView, currentSnapshotId)
     }
 
     private fun relationExists(name: SchemaTableName, snapshotId: Long): Boolean =

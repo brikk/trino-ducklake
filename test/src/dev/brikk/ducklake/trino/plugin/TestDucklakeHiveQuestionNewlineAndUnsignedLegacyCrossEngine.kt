@@ -18,6 +18,8 @@ import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThro
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.parallel.Execution
+import org.junit.jupiter.api.parallel.ExecutionMode
 import java.math.BigDecimal
 import java.nio.file.Files
 import java.nio.file.Path
@@ -34,6 +36,7 @@ import java.sql.SQLException
  *     legacy out-of-range values fail loudly on projection AND are conservatively retained on
  *     pruning so disjoint filters never hide corrupt legacy rows, while valid signed controls succeed.
  */
+@Execution(ExecutionMode.SAME_THREAD)
 class TestDucklakeHiveQuestionNewlineAndUnsignedLegacyCrossEngine : AbstractDucklakeCrossEngineTest() {
 
     override fun isolatedCatalogName(): String = "hive_qmark_lf_unsigned_legacy"
@@ -141,33 +144,65 @@ class TestDucklakeHiveQuestionNewlineAndUnsignedLegacyCrossEngine : AbstractDuck
             UnsignedSpec(
                 tag = "u8",
                 duckdbType = "UTINYINT",
-                validRawToExpected = listOf("0" to "0", "001" to "1", "00255" to "255"),
+                validRawToExpected = listOf(
+                    "0" to "0",
+                    "001" to "1",
+                    "+1" to "1",
+                    "-0" to "0",
+                    "-000" to "0",
+                    "%2B1" to "1",
+                    "%2D0" to "0",
+                    "+00255" to "255",
+                    "%2B00255" to "255",
+                ),
                 trinoMatchFilter = "u = 255",
+                trinoMatchIds = setOf(8, 9),
                 trinoDisjointFilter = "u = 1",
+                trinoNoMatchFilter = "u = 99",
                 duckMatchFilter = "u = 255",
-                invalidLiterals = listOf("-1", "256"),
+                invalidLiterals = listOf("-1", "-01", "256", "+256", "++1", "--0", "+", "-"),
                 legacyInvalidRaw = "256",
                 trinoInvalidFilter = "u = 256",
             ),
             UnsignedSpec(
                 tag = "u16",
                 duckdbType = "USMALLINT",
-                validRawToExpected = listOf("0" to "0", "001" to "1", "0065535" to "65535"),
+                validRawToExpected = listOf(
+                    "0" to "0",
+                    "001" to "1",
+                    "+1" to "1",
+                    "-0" to "0",
+                    "%2B1" to "1",
+                    "%2D0" to "0",
+                    "+0065535" to "65535",
+                ),
                 trinoMatchFilter = "u = 65535",
+                trinoMatchIds = setOf(7),
                 trinoDisjointFilter = "u = 1",
+                trinoNoMatchFilter = "u = 99",
                 duckMatchFilter = "u = 65535",
-                invalidLiterals = listOf("-1", "65536"),
+                invalidLiterals = listOf("-1", "65536", "+65536"),
                 legacyInvalidRaw = "65536",
                 trinoInvalidFilter = "u = 65536",
             ),
             UnsignedSpec(
                 tag = "u32",
                 duckdbType = "UINTEGER",
-                validRawToExpected = listOf("0" to "0", "001" to "1", "004294967295" to "4294967295"),
+                validRawToExpected = listOf(
+                    "0" to "0",
+                    "001" to "1",
+                    "+1" to "1",
+                    "-0" to "0",
+                    "%2B1" to "1",
+                    "%2D0" to "0",
+                    "+004294967295" to "4294967295",
+                ),
                 trinoMatchFilter = "u = 4294967295",
+                trinoMatchIds = setOf(7),
                 trinoDisjointFilter = "u = 1",
+                trinoNoMatchFilter = "u = 99",
                 duckMatchFilter = "u = 4294967295",
-                invalidLiterals = listOf("-1", "4294967296"),
+                invalidLiterals = listOf("-1", "4294967296", "+4294967296"),
                 legacyInvalidRaw = "4294967296",
                 trinoInvalidFilter = "u = 4294967296",
             ),
@@ -177,13 +212,21 @@ class TestDucklakeHiveQuestionNewlineAndUnsignedLegacyCrossEngine : AbstractDuck
                 validRawToExpected = listOf(
                     "0" to "0",
                     "001" to "1",
-                    "009223372036854775808" to "9223372036854775808",
-                    "0018446744073709551615" to "18446744073709551615",
+                    "+1" to "1",
+                    "-0" to "0",
+                    "-0000" to "0",
+                    "%2B1" to "1",
+                    "%2D0" to "0",
+                    "+9223372036854775808" to "9223372036854775808",
+                    "+0018446744073709551615" to "18446744073709551615",
+                    "%2B18446744073709551615" to "18446744073709551615",
                 ),
                 trinoMatchFilter = "u = DECIMAL '18446744073709551615'",
+                trinoMatchIds = setOf(9, 10),
                 trinoDisjointFilter = "u = DECIMAL '1'",
+                trinoNoMatchFilter = "u = DECIMAL '99'",
                 duckMatchFilter = "u = 18446744073709551615::UBIGINT",
-                invalidLiterals = listOf("-1", "18446744073709551616"),
+                invalidLiterals = listOf("-1", "-9223372036854775808", "18446744073709551616", "+18446744073709551616"),
                 legacyInvalidRaw = "18446744073709551616",
                 trinoInvalidFilter = "u = DECIMAL '18446744073709551616'",
             ),
@@ -229,7 +272,9 @@ class TestDucklakeHiveQuestionNewlineAndUnsignedLegacyCrossEngine : AbstractDuck
         val duckdbType: String,
         val validRawToExpected: List<Pair<String, String>>,
         val trinoMatchFilter: String,
+        val trinoMatchIds: Set<Int>,
         val trinoDisjointFilter: String,
+        val trinoNoMatchFilter: String,
         val duckMatchFilter: String,
         val invalidLiterals: List<String>,
         val legacyInvalidRaw: String,
@@ -241,9 +286,10 @@ class TestDucklakeHiveQuestionNewlineAndUnsignedLegacyCrossEngine : AbstractDuck
             writeParquet(dir.resolve("ok_$idx").resolve("u=$raw").resolve("ok.parquet"), "SELECT ${idx + 1} AS id")
         }
         val expectedRows = spec.validRawToExpected.mapIndexed { idx, (_, expected) -> (idx + 1) to expected }
-        val maxId = spec.validRawToExpected.size
+        val expectedZeroIds = expectedRows.filter { it.second == "0" }.mapTo(linkedSetOf()) { it.first }
+        val expectedOneIds = expectedRows.filter { it.second == "1" }.mapTo(linkedSetOf()) { it.first }
 
-        // A. Valid boundaries + leading zeros via BOTH Trino add_files AND DuckDB ducklake_add_data_files.
+        // A. Valid boundaries + signed +1/-0 + leading zeros via BOTH Trino add_files AND DuckDB ducklake_add_data_files.
         for ((regTag, useDuckdb) in listOf("trino" to false, "duckdb" to true)) {
             val tableName = "rv16_uns_${spec.tag}_$regTag"
             val table = "test_schema.$tableName"
@@ -259,9 +305,28 @@ class TestDucklakeHiveQuestionNewlineAndUnsignedLegacyCrossEngine : AbstractDuck
                 assertThat(trinoRows).`as`("%s (%s) Trino rows", spec.tag, regTag).containsExactlyElementsOf(expectedRows)
                 assertThat(duckRows).`as`("%s (%s) DuckDB rows", spec.tag, regTag).containsExactlyElementsOf(expectedRows)
 
-                assertScan("SELECT id FROM $table WHERE ${spec.trinoMatchFilter}", expectedIds = setOf(maxId), expectedSplits = 1L)
-                assertThat(queryDuckdb("SELECT id FROM ducklake_db.$table WHERE ${spec.duckMatchFilter}") { it.getInt(1) })
-                    .containsExactly(maxId)
+                assertScan(
+                    "SELECT id FROM $table WHERE ${spec.trinoMatchFilter}",
+                    expectedIds = spec.trinoMatchIds,
+                    expectedSplits = spec.trinoMatchIds.size.toLong(),
+                )
+                assertScan(
+                    "SELECT id FROM $table WHERE ${spec.trinoDisjointFilter}",
+                    expectedIds = expectedOneIds,
+                    expectedSplits = expectedOneIds.size.toLong(),
+                )
+                assertScan(
+                    "SELECT id FROM $table WHERE u = ${if (spec.tag == "u64") "DECIMAL '0'" else "0"}",
+                    expectedIds = expectedZeroIds,
+                    expectedSplits = expectedZeroIds.size.toLong(),
+                )
+                assertScan(
+                    "SELECT id FROM $table WHERE ${spec.trinoNoMatchFilter}",
+                    expectedIds = emptySet(),
+                    expectedSplits = 0L,
+                )
+                assertThat(queryDuckdb("SELECT id FROM ducklake_db.$table WHERE ${spec.duckMatchFilter} ORDER BY id") { it.getInt(1) })
+                    .containsExactlyInAnyOrderElementsOf(spec.trinoMatchIds)
             }
             finally {
                 tryDropTable(table)

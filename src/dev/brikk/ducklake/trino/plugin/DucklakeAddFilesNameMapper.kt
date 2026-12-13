@@ -252,8 +252,10 @@ internal class DucklakeAddFilesNameMapper(
     }
 
     private fun validateUnsignedHiveRange(column: DucklakeColumn, targetType: Type, value: String) {
-        val maxLiteral = DucklakePartitionComputer.unsignedMaxLiteral(column.columnType) ?: return
-        if (DucklakePartitionComputer.tryCanonicalizeUnsignedDecimal(value, maxLiteral) == null) {
+        if (!DucklakePartitionComputer.isUnsignedCatalogType(column.columnType)) {
+            return
+        }
+        if (DucklakePartitionComputer.tryCanonicalizeUnsigned(column.columnType, value) == null) {
             throw DucklakeAddFilesException(String.format(
                     "Invalid hive partition value \"%s\" for column \"%s\" (%s) in file \"%s\": out of range for %s",
                     value, column.columnName, targetType.displayName, fileName, column.columnType))

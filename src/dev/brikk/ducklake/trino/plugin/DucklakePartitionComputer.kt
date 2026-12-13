@@ -391,13 +391,46 @@ object DucklakePartitionComputer {
             else -> null
         }
 
+    /** True when [catalogColumnType] is one of DuckLake's unsigned integer catalog types (`uint8`..`uint128`). */
+    internal fun isUnsignedCatalogType(catalogColumnType: String?): Boolean =
+        unsignedMaxLiteral(catalogColumnType) != null
+
     /**
-     * Strict DuckLake unsigned integer (`uint8`/`uint16`/`uint32`/`uint64`/`uint128`) decimal
-     * validation and leading-zero canonicalization: accepts non-empty ASCII digit strings in
-     * `0..maxLiteral` (e.g. `"00255"` -> `"255"`, `"000"` -> `"0"`, `"0018446744073709551615"` ->
-     * `"18446744073709551615"`) and returns `null` for negative values, signs, whitespace,
-     * non-digits, underscores, or values exceeding [maxLiteral]. Shared by bucket hashing,
-     * `add_files` registration, Hive partition pruning, and split projection.
+     * Shared DuckLake unsigned integer catalog validation & canonicalization:
+     *  - `uint8`/`uint16`/`uint32`/`uint64`: DuckDB-compatible signed integer literal parsing with
+     *    optional leading `+`/`-` (`+1` -> `"1"`, `-0`/`-000` -> `"0"`, leading zeros canonicalized;
+     *    negative nonzero, overflow, and non-digits return `null`).
+     *  - `uint128`: strict ASCII digits only in `0..2^128-1` (no leading sign), preserving the
+     *    connector's strict `uint128` bucket/registration contract.
+     */
+    internal fun tryCanonicalizeUnsigned(catalogColumnType: String?, raw: String): String? {
+        val normalized = catalogColumnType?.trim()?.lowercase(Locale.ROOT) ?: return null
+        return when (normalized) {
+            "uint8" -> tryCanonicalizeSignedNonNegativeDecimal(raw, UINT8_MAX_LITERAL)
+            "uint16" -> tryCanonicalizeSignedNonNegativeDecimal(raw, UINT16_MAX_LITERAL)
+            "uint32" -> tryCanonicalizeSignedNonNegativeDecimal(raw, UINT32_MAX_LITERAL)
+            "uint64" -> tryCanonicalizeSignedNonNegativeDecimal(raw, UINT64_MAX_LITERAL)
+            "uint128" -> tryCanonicalizeUint128(raw)
+            else -> null
+        }
+    }
+
+    private fun tryCanonicalizeSignedNonNegativeDecimal(raw: String, maxLiteral: String): String? {
+        if (raw.isEmpty()) {
+            return null
+        }
+        return when (raw[0]) {
+            '-' -> {
+                val digits = raw.substring(1)
+                if (digits.isNotEmpty() && digits.all { it == '0' }) "0" else null
+            }
+            '+' -> tryCanonicalizeUnsignedDecimal(raw.substring(1), maxLiteral)
+            else -> tryCanonicalizeUnsignedDecimal(raw, maxLiteral)
+        }
+    }
+
+    /**
+     * Strict unsigned ASCII digit validation and leading-zero canonicalization (`0..maxLiteral`).
      */
     internal fun tryCanonicalizeUnsignedDecimal(raw: String, maxLiteral: String): String? {
         if (raw.isEmpty() || !raw.all { it in '0'..'9' }) {

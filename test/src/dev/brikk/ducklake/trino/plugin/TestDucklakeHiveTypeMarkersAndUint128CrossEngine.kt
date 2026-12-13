@@ -20,6 +20,8 @@ import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThro
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.parallel.Execution
+import org.junit.jupiter.api.parallel.ExecutionMode
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
@@ -35,6 +37,7 @@ import java.sql.SQLException
  *     leading-zero canonicalization, pre-commit refusal on negative/overflow/non-digits) with
  *     same-file read/pruning parity and bucket canonicalization controls.
  */
+@Execution(ExecutionMode.SAME_THREAD)
 class TestDucklakeHiveTypeMarkersAndUint128CrossEngine : AbstractDucklakeCrossEngineTest() {
 
     override fun isolatedCatalogName(): String = "hive_markers_uint128_cross_engine"

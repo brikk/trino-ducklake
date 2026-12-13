@@ -174,10 +174,10 @@ internal object DucklakeHivePartitionCodec {
         val decoded = entry.requireDecodedValue() ?: return null
         val unsignedMax = DucklakePartitionComputer.unsignedMaxLiteral(catalogColumnType)
         if (unsignedMax != null) {
-            return DucklakePartitionComputer.tryCanonicalizeUnsignedDecimal(decoded, unsignedMax)
+            return DucklakePartitionComputer.tryCanonicalizeUnsigned(catalogColumnType, decoded)
                 ?: throw IllegalArgumentException(
                     "Invalid $catalogColumnType Hive partition value '$decoded' " +
-                        "(allowed: ASCII digits 0..$unsignedMax)",
+                        "(allowed: 0..$unsignedMax)",
                 )
         }
         return decoded

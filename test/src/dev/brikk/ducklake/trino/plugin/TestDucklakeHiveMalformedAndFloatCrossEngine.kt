@@ -18,6 +18,8 @@ import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThro
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.parallel.Execution
+import org.junit.jupiter.api.parallel.ExecutionMode
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
@@ -33,6 +35,7 @@ import java.sql.SQLException
  *     invalid underscore placements, invalid NaN/Inf payloads, and Java-only forms (`1d`, `0x1.0p0`),
  *     for both Trino-registered and DuckDB-registered tables.
  */
+@Execution(ExecutionMode.SAME_THREAD)
 class TestDucklakeHiveMalformedAndFloatCrossEngine : AbstractDucklakeCrossEngineTest() {
 
     override fun isolatedCatalogName(): String = "hive_malformed_float_cross_engine"

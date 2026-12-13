@@ -40,25 +40,22 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
 
 ## Unbounded maintenance catalog reads
 
-ducklake-catalog 0.17.0 has keyset pages for data/delete file references but none for the
-deletion queue (DuckLake 1.0) and none for inlined rows.
+`remove_orphan_files` now pages retained data/delete references and scheduled-deletion queue
+references inside a single pinned `readSession` under `ducklake.cleanup.batch-size` and
+`ducklake.cleanup.max-reference-files` (bounding aggregate catalog references plus filesystem
+entries and resolved path sizes before any deletion), leaving only `flush_inlined_data` without
+paged streaming.
 
-- **Shortcut:** `remove_orphan_files` loads every referenced path through
-  `listAllReferencedFiles()` and holds it as a set. Its own work is bounded: directory ownership
-  is a set probe per path depth, and one call keeps at most `MAX_ORPHANS_PER_CALL` (10,000)
-  orphans, deletes them and asks for a repeat. `flush_inlined_data` loads each inlined schema
-  version with `getInlinedChangesBetween`, after refusing (`GENERIC_USER_ERROR`, nothing written)
-  a table whose live inlined rows at the read snapshot exceed `ducklake.read.max-physical-rows`.
-- **Cost:** coordinator memory grows with the catalog's referenced-file count, and with
-  inlined rows that were deleted but never flushed (loaded but not counted). Inlined data is not
-  bounded by construction: every DuckDB insert under `data_inlining_row_limit` adds rows until
-  someone flushes.
-- **Real fix:** the paged scheduled-reference and paged inlined-change reads in TODO
+- **Shortcut:** `flush_inlined_data` loads each inlined schema version with
+  `getInlinedChangesBetween`, after refusing (`GENERIC_USER_ERROR`, nothing written) a table whose
+  live inlined rows at the read snapshot exceed `ducklake.read.max-physical-rows`.
+- **Cost:** coordinator memory grows with inlined rows that were deleted but never flushed
+  (loaded but not counted). Inlined data is not bounded by construction: every DuckDB insert under
+  `data_inlining_row_limit` adds rows until someone flushes.
+- **Real fix:** the paged inlined-change read and total inlined row count in TODO
   "Catalog-library asks".
-- **Removal criterion:** those APIs ship; then `remove_orphan_files` pages all three reference
-  kinds under `ducklake.cleanup.max-reference-files`, as `cleanup_old_files` does, and flush
-  streams rows into the writer.
-- **Owner:** `DucklakeRemoveOrphanFilesProcedure.kt`, `DucklakeFlushInlinedDataProcedure.kt`.
+- **Removal criterion:** those APIs ship; then `flush_inlined_data` streams rows into the writer.
+- **Owner:** `DucklakeFlushInlinedDataProcedure.kt`.
 
 ## Non-atomic CTAS and per-call write transactions
 

@@ -16,9 +16,9 @@
   a selected queue entry. Exact guarantees and accepted races are documented in
   [DESIGN-shared-file-ownership.md](DESIGN-shared-file-ownership.md) and
   [CRUTCHES-AND-SHORTCUTS.md](CRUTCHES-AND-SHORTCUTS.md).
-- `cleanup_old_files` reads the catalog in bounded pages under a per-call budget. Do not replace
-  that with unbounded materialization. `remove_orphan_files` and `flush_inlined_data` still load
-  a whole catalog result; see CRUTCHES "Unbounded maintenance catalog reads".
+- `cleanup_old_files` and `remove_orphan_files` read the catalog in bounded pages under per-call
+  budgets. Do not replace either with unbounded materialization. `flush_inlined_data` still loads
+  a whole inlined schema version; see CRUTCHES "Unbounded maintenance catalog reads".
 
 ## Shipped surfaces
 

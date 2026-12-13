@@ -225,15 +225,20 @@ class TestDucklakeRemoveOrphanFiles : AbstractTestQueryFramework() {
                 .isEqualTo(42)
     }
 
-    /** Scheduled relative paths are rooted at catalog data_path, never at a table directory. */
+    /** Scheduled relative paths are rooted at catalog data_path, including young/future and undated queue entries. */
     @Test
     fun catalogWideSweepProtectsCatalogRootRelativeScheduledFile() {
         val relative = "scheduled/ducklake-scheduled.parquet"
         val physical = dataDir.resolve(relative)
+        val undatedRelative = "scheduled/ducklake-scheduled-undated.parquet"
+        val undatedPhysical = dataDir.resolve(undatedRelative)
         Files.createDirectories(physical.parent)
         Files.write(physical, byteArrayOf(1, 2, 3))
         Files.setLastModifiedTime(physical, FileTime.from(Instant.now().minus(8, ChronoUnit.DAYS)))
+        Files.write(undatedPhysical, byteArrayOf(1, 2, 3))
+        Files.setLastModifiedTime(undatedPhysical, FileTime.from(Instant.now().minus(8, ChronoUnit.DAYS)))
         val fileId = 9_000_001L
+        val undatedFileId = 9_000_002L
         val pg = checkNotNull(pgServer)
         DriverManager.getConnection(pg.getJdbcUrl(dbName), pg.getUser(), pg.getPassword()).use { connection ->
             connection.prepareStatement(
@@ -243,22 +248,34 @@ class TestDucklakeRemoveOrphanFiles : AbstractTestQueryFramework() {
                 statement.setString(2, relative)
                 statement.executeUpdate()
             }
+            connection.prepareStatement(
+                    "INSERT INTO ducklake_files_scheduled_for_deletion " +
+                            "(data_file_id, path, path_is_relative, schedule_start) VALUES (?, ?, true, NULL)").use { statement ->
+                statement.setLong(1, undatedFileId)
+                statement.setString(2, undatedRelative)
+                statement.executeUpdate()
+            }
         }
         try {
             computeActual("CALL system.remove_orphan_files(retention_threshold => '7d', dry_run => false)")
             assertThat(Files.exists(physical))
                     .`as`("scheduled path resolved from catalog root and excluded from orphans")
                     .isTrue()
+            assertThat(Files.exists(undatedPhysical))
+                    .`as`("undated scheduled path resolved from catalog root and excluded from orphans")
+                    .isTrue()
         }
         finally {
             DriverManager.getConnection(pg.getJdbcUrl(dbName), pg.getUser(), pg.getPassword()).use { connection ->
                 connection.prepareStatement(
-                        "DELETE FROM ducklake_files_scheduled_for_deletion WHERE data_file_id = ?").use { statement ->
+                        "DELETE FROM ducklake_files_scheduled_for_deletion WHERE data_file_id IN (?, ?)").use { statement ->
                     statement.setLong(1, fileId)
+                    statement.setLong(2, undatedFileId)
                     statement.executeUpdate()
                 }
             }
             Files.deleteIfExists(physical)
+            Files.deleteIfExists(undatedPhysical)
         }
     }
 

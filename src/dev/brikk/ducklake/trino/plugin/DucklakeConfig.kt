@@ -351,7 +351,7 @@ class DucklakeConfig {
     fun getCleanupBatchSize(): Int = cleanupBatchSize
 
     @Config("ducklake.cleanup.batch-size")
-    @ConfigDescription("Maximum scheduled entries processed per cleanup_old_files call and retained references fetched per page (1..1024).")
+    @ConfigDescription("Maximum scheduled entries processed per cleanup_old_files call and reference page size for cleanup_old_files and remove_orphan_files (1..1024).")
     fun setCleanupBatchSize(cleanupBatchSize: Int): DucklakeConfig {
         this.cleanupBatchSize = cleanupBatchSize
         return this
@@ -362,7 +362,7 @@ class DucklakeConfig {
     fun getCleanupMaxReferenceFiles(): Long = cleanupMaxReferenceFiles
 
     @Config("ducklake.cleanup.max-reference-files")
-    @ConfigDescription("Maximum retained data/delete references inspected per cleanup_old_files call; " +
+    @ConfigDescription("Maximum retained references inspected per cleanup_old_files call and aggregate reference/filesystem entries traversed per remove_orphan_files call; " +
             "exceeding it fails before deletion or queue cancellation (1..10000000).")
     fun setCleanupMaxReferenceFiles(cleanupMaxReferenceFiles: Long): DucklakeConfig {
         this.cleanupMaxReferenceFiles = cleanupMaxReferenceFiles

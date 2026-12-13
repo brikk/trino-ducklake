@@ -25,8 +25,8 @@ Set these in `etc/catalog/<catalog>.properties` on the Trino nodes.
 | `ducklake.default-snapshot-timestamp` | Unset | Read pin as an ISO-8601 instant |
 | `ducklake.remove-orphan-files.min-retention` | `7d` | Minimum orphan-file age |
 | `ducklake.maintenance.min-retention` | `7d` | Retention floor for age-based expiration/cleanup |
-| `ducklake.cleanup.batch-size` | `256` | Selected requests per cleanup call and reference page size; range 1–1024 |
-| `ducklake.cleanup.max-reference-files` | `1000000` | Retained-reference work budget per cleanup call; range 1–10000000 |
+| `ducklake.cleanup.batch-size` | `256` | Selected requests per `cleanup_old_files` call and reference page size for `cleanup_old_files` and `remove_orphan_files`; range 1–1024 |
+| `ducklake.cleanup.max-reference-files` | `1000000` | Retained-reference work budget per `cleanup_old_files` call and aggregate reference/filesystem traversal budget per `remove_orphan_files` call; range 1–10000000 |
 | `ducklake.read.max-physical-rows` | `1000000` | Most live inlined rows `flush_inlined_data` loads for one table; range 1–10000000 |
 | `ducklake.temporal-partition-encoding` | `calendar` | Deprecated compatibility setting; `epoch` is for legacy catalogs |
 | `ducklake.temporal-partition-encoding-read-leniency` | `true` | Deprecated legacy-encoding read compatibility |
@@ -294,7 +294,12 @@ outcomes rather than returning structured result tables.
 - Cleanup selects at most one configured batch. Repeat calls for more work. Owner
   reference pages are budgeted; exceeding a bound fails before deletion/cancellation.
 - Orphan removal targets old, unreferenced DuckLake-managed residue, not arbitrary
-  foreign files. Empty directories remain. Do not use it as a generic directory cleaner.
+  foreign files. Within one pinned read session it pages retained data/delete references
+  and all scheduled-deletion queue entries (including young and undated rows) under
+  `ducklake.cleanup.batch-size`, and bounds aggregate catalog-reference and filesystem
+  traversal (`ducklake.cleanup.max-reference-files`) plus resolved path sizes before any
+  deletion; exceeding a bound or hitting malformed/ambiguous ownership aborts with zero
+  deletions. Empty directories remain. Do not use it as a generic directory cleaner.
 - Dry runs perform safety checks without mutation. Ambiguous/noncanonical path
   identities fail closed; mixed Hadoop/native namespaces are not silently normalized.
 - Retention is a grace period, not a reader lease or cross-engine import/cleanup lock.

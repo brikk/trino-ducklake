@@ -218,7 +218,7 @@ class TestDucklakeOrphanFilePathIdentity {
         val factory = object : DucklakeFileSystemFactory {
             override fun create(identity: ConnectorIdentity): TrinoFileSystem = delegate
         }
-        return DucklakeRemoveOrphanFilesProcedure(catalog, factory, DucklakePathResolver(catalog, config), config,
+        return DucklakeRemoveOrphanFilesProcedure(catalog, factory, config,
                 DucklakeFilePathIdentity(FileSystemConfig().setLocalEnabled(true)))
     }
 

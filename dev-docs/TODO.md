@@ -21,8 +21,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
   (`AbstractChangeFeedTableFunction.analyze`).
 - [ ] RV-26a: `cleanup_old_files` returns success after a delete `IOException` (the entry stays
   queued). Treat not-found as reclaimed; report other failures to the caller.
-- [ ] RV-26b: `remove_orphan_files` treats any listing `IOException` as "no orphans" and still
-  deletes the partial list collected so far. Only a missing root means empty.
 
 ### Values, history and transactions
 
@@ -312,15 +310,6 @@ APIs or fixes needed in `ducklake-catalog` before the connector can close an ite
 - [ ] RV-08: validate newer inlined deletes of file-resident rows in the commit transaction of
   DELETE/UPDATE/MERGE, on every attempt, for all touched source files. Rewrite already has this
   guard in 0.17.0.
-- [ ] RV-25g: page the deletion queue's path references for DuckLake 1.0 catalogs, e.g.
-  `listScheduledReferencePage(after: DucklakeScheduledPathCursor?, limit: Int):
-  List<DucklakeScheduledPathCursor>`, keyset-ordered by (data_file_id, exact path bytes,
-  path_is_relative), `limit` in 1..`DucklakeCleanupLimits.MAX_BATCH_SIZE`, honouring
-  `readSession`, with no age filter. This is `DucklakeHierarchyReader.listScheduledReferences`,
-  which 0.17.0 offers only to final-1.1 read sessions. With it, `remove_orphan_files` replaces
-  `listAllReferencedFiles()` with `listRetainedFileReferencePage(DATA|DELETE)` plus this page
-  under `ducklake.cleanup.max-reference-files`, and keeps directory ownership separate from file
-  ownership.
 - [ ] RV-25f: give `flush_inlined_data` a keyset-paged inlined change read, e.g.
   `getInlinedChangesPage(tableId, schemaVersion, endSnapshot, afterRowId: Long?, limit,
   columnIds)` returning the rows of `getInlinedChangesBetween(…, 0, endSnapshot, …)` in row-id

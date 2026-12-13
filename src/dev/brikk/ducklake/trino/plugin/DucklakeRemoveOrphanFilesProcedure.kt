@@ -16,7 +16,9 @@ package dev.brikk.ducklake.trino.plugin
 import com.google.inject.Inject
 import com.google.inject.Provider
 import dev.brikk.ducklake.catalog.DucklakeCatalog
-import dev.brikk.ducklake.catalog.DucklakeReferencedFiles
+import dev.brikk.ducklake.catalog.DucklakeCleanupLimits
+import dev.brikk.ducklake.catalog.DucklakeFileKind
+import dev.brikk.ducklake.catalog.DucklakeScheduledFileReference
 import dev.brikk.ducklake.catalog.DucklakeTableFilePathRef
 import dev.brikk.ducklake.trino.plugin.DucklakeFilePathIdentity.Key
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.DEFAULT_RETENTION
@@ -32,12 +34,15 @@ import io.trino.filesystem.FileEntry
 import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
+import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.procedure.Procedure
 import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.VarcharType.VARCHAR
+import java.io.FileNotFoundException
 import java.io.IOException
+import java.nio.file.NoSuchFileException
 import java.time.Instant
 
 /**
@@ -57,10 +62,17 @@ import java.time.Instant
  *
  * Safety (see dev-docs/DESIGN-maintenance.md):
  *  - Orphans have no catalog row, so this touches storage ONLY — no snapshot, no catalog mutation,
- *    no conflict matrix. The global "known set" is every path the catalog references at ANY
- *    snapshot (including dropped-but-unexpired tables/schemas) plus files already scheduled for
- *    deletion ([DucklakeCatalog.listAllReferencedFiles]). A listed file not in that set and not
+ *    no conflict matrix. Within a single pinned [DucklakeCatalog.readSession], the procedure
+ *    resolves the bounded global root ([DucklakeCatalog.getCleanupDataPath]) and pages through
+ *    all retained data/delete references ([DucklakeCatalog.listRetainedFileReferencePage]) plus
+ *    all scheduled-deletion queue entries including young and undated rows
+ *    ([DucklakeCatalog.listScheduledFileReferencePage]). A listed file not in that set and not
  *    inside a referenced directory is a candidate orphan.
+ *  - Aggregate traversal across retained data/delete references, scheduled references, and listed
+ *    filesystem entries is bounded by `ducklake.cleanup.max-reference-files` (paged in chunks of
+ *    `ducklake.cleanup.batch-size`), and resolved path lengths and aggregate resolved path sizes
+ *    are bounded before any deletion occurs. Budget exhaustion, malformed/ambiguous ownership, or
+ *    unexpected listing failures abort the entire sweep with zero files deleted (no partial prefix).
  *  - **Type-scoped, not a blind diff**: only recognizably DuckLake-written files are deleted (see
  *    [isDucklakeManagedResidue]); foreign files a user parked under the data path are never
  *    touched. Upstream DuckLake's `ducklake_delete_orphaned_files` (1.5.5) sweeps
@@ -70,7 +82,7 @@ import java.time.Instant
  *    never deleted. The argument is floored by `ducklake.remove-orphan-files.min-retention`
  *    (default 7d); a call below the floor is rejected so the op can't be turned into a foot-gun.
  *  - At most [MAX_ORPHANS_PER_CALL] orphans are deleted per call; repeat the call to continue.
- *  - `dry_run => true` logs what would be deleted and removes nothing.
+ *  - `dry_run => true` performs all ownership, namespace, and budget checks without deleting files.
  *  - Directory shells are retained: recursively deleting a directory after an emptiness check
  *    can delete a concurrent writer's new files, bypassing ownership and retention checks.
  *  - Comparison uses verified native-local/S3 aliases, not raw path spelling. Unresolved mixed
@@ -79,14 +91,33 @@ import java.time.Instant
  * `.db` is deliberately NOT eligible: DuckDB supports placing the metadata catalog under
  * `data_path`, and a `ducklake-*.db` catalog must never be mistaken for an orphan data file.
  */
-class DucklakeRemoveOrphanFilesProcedure @Inject constructor(
+class DucklakeRemoveOrphanFilesProcedure internal constructor(
         private val catalog: DucklakeCatalog,
         private val fileSystemFactory: DucklakeFileSystemFactory,
-        private val pathResolver: DucklakePathResolver,
         config: DucklakeConfig,
         private val pathIdentity: DucklakeFilePathIdentity,
+        private val maxResolvedPathChars: Long,
 ) : Provider<Procedure> {
+    @Inject
+    constructor(
+            catalog: DucklakeCatalog,
+            fileSystemFactory: DucklakeFileSystemFactory,
+            config: DucklakeConfig,
+            pathIdentity: DucklakeFilePathIdentity,
+    ) : this(catalog, fileSystemFactory, config, pathIdentity, DEFAULT_MAX_RESOLVED_PATH_CHARS)
+
     private val minRetention: Duration = config.getRemoveOrphanFilesMinRetention()
+    private val configuredDataPath: String? = config.getDataPath()
+    private val batchSize = config.getCleanupBatchSize().also {
+        require(it in 1..DucklakeCleanupLimits.MAX_BATCH_SIZE) { "Invalid cleanup batch size" }
+    }
+    private val maxReferenceFiles = config.getCleanupMaxReferenceFiles().also {
+        require(it in 1..10_000_000L) { "Invalid cleanup reference-file limit" }
+    }
+
+    init {
+        require(maxResolvedPathChars > 0) { "Invalid resolved path-size budget" }
+    }
 
     override fun get(): Procedure =
         systemProcedure(
@@ -116,39 +147,129 @@ class DucklakeRemoveOrphanFilesProcedure @Inject constructor(
         requireSchemaForTable(schemaName, tableName)
         val retention = parseRetention(retentionThreshold, minRetention, "ducklake.remove-orphan-files.min-retention",
                 "refusing to delete recently-written files")
-        val snapshotId = catalog.currentSnapshotId
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
         val cutoff: Instant = Instant.now().minusMillis(retention.toMillis())
 
-        // Scan scope is narrowable, but the KNOWN set is always global: after DROP, a retained
-        // table/schema row can still own files for time travel even though active-object listing
-        // no longer finds it.
-        val (scanRoot, scopeLabel) = when {
-            !schemaName.isNullOrEmpty() && !tableName.isNullOrEmpty() -> {
-                val (schema, table) = resolveTable(catalog, schemaName, tableName, snapshotId)
-                pathResolver.resolveTableDataPath(schema, table) to "table $schemaName.$tableName"
-            }
-            !schemaName.isNullOrEmpty() ->
-                pathResolver.resolveSchemaDataPath(resolveSchema(catalog, schemaName, snapshotId)) to "schema $schemaName"
-            else -> pathResolver.rootDataPath() to "catalog"
-        }
-
-        val knownPaths = resolveKnownPaths(catalog.listAllReferencedFiles())
-        pathIdentity.validateNamespaces(knownPaths + pathIdentity.key(scanRoot))
-
-        sweep(fileSystem, scanRoot, knownPaths, cutoff, dryRun, scopeLabel)
+        // Scan scope is narrowable, but the KNOWN set is always global and read inside one pinned
+        // readSession against one bounded global root so dropped-but-unexpired tables/schemas and
+        // all queued deletions (including young/undated rows) remain protected.
+        val plan = planKnownOwnership(schemaName, tableName)
+        val batch = findOrphans(fileSystem, plan, cutoff)
+        applyBatch(fileSystem, plan.scopeLabel, batch, dryRun)
     }
 
-    private fun sweep(
-            fileSystem: TrinoFileSystem,
-            scanRoot: String,
-            knownPaths: Set<Key>,
-            cutoff: Instant,
-            dryRun: Boolean,
-            scopeLabel: String,
+    private fun planKnownOwnership(schemaName: String?, tableName: String?): OwnershipPlan = catalog.readSession {
+        val root = catalog.getCleanupDataPath() ?: configuredDataPath
+        if (root != null && root.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
+            throw TrinoException(GENERIC_USER_ERROR,
+                    "remove_orphan_files data_path exceeds the path-length limit; no files were deleted")
+        }
+        val (scanRoot, scopeLabel) = resolveScanScope(schemaName, tableName, root)
+        if (scanRoot.isNullOrBlank()) {
+            throw TrinoException(GENERIC_USER_ERROR,
+                    "remove_orphan_files cannot resolve a bounded scan path; no files were deleted")
+        }
+        val rootKey = cleanupKey(scanRoot)
+        val knownPaths = mutableSetOf<Key>()
+        val budget = TraversalBudget(maxReferenceFiles, maxResolvedPathChars)
+        budget.chargePath(scanRoot)
+        collectRetainedReferences(root, rootKey, knownPaths, budget)
+        collectScheduledReferences(root, rootKey, knownPaths, budget)
+        OwnershipPlan(scanRoot, rootKey, scopeLabel, knownPaths, budget)
+    }
+
+    private fun resolveScanScope(schemaName: String?, tableName: String?, root: String?): Pair<String?, String> =
+        when {
+            !schemaName.isNullOrEmpty() && !tableName.isNullOrEmpty() -> {
+                val snapshotId = catalog.currentSnapshotId
+                val (schema, table) = resolveTable(catalog, schemaName, tableName, snapshotId)
+                val schemaPath = resolveScope(schema.path, schema.pathIsRelative, root)
+                resolveScope(table.path, table.pathIsRelative, schemaPath) to "table $schemaName.$tableName"
+            }
+            !schemaName.isNullOrEmpty() -> {
+                val snapshotId = catalog.currentSnapshotId
+                val schema = resolveSchema(catalog, schemaName, snapshotId)
+                resolveScope(schema.path, schema.pathIsRelative, root) to "schema $schemaName"
+            }
+            else -> root to "catalog"
+        }
+
+    private fun collectRetainedReferences(
+            root: String?,
+            rootKey: Key,
+            knownPaths: MutableSet<Key>,
+            budget: TraversalBudget,
     ) {
-        val orphans = findOrphans(fileSystem, scanRoot, knownPaths, cutoff)
-        val more = if (orphans.size == MAX_ORPHANS_PER_CALL) "; limit reached, repeat the call to continue" else ""
+        for (kind in DucklakeFileKind.entries) {
+            var afterId: Long? = null
+            while (true) {
+                val remaining = budget.remainingItems()
+                val limit = minOf(batchSize.toLong(), remaining + 1).toInt()
+                val page = catalog.listRetainedFileReferencePage(kind, afterId, limit)
+                checkPageBounds(page.size, limit, remaining, "$kind reference")
+                for (reference in page) {
+                    val resolved = requireBoundedPath(resolveReference(reference.pathRef, root))
+                    val key = pathIdentity.key(resolved)
+                    budget.chargePath(resolved)
+                    // One representative suffices: opaque namespaces cannot mix with any other.
+                    pathIdentity.validateNamespaces(listOf(rootKey, key))
+                    knownPaths.add(key)
+                }
+                budget.chargeItems(page.size)
+                if (page.size < limit) break
+                val nextAfterId = page.last().fileId
+                if (afterId != null && nextAfterId <= afterId) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR,
+                            "remove_orphan_files $kind reference cursor did not advance; no files were deleted")
+                }
+                afterId = nextAfterId
+            }
+        }
+    }
+
+    private fun collectScheduledReferences(
+            root: String?,
+            rootKey: Key,
+            knownPaths: MutableSet<Key>,
+            budget: TraversalBudget,
+    ) {
+        var after: DucklakeScheduledFileReference? = null
+        while (true) {
+            val remaining = budget.remainingItems()
+            val limit = minOf(batchSize.toLong(), remaining + 1).toInt()
+            val page = catalog.listScheduledFileReferencePage(after, limit)
+            checkPageBounds(page.size, limit, remaining, "scheduled reference")
+            for (reference in page) {
+                val resolved = requireBoundedPath(resolveFileAbsolute(reference.path, reference.pathIsRelative, root))
+                val key = pathIdentity.key(resolved)
+                budget.chargePath(resolved)
+                pathIdentity.validateNamespaces(listOf(rootKey, key))
+                knownPaths.add(key)
+            }
+            budget.chargeItems(page.size)
+            if (page.size < limit) break
+            val nextAfter = page.last()
+            if (nextAfter == after) {
+                throw TrinoException(GENERIC_INTERNAL_ERROR,
+                        "remove_orphan_files scheduled reference cursor did not advance; no files were deleted")
+            }
+            after = nextAfter
+        }
+    }
+
+    private fun checkPageBounds(pageSize: Int, limit: Int, remaining: Long, label: String) {
+        if (pageSize > limit) {
+            throw TrinoException(GENERIC_INTERNAL_ERROR,
+                    "remove_orphan_files received an oversized $label page; no files were deleted")
+        }
+        if (pageSize > remaining) {
+            throw budgetExceeded()
+        }
+    }
+
+    private fun applyBatch(fileSystem: TrinoFileSystem, scopeLabel: String, batch: OrphanBatch, dryRun: Boolean) {
+        val orphans = batch.orphans
+        val more = if (batch.limitReached) "; limit reached, repeat the call to continue" else ""
         if (orphans.isEmpty()) {
             log.info("remove_orphan_files: no orphans for %s", scopeLabel)
             return
@@ -168,33 +289,51 @@ class DucklakeRemoveOrphanFilesProcedure @Inject constructor(
     }
 
     /**
-     * Lists [scanRoot] and keeps up to [MAX_ORPHANS_PER_CALL] deletable orphans. Every listed
-     * entry examined is namespace-checked before any deletion happens.
+     * Lists [plan.scanRoot] under the remaining aggregate traversal and path-size budgets and
+     * keeps up to [MAX_ORPHANS_PER_CALL] deletable orphans. Every listed entry examined is
+     * path-length-checked and namespace-checked before any deletion happens; budget exhaustion
+     * or an unexpected listing failure aborts the entire sweep with zero deletions.
      */
     private fun findOrphans(
             fileSystem: TrinoFileSystem,
-            scanRoot: String,
-            knownPaths: Set<Key>,
+            plan: OwnershipPlan,
             cutoff: Instant,
-    ): List<Location> {
-        val rootKey = pathIdentity.key(scanRoot)
+    ): OrphanBatch {
         val orphans = mutableListOf<Location>()
+        var listed = 0L
+        var limitReached = false
         try {
-            val files = fileSystem.listFiles(Location.of(scanRoot))
-            while (files.hasNext() && orphans.size < MAX_ORPHANS_PER_CALL) {
+            val files = fileSystem.listFiles(Location.of(plan.scanRoot))
+            while (files.hasNext()) {
+                if (orphans.size >= MAX_ORPHANS_PER_CALL) {
+                    limitReached = true
+                    break
+                }
+                if (!plan.budget.tryConsumeItem()) {
+                    throw budgetExceeded()
+                }
                 val entry = files.next()
-                val key = pathIdentity.key(entry.location().toString())
-                pathIdentity.validateListing(rootKey, key)
-                if (isDeletableOrphan(entry, key, knownPaths, cutoff)) {
+                listed++
+                val entryPath = entry.location().toString()
+                val key = cleanupKey(entryPath)
+                plan.budget.chargePath(entryPath)
+                pathIdentity.validateListing(plan.rootKey, key)
+                if (isDeletableOrphan(entry, key, plan.knownPaths, cutoff)) {
                     orphans.add(entry.location())
                 }
             }
         }
         catch (e: IOException) {
-            // A missing data path (table never written, or already cleaned) means no orphans.
-            log.info("remove_orphan_files: could not list %s (%s) — treating as no orphans", scanRoot, e.message)
+            if (listed == 0L && (e is NoSuchFileException || e is FileNotFoundException)) {
+                // A missing data path (table never written, or already cleaned) means no orphans.
+                log.info("remove_orphan_files: %s does not exist (%s) — treating as no orphans",
+                        plan.scanRoot, e.message)
+                return OrphanBatch(emptyList(), false)
+            }
+            throw TrinoException(GENERIC_INTERNAL_ERROR,
+                    "Failed to list files for ${plan.scopeLabel}; no files were deleted: ${e.message}", e)
         }
-        return orphans
+        return OrphanBatch(orphans, limitReached)
     }
 
     /**
@@ -251,27 +390,100 @@ class DucklakeRemoveOrphanFilesProcedure @Inject constructor(
         }
     }
 
-    /** Resolve all three spec path scopes without losing dropped-but-retained ownership. */
-    private fun resolveKnownPaths(refs: DucklakeReferencedFiles): Set<Key> {
-        val root = pathResolver.rootDataPath()
-        val tableFiles = refs.tableFiles.map { resolveKnownTableFile(it, root) }
-        val scheduledFiles = refs.scheduledFiles.map { ref ->
-            pathIdentity.key(pathResolver.resolveFilePath(ref.path, ref.pathIsRelative, root))
+    private fun resolveReference(ref: DucklakeTableFilePathRef, root: String?): String? {
+        if (!ref.pathIsRelative) {
+            return resolveFileAbsolute(ref.path, false, null)
         }
-        return (tableFiles + scheduledFiles).toSet()
+        val schema = resolveScope(ref.schemaPath, ref.schemaPathIsRelative, root)
+        val table = resolveScope(ref.tablePath, ref.tablePathIsRelative, schema)
+        return resolveFileAbsolute(ref.path, true, table)
     }
 
-    private fun resolveKnownTableFile(ref: DucklakeTableFilePathRef, root: String): Key {
-        val schemaPath = pathResolver.resolveScopedPath(ref.schemaPath, ref.schemaPathIsRelative, root)
-        val tablePath = pathResolver.resolveScopedPath(ref.tablePath, ref.tablePathIsRelative, schemaPath)
-        return pathIdentity.key(pathResolver.resolveFilePath(ref.path, ref.pathIsRelative, tablePath))
+    private fun resolveScope(path: String?, relative: Boolean?, parent: String?): String? {
+        if (path.isNullOrBlank()) return parent
+        if (relative == null) return null
+        return resolveAbsolute(path, relative, parent)
     }
+
+    private fun resolveFileAbsolute(path: String, relative: Boolean, parent: String?): String? {
+        if (path.isEmpty()) return null
+        return resolveAbsolute(path, relative, parent)
+    }
+
+    private fun resolveAbsolute(path: String, relative: Boolean, parent: String?): String? {
+        if (!relative) {
+            return path.takeIf { it.length <= DucklakeCleanupLimits.MAX_PATH_LENGTH }
+        }
+        if (parent.isNullOrBlank()) return null
+        val separatorLength = if (parent.endsWith('/')) 0 else 1
+        if (parent.length.toLong() + separatorLength + path.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
+            return null
+        }
+        return if (parent.endsWith('/')) "$parent$path" else "$parent/$path"
+    }
+
+    private fun cleanupKey(path: String?): Key = pathIdentity.key(requireBoundedPath(path))
+
+    private fun requireBoundedPath(path: String?): String {
+        if (path == null || path.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
+            throw TrinoException(GENERIC_USER_ERROR,
+                    "remove_orphan_files cannot resolve a bounded file path; no files were deleted")
+        }
+        return path
+    }
+
+    private fun budgetExceeded(): TrinoException =
+        TrinoException(GENERIC_USER_ERROR,
+                "remove_orphan_files exceeded ducklake.cleanup.max-reference-files=$maxReferenceFiles; no files were deleted")
+
+    private class TraversalBudget(
+            private val maxItems: Long,
+            private val maxResolvedPathChars: Long,
+    ) {
+        private var traversedItems: Long = 0L
+        private var resolvedPathChars: Long = 0L
+
+        fun remainingItems(): Long = maxItems - traversedItems
+
+        fun chargeItems(count: Int) {
+            traversedItems += count
+        }
+
+        fun tryConsumeItem(): Boolean {
+            if (traversedItems >= maxItems) return false
+            traversedItems++
+            return true
+        }
+
+        fun chargePath(path: String) {
+            val length = path.length.toLong()
+            if (length > maxResolvedPathChars - resolvedPathChars) {
+                throw TrinoException(GENERIC_USER_ERROR,
+                        "remove_orphan_files exceeded resolved path-size budget ($maxResolvedPathChars chars); " +
+                                "no files were deleted")
+            }
+            resolvedPathChars += length
+        }
+    }
+
+    private data class OwnershipPlan(
+            val scanRoot: String,
+            val rootKey: Key,
+            val scopeLabel: String,
+            val knownPaths: Set<Key>,
+            val budget: TraversalBudget,
+    )
+
+    private data class OrphanBatch(val orphans: List<Location>, val limitReached: Boolean)
 
     companion object {
         private val log: Logger = Logger.get(DucklakeRemoveOrphanFilesProcedure::class.java)
 
         /** Bounds the in-memory orphan list and the deletion work of one call. */
         internal const val MAX_ORPHANS_PER_CALL: Int = 10_000
+
+        /** Aggregate resolved path character budget (~128 MiB UTF-16) across catalog and FS traversal. */
+        internal const val DEFAULT_MAX_RESOLVED_PATH_CHARS: Long = 64L * 1024 * 1024
 
         private const val DUCKLAKE_FILE_PREFIX: String = "ducklake-"
         private const val LANCE_DATASET_SUFFIX: String = ".lance"

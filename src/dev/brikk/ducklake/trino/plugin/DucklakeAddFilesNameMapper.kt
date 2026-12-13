@@ -193,10 +193,12 @@ internal class DucklakeAddFilesNameMapper(
                 }
                 val storedPartitionValue: String? = if (hiveValue != null) {
                     val parsed = validateHivePartitionValue(column, targetType, hiveValue)
-                    if (targetType is TimestampWithTimeZoneType) {
-                        DucklakePartitionComputer.formatCanonicalUtcTimestamptz(parsed)
-                    } else {
-                        hiveValue
+                    when {
+                        targetType is TimestampWithTimeZoneType ->
+                            DucklakePartitionComputer.formatCanonicalUtcTimestamptz(parsed)
+                        targetType == BooleanType.BOOLEAN ->
+                            (parsed as Boolean).toString()
+                        else -> hiveValue
                     }
                 } else {
                     null

@@ -152,13 +152,44 @@ object DucklakePartitionValueParser
     private fun parseDecimal(type: DecimalType, value: String): Any =
         DucklakeDuckdbNumericParser.parseDecimal(type, value)
 
-    // Boolean.parseBoolean maps unrecognized text to false. Match the catalog's true/false
-    // and 1/0 encodings; other values must retain pruning candidates or fail projection.
+    /**
+     * DuckDB 2.0.1-compatible ASCII-only `BOOLEAN` parser mirroring `TryCastToBoolean::Operation`
+     * (`src/common/operator/cast_operators.cpp`):
+     *  - Accepts ONLY exact unpadded ASCII tokens (no leading/trailing whitespace, no Unicode case
+     *    folding or lookalikes such as Latin small letter long s `ſ` in `falſe` / `yeſ`):
+     *    - `true`: `"1"`, `"t"`, `"y"`, `"yes"`, `"true"` (ASCII case-insensitive)
+     *    - `false`: `"0"`, `"f"`, `"n"`, `"no"`, `"false"` (ASCII case-insensitive)
+     *  - Rejects `"on"`/`"off"`, prefix forms (`"tr"`, `"tru"`, `"fa"`, `"fal"`, `"fals"`, `"ye"`),
+     *    multi-digit numerics (`"01"`, `"00"`, `"+1"`, `"-0"`), padded strings (`" true "`,
+     *    `"\ttrue"`), and any non-ASCII characters.
+     */
     private fun parseBoolean(value: String): Boolean {
-        return when {
-            value.equals("true", ignoreCase = true) || value == "1" -> true
-            value.equals("false", ignoreCase = true) || value == "0" -> false
-            else -> throw IllegalArgumentException("Invalid boolean partition value: $value")
+        val parsed: Boolean? = when (value.length) {
+            1 -> when (value[0]) {
+                '1', 't', 'T', 'y', 'Y' -> true
+                '0', 'f', 'F', 'n', 'N' -> false
+                else -> null
+            }
+            2 -> if (equalsAsciiIgnoreCase(value, "no")) false else null
+            3 -> if (equalsAsciiIgnoreCase(value, "yes")) true else null
+            4 -> if (equalsAsciiIgnoreCase(value, "true")) true else null
+            5 -> if (equalsAsciiIgnoreCase(value, "false")) false else null
+            else -> null
         }
+        return parsed ?: throw IllegalArgumentException("Invalid boolean partition value: $value")
+    }
+
+    internal fun equalsAsciiIgnoreCase(value: String, lowerAsciiTarget: String): Boolean {
+        if (value.length != lowerAsciiTarget.length) {
+            return false
+        }
+        for (i in value.indices) {
+            val c = value[i]
+            val lower = if (c in 'A'..'Z') (c.code + 32).toChar() else c
+            if (lower != lowerAsciiTarget[i]) {
+                return false
+            }
+        }
+        return true
     }
 }

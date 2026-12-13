@@ -50,16 +50,68 @@ class TestDucklakePartitionValueParser {
     }
 
     @Test
-    fun booleanAcceptsTrueFalseCaseInsensitive() {
-        assertThat(DucklakePartitionValueParser.parseIdentity(BOOLEAN, "true")).isEqualTo(true)
-        assertThat(DucklakePartitionValueParser.parseIdentity(BOOLEAN, "TRUE")).isEqualTo(true)
-        assertThat(DucklakePartitionValueParser.parseIdentity(BOOLEAN, "False")).isEqualTo(false)
+    fun booleanAcceptsAllDuckdbAsciiSpellingsAndCases() {
+        for (raw in listOf("1", "t", "T", "y", "Y", "yes", "YES", "Yes", "yEs", "true", "TRUE", "True", "tRuE")) {
+            assertThat(DucklakePartitionValueParser.parseIdentity(BOOLEAN, raw))
+                .`as`("TRUE spelling '%s'", raw)
+                .isEqualTo(true)
+        }
+        for (raw in listOf("0", "f", "F", "n", "N", "no", "NO", "No", "nO", "false", "FALSE", "False", "fAlSe")) {
+            assertThat(DucklakePartitionValueParser.parseIdentity(BOOLEAN, raw))
+                .`as`("FALSE spelling '%s'", raw)
+                .isEqualTo(false)
+        }
     }
 
     @Test
-    fun booleanRejectsUnrecognizedEncoding() {
-        assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(BOOLEAN, "yes") }
-            .isInstanceOf(IllegalArgumentException::class.java)
+    fun booleanRejectsUnicodeLookalikesUnsupportedWordsAndWhitespace() {
+        val rejected = listOf(
+            // Unicode case-folding lookalikes (Latin small letter long s U+017F, fullwidth, umlaut)
+            "fal\u017Fe",
+            "FAL\u017FE",
+            "ye\u017F",
+            "YE\u017F",
+            "\uFF54\uFF52\uFF55\uFF45",
+            "\uFF46\uFF41\uFF4C\uFF53\uFF45",
+            "\uFF11",
+            "\uFF10",
+            "tr\u00FCe",
+            // Unsupported ASCII words, prefixes, multi-digit numerics
+            "on",
+            "ON",
+            "off",
+            "OFF",
+            "tr",
+            "tru",
+            "fa",
+            "fal",
+            "fals",
+            "ye",
+            "01",
+            "00",
+            "+1",
+            "-0",
+            "maybe",
+            "",
+            // Leading / trailing ASCII and Unicode whitespace
+            " true",
+            "true ",
+            " true ",
+            "\ttrue",
+            "true\n",
+            "\rtrue",
+            "\u000Btrue",
+            "\u000Ctrue",
+            " 1",
+            "0 ",
+            " yes ",
+            "\u00A0true",
+        )
+        for (bad in rejected) {
+            assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(BOOLEAN, bad) }
+                .`as`("Rejected BOOLEAN value '%s'", bad)
+                .isInstanceOf(IllegalArgumentException::class.java)
+        }
     }
 
     @Test

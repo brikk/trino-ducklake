@@ -172,7 +172,7 @@ internal object DucklakeHivePartitionCodec {
             return null
         }
         if (!isCatalogStringType(catalogColumnType) &&
-                (entry.rawValue.isEmpty() || entry.rawValue.equals("null", ignoreCase = true))) {
+                (entry.rawValue.isEmpty() || DucklakePartitionValueParser.equalsAsciiIgnoreCase(entry.rawValue, "null"))) {
             return null
         }
         val decoded = entry.requireDecodedValue() ?: return null

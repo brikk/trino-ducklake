@@ -240,6 +240,23 @@ class TestDucklakeTimestampValues {
             "2024-01-15 extra", "2024-02-29", "2023-02-29", "2024-13-01", "2024-01-32",
             "２０２４-01-15", "2024-01-15T", "",
         )
+        val unsupportedRegionTzInputs = setOf(
+            "2024-01-15 10:30:00 America/New_York",
+            "2024-01-15 12:00:00 america/new_york",
+            "2024-01-15 12:00:00 AMERICA/NEW_YORK",
+            "2027-03-15 12:00:00 Africa/Casablanca",
+            "2027-01-15 12:00:00 America/Vancouver",
+            "2024-01-15 12:00:00 pst",
+            "2024-01-15 10:30:00 PST",
+            "2024-07-15 10:30:00 PST",
+            "2024-07-15 10:30:00 EST",
+            "2024-07-15 10:30:00 PDT",
+            "2024-03-10 02:30:00 America/New_York",
+            "2024-11-03 01:30:00 America/New_York",
+            "2024-03-31 02:30:00 Europe/Berlin",
+            "2024-10-27 02:30:00 Europe/Berlin",
+            "2024-01-15 10:30:00 Not/A_Zone",
+        )
         val tsInputs = listOf(
             "2024-01-15 10:30:00", "2024-01-15T10:30:00", "2024-01-15", "2024-01-15 10:30",
             "2024-1-5 9:5:3", "2024-01-15  10:30:00", "2024-01-15 10:30:00.", "2024-01-15 10:30:",
@@ -253,19 +270,17 @@ class TestDucklakeTimestampValues {
             "2024-01-15 10:30:00Z", "2024-01-15 10:30:00z", "2024-01-15 10:30:00 ", "2024-01-15 10:30:00+02 ",
             "2024-01-15 10:30:00Z ", "2024-01-15 10:30:00 +02", "2024-01-15 10:30:00 Z",
             "2024-01-15 10:30:00   UTC", "2024-01-15 10:30:00\tUTC", "2024-01-15\t10:30:00",
-            "2024-01-15 10:30:00 UTC", "2024-01-15 10:30:00 utc", "2024-01-15 10:30:00 America/New_York",
-            "2024-01-15 12:00:00 america/new_york", "2024-01-15 12:00:00 AMERICA/NEW_YORK",
+            "2024-01-15 10:30:00 UTC", "2024-01-15 10:30:00 utc", "2024-01-15 10:30:00 GMT", "2024-01-15 10:30:00 gmt",
+            "2024-01-15 10:30:00 Etc/UTC", "2024-01-15 10:30:00 etc/utc", "2024-01-15 10:30:00 Etc/GMT",
             "2024-01-15 12:00:00 UTC+05:30", "2024-01-15 12:00:00 UTC-05:30", "2024-01-15 12:00:00 UTC+00:30",
             "2024-01-15 12:00:00 UTC+14", "2024-01-15 12:00:00 UTC+15", "2024-01-15 12:00:00 UTC-12",
             "2024-01-15 12:00:00 UTC-13", "2024-01-15 12:00:00 utc+05:30",
             "2024-01-15 12:00:00 GMT+05:30", "2024-01-15 12:00:00 gmt-05:30", "2024-01-15 12:00:00 GMT+23:59",
             "2024-01-15 12:00:00 GMT+24", "2024-01-15 12:00:00 GMT+130", "2024-01-15 12:00:00 GMT+123456",
-            "2024-01-15 12:00:00 GMT+05:60", "2024-01-15 12:00:00 etc/gmt+5", "2024-01-15 12:00:00 pst",
-            "2024-01-15 10:30:00 PST", "2024-07-15 10:30:00 PST", "2024-07-15 10:30:00 EST",
-            "2024-07-15 10:30:00 PDT", "2024-01-15 10:30:00 Etc/GMT+5",
-            "2024-03-10 02:30:00 America/New_York", "2024-11-03 01:30:00 America/New_York",
-            "2024-03-31 02:30:00 Europe/Berlin", "2024-10-27 02:30:00 Europe/Berlin",
-            "2024-01-15 10:30:00 Not/A_Zone", "2024-01-15t10:30:00",
+            "2024-01-15 12:00:00 GMT+05:60", "2024-01-15 12:00:00 etc/gmt+5", "2024-01-15 12:00:00 Etc/GMT+13",
+            "2024-01-15 12:00:00 Etc/GMT-14", "2024-01-15 12:00:00 Etc/GMT-15", "2024-01-15 12:00:00 Etc/GMT+05",
+            "2024-01-15 10:30:00 Etc/GMT+5",
+            "2024-01-15t10:30:00",
             "2024-01-15 24:00:00", "2024-01-15 24:00:00.000000001", "2024-01-15 24:00:01",
             "2024-01-15 23:59:60", "2024-01-15 24:00:00+02",
             "1969-12-31 23:59:59.123456789", "1969-12-31 23:59:59.500000", "1969-12-31 23:59:59.499999",
@@ -284,7 +299,7 @@ class TestDucklakeTimestampValues {
             "2262-04-11 23:47:16.854775806", "2262-04-11 23:47:16.854775807",
             "1677-09-21 00:12:43.145224192", "1677-09-21 00:12:43.145224193", "1677-09-21 00:12:43.145224194",
             "epoch", "",
-        )
+        ) + unsupportedRegionTzInputs
         java.sql.DriverManager.getConnection("jdbc:duckdb:").use { conn ->
             conn.createStatement().use { it.execute("SET TimeZone = 'UTC'") }
             verifyDifferentialTemporalType(
@@ -293,6 +308,7 @@ class TestDucklakeTimestampValues {
                 "DATE",
                 "datediff('day', DATE '1970-01-01', TRY_CAST(? AS DATE))",
                 dateInputs,
+                emptySet(),
             )
             val tsSpecs = listOf(
                 Triple(
@@ -314,7 +330,8 @@ class TestDucklakeTimestampValues {
                 ),
             )
             for ((trinoType, label, expr) in tsSpecs) {
-                verifyDifferentialTemporalType(conn, trinoType, label, expr, tsInputs)
+                val unsupported = if (trinoType is TimestampWithTimeZoneType) unsupportedRegionTzInputs else emptySet()
+                verifyDifferentialTemporalType(conn, trinoType, label, expr, tsInputs, unsupported)
             }
         }
     }
@@ -325,9 +342,16 @@ class TestDucklakeTimestampValues {
         label: String,
         duckExpr: String,
         inputs: List<String>,
+        unsupportedForType: Set<String>,
     ) {
         conn.prepareStatement("SELECT $duckExpr").use { ps ->
             for (raw in inputs) {
+                if (raw in unsupportedForType) {
+                    assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(trinoType, raw) }
+                        .`as`("Named/region %s zone must be refused as unsupported for '%s'", label, raw)
+                        .isInstanceOf(UnsupportedOperationException::class.java)
+                    continue
+                }
                 val duckUnits = queryDuckdbLong(ps, raw)
                 val expectedUnits = if (trinoType is TimestampWithTimeZoneType && duckUnits != null) {
                     // Trino packs TIMESTAMP WITH TIME ZONE epochMillis in 52 signed bits across both

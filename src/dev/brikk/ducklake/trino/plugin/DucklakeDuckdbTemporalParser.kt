@@ -138,6 +138,13 @@ internal object DucklakeDuckdbTemporalParser {
     }
 
     private fun checkTimestampSuccess(parsed: TimestampParseResult, value: String, typeName: String) {
+        if (parsed.status == ParseStatus.UNSUPPORTED_ZONE) {
+            throw UnsupportedOperationException(
+                "Named/region $typeName timezone '${parsed.unsupportedZoneName}' is not supported " +
+                    "(rules depend on ICU tzdata); use an explicit numeric UTC offset (+HH:MM, Z) " +
+                    "or fixed UTC/GMT/Etc/GMT offset: $value",
+            )
+        }
         if (parsed.status != ParseStatus.SUCCESS) {
             throwTemporalStatus(parsed.status, value, typeName)
         }
@@ -186,7 +193,7 @@ internal object DucklakeDuckdbTemporalParser {
         }
     }
 
-    private enum class ParseStatus { SUCCESS, ERROR_FORMAT, ERROR_RANGE, INFINITE }
+    private enum class ParseStatus { SUCCESS, ERROR_FORMAT, ERROR_RANGE, INFINITE, UNSUPPORTED_ZONE }
 
     private data class DateParseResult(
         val status: ParseStatus,
@@ -200,6 +207,7 @@ internal object DucklakeDuckdbTemporalParser {
         val micros: Long = 0L,
         val nanos: Int = 0,
         val hasExplicitZone: Boolean = false,
+        val unsupportedZoneName: String? = null,
     )
 
     private data class TimeParseResult(
@@ -388,13 +396,19 @@ internal object DucklakeDuckdbTemporalParser {
                     pos++
                 }
                 val tzName = str.substring(tzStart, pos)
-                if (tzName.isNotEmpty()) {
-                    hasExplicitZone = true
-                    if (useOffset) {
-                        micros = DucklakeDuckdbTimeZoneResolver.resolveNamedZoneToUtcMicros(micros, tzName)
-                            ?: return TimestampParseResult(ParseStatus.ERROR_FORMAT)
-                    }
+                pos = skipAsciiSpaces(str, pos)
+                if (pos < len) {
+                    return TimestampParseResult(ParseStatus.ERROR_FORMAT)
                 }
+                if (tzName.isEmpty()) {
+                    return TimestampParseResult(ParseStatus.SUCCESS, micros, hasExplicitZone = false)
+                }
+                if (!useOffset) {
+                    return TimestampParseResult(ParseStatus.SUCCESS, micros, hasExplicitZone = true)
+                }
+                return mapZoneResolveResult(
+                    DucklakeDuckdbTimeZoneResolver.resolveNamedZoneToUtcMicros(micros, tzName),
+                )
             }
         }
         pos = skipAsciiSpaces(str, pos)
@@ -403,6 +417,22 @@ internal object DucklakeDuckdbTemporalParser {
         }
         return TimestampParseResult(ParseStatus.SUCCESS, micros, hasExplicitZone = hasExplicitZone)
     }
+
+    private fun mapZoneResolveResult(res: DucklakeDuckdbTimeZoneResolver.ZoneResolveResult): TimestampParseResult =
+        when (res) {
+            is DucklakeDuckdbTimeZoneResolver.ZoneResolveResult.Resolved ->
+                TimestampParseResult(ParseStatus.SUCCESS, res.utcMicros, hasExplicitZone = true)
+            DucklakeDuckdbTimeZoneResolver.ZoneResolveResult.OutOfRange ->
+                TimestampParseResult(ParseStatus.ERROR_RANGE)
+            DucklakeDuckdbTimeZoneResolver.ZoneResolveResult.InvalidFormat ->
+                TimestampParseResult(ParseStatus.ERROR_FORMAT)
+            is DucklakeDuckdbTimeZoneResolver.ZoneResolveResult.UnsupportedNamedZone ->
+                TimestampParseResult(
+                    ParseStatus.UNSUPPORTED_ZONE,
+                    hasExplicitZone = true,
+                    unsupportedZoneName = res.tzName,
+                )
+        }
 
     private fun timestampTimeEnd(str: String, start: Int, len: Int): Int {
         var pos = skipAsciiSpaces(str, start)

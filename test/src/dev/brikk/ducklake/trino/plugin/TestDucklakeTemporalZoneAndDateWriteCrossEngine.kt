@@ -33,10 +33,13 @@ import java.time.ZonedDateTime
 
 /**
  * Cross-engine regressions for:
- *  1. DuckDB 2.0.1 ICU `TIMESTAMPTZ` Hive zone semantics (`UTC+05:30` -> `Etc/GMT-5`, `GMT±...`,
- *     case-insensitive IANA/ICU names like `america/new_york`) across UTC and non-UTC DuckDB
- *     sessions, plus explicit `NOT_SUPPORTED` refusal for zone-less `TIMESTAMPTZ` Hive paths
- *     (never silently defaulting to UTC, while pruning retains legacy zone-less paths safely).
+ *  1. DuckDB 2.0.1 `TIMESTAMPTZ` Hive zone semantics: rule-independent fixed numeric offsets/`Z`,
+ *     fixed `UTC`/`GMT`/`Etc/GMT` aliases, custom `UTC±...` (`UTC+05:30` -> `Etc/GMT-5`), and
+ *     custom `GMT±...` (`GMT+05:30` -> `+05:30`) across UTC and non-UTC DuckDB sessions; explicit
+ *     `NOT_SUPPORTED` refusal for region/named zones (including tzdata-divergent 2027
+ *     `Africa/Casablanca` and `America/Vancouver`, `America/New_York`, `america/new_york`, `pst`)
+ *     and zone-less `TIMESTAMPTZ` Hive paths (with conservative pruning on DuckDB-registered
+ *     legacy paths and zero wrong persisted catalog values/files/snapshots).
  *  2. Pre-write refusal of DuckDB `DATE` `±infinity` sentinels (`5881580-07-11`, `-5877641-06-24`)
  *     and `Int.MIN_VALUE` (`-5877641-06-23`) across identity-partitioned, unpartitioned, nested
  *     (`ROW`/`ARRAY`/`MAP`), and `UPDATE` Parquet writes (0 files, 0 snapshots) with adjacent
@@ -49,28 +52,32 @@ internal class TestDucklakeTemporalZoneAndDateWriteCrossEngine : AbstractDucklak
     override fun isolatedCatalogName(): String = "temporal-zone-date-write-cross-engine"
 
     @Test
-    fun timestamptzExplicitZonesMatchDuckdbIcuAcrossNonUtcSessionsAndZoneLessRefused() {
+    fun timestamptzFixedOffsetsMatchDuckdbAcrossNonUtcSessionsAndRegionOrZoneLessRefused() {
         val baseDir = getIsolatedCatalog().dataDir.parent.resolve("rv16_tz_icu_nonutc")
-        val explicitCases = listOf(
+        val explicitFixedCases = listOf(
             // DuckDB ICU maps UTC+05:30 -> Etc/GMT-5 (+5h, NOT +5h30m!), whereas GMT+05:30 parses full +05:30.
             1 to Triple("2024-01-15 12:00:00 UTC+05:30", "2024-01-15T07:00:00Z", "2024-01-15 07:00:00+00"),
             2 to Triple("2024-01-15 12:00:00 UTC-05:30", "2024-01-15T17:00:00Z", "2024-01-15 17:00:00+00"),
             3 to Triple("2024-01-15 12:00:00 GMT+05:30", "2024-01-15T06:30:00Z", "2024-01-15 06:30:00+00"),
             4 to Triple("2024-01-15 12:00:00 gmt-05:30", "2024-01-15T17:30:00Z", "2024-01-15 17:30:00+00"),
-            5 to Triple("2024-01-15 12:00:00 america%2Fnew_york", "2024-01-15T17:00:00Z", "2024-01-15 17:00:00+00"),
-            6 to Triple("2024-01-15 12:00:00 AMERICA%2FNEW_YORK", "2024-01-15T17:00:00Z", "2024-01-15 17:00:00+00"),
-            7 to Triple("2024-01-15 12:00:00 etc%2Fgmt+5", "2024-01-15T17:00:00Z", "2024-01-15 17:00:00+00"),
-            8 to Triple("2024-01-15 12:00:00 pst", "2024-01-15T20:00:00Z", "2024-01-15 20:00:00+00"),
-            9 to Triple("2024-01-15 12:00:00+05:30", "2024-01-15T06:30:00Z", "2024-01-15 06:30:00+00"),
-            10 to Triple("epoch", "1970-01-01T00:00:00Z", "1970-01-01 00:00:00+00"),
+            5 to Triple("2024-01-15 12:00:00 etc%2Fgmt+5", "2024-01-15T17:00:00Z", "2024-01-15 17:00:00+00"),
+            6 to Triple("2024-01-15 12:00:00 ETC%2FGMT-5", "2024-01-15T07:00:00Z", "2024-01-15 07:00:00+00"),
+            7 to Triple("2024-01-15 12:00:00 utc", "2024-01-15T12:00:00Z", "2024-01-15 12:00:00+00"),
+            8 to Triple("2024-01-15 12:00:00 etc%2Futc", "2024-01-15T12:00:00Z", "2024-01-15 12:00:00+00"),
+            9 to Triple("2024-01-15 12:00:00 gmt", "2024-01-15T12:00:00Z", "2024-01-15 12:00:00+00"),
+            10 to Triple("2024-01-15 12:00:00+05:30", "2024-01-15T06:30:00Z", "2024-01-15 06:30:00+00"),
+            // Equivalent explicit-offset controls for the 2027 Casablanca & Vancouver instants.
+            11 to Triple("2027-03-15 12:00:00+00", "2027-03-15T12:00:00Z", "2027-03-15 12:00:00+00"),
+            12 to Triple("2027-01-15 12:00:00-07:00", "2027-01-15T19:00:00Z", "2027-01-15 19:00:00+00"),
+            13 to Triple("epoch", "1970-01-01T00:00:00Z", "1970-01-01 00:00:00+00"),
         )
-        val explicitFiles = explicitCases.map { (id, triple) ->
+        val explicitFiles = explicitFixedCases.map { (id, triple) ->
             writeParquet(baseDir.resolve("exp_$id").resolve("tz=${triple.first}").resolve("ok.parquet"), "SELECT $id AS id")
         }
 
         // Same files registered by Trino OR by DuckDB under a non-UTC session must agree across UTC, New York, and Tokyo.
         for ((tag, useDuckdb) in listOf("trino" to false, "duckdb_ny" to true)) {
-            val tableName = "rv16_tz_icu_$tag"
+            val tableName = "rv16_tz_fixed_$tag"
             val table = "test_schema.$tableName"
             computeActual("CREATE TABLE $table (tz TIMESTAMP(6) WITH TIME ZONE, id INTEGER) WITH (partitioned_by = ARRAY['tz'])")
             try {
@@ -82,18 +89,20 @@ internal class TestDucklakeTemporalZoneAndDateWriteCrossEngine : AbstractDucklak
 
                 val trinoRows = computeActual("SELECT id, tz FROM $table ORDER BY id")
                     .materializedRows.map { (it.getField(0) as Int) to (it.getField(1) as ZonedDateTime).toInstant().toString() }
-                assertThat(trinoRows).containsExactlyElementsOf(explicitCases.map { it.first to it.second.second })
+                assertThat(trinoRows).containsExactlyElementsOf(explicitFixedCases.map { it.first to it.second.second })
 
-                // Pruning on explicit zones matches exact UTC instants.
-                assertScan("SELECT id FROM $table WHERE tz = TIMESTAMP '2024-01-15 07:00:00.000000 UTC'", setOf(1), 1L)
-                assertScan("SELECT id FROM $table WHERE tz = TIMESTAMP '2024-01-15 06:30:00.000000 UTC'", setOf(3, 9), 2L)
-                assertScan("SELECT id FROM $table WHERE tz = TIMESTAMP '2024-01-15 17:00:00.000000 UTC'", setOf(2, 5, 6, 7), 4L)
-                assertScan("SELECT id FROM $table WHERE tz = TIMESTAMP '2024-01-15 20:00:00.000000 UTC'", setOf(8), 1L)
+                // Pruning on fixed offsets and fixed UTC/GMT/Etc aliases matches exact UTC instants.
+                assertScan("SELECT id FROM $table WHERE tz = TIMESTAMP '2024-01-15 07:00:00.000000 UTC'", setOf(1, 6), 2L)
+                assertScan("SELECT id FROM $table WHERE tz = TIMESTAMP '2024-01-15 06:30:00.000000 UTC'", setOf(3, 10), 2L)
+                assertScan("SELECT id FROM $table WHERE tz = TIMESTAMP '2024-01-15 17:00:00.000000 UTC'", setOf(2, 5), 2L)
+                assertScan("SELECT id FROM $table WHERE tz = TIMESTAMP '2024-01-15 12:00:00.000000 UTC'", setOf(7, 8, 9), 3L)
+                assertScan("SELECT id FROM $table WHERE tz = TIMESTAMP '2027-03-15 12:00:00.000000 UTC'", setOf(11), 1L)
+                assertScan("SELECT id FROM $table WHERE tz = TIMESTAMP '2027-01-15 19:00:00.000000 UTC'", setOf(12), 1L)
                 assertScan("SELECT id FROM $table WHERE tz = TIMESTAMP '2024-01-15 00:00:00.000000 UTC'", emptySet(), 0L)
 
                 // Verify catalog persisted partition_value matches canonical DuckDB UTC+00 spelling.
                 val persisted = storedPartitionValuesByPath(tableName)
-                for ((id, triple) in explicitCases) {
+                for ((id, triple) in explicitFixedCases) {
                     val path = explicitFiles[id - 1].toAbsolutePath().toString()
                     assertThat(persisted[path])
                         .`as`("Catalog partition_value for %s (%s)", tag, triple.first)
@@ -106,7 +115,7 @@ internal class TestDucklakeTemporalZoneAndDateWriteCrossEngine : AbstractDucklak
                         sessionTz,
                         "SELECT id, epoch_us(tz) FROM ducklake_db.$table ORDER BY id",
                     ) { it.getInt(1) to it.getLong(2) }
-                    val expectedEpochUs = explicitCases.map { (id, triple) ->
+                    val expectedEpochUs = explicitFixedCases.map { (id, triple) ->
                         val inst = Instant.parse(triple.second)
                         id to (inst.epochSecond * 1_000_000L + inst.nano / 1_000L)
                     }
@@ -120,8 +129,8 @@ internal class TestDucklakeTemporalZoneAndDateWriteCrossEngine : AbstractDucklak
             }
         }
 
-        // Invalid ICU zone forms rejected by BOTH DuckDB and Trino before commit.
-        val invalidZoneTableName = "rv16_tz_icu_bad"
+        // Invalid custom UTC/GMT/Etc offset forms rejected by BOTH DuckDB and Trino before commit.
+        val invalidZoneTableName = "rv16_tz_fixed_bad"
         val invalidZoneTable = "test_schema.$invalidZoneTableName"
         computeActual("CREATE TABLE $invalidZoneTable (tz TIMESTAMP(6) WITH TIME ZONE, id INTEGER) WITH (partitioned_by = ARRAY['tz'])")
         try {
@@ -132,10 +141,13 @@ internal class TestDucklakeTemporalZoneAndDateWriteCrossEngine : AbstractDucklak
                 "2024-01-15 12:00:00 UTC-13",
                 "2024-01-15 12:00:00 GMT+24",
                 "2024-01-15 12:00:00 GMT+05:60",
+                "2024-01-15 12:00:00 Etc%2FGMT+13",
+                "2024-01-15 12:00:00 Etc%2FGMT-15",
+                "2024-01-15 12:00:00 Etc%2FGMT+05",
             ).withIndex()) {
                 val badFile = writeParquet(baseDir.resolve("bad_tz_$idx").resolve("tz=$bad").resolve("bad.parquet"), "SELECT 1 AS id")
                 assertThatThrownBy { addDuckdbHiveFilesWithSessionTz(invalidZoneTableName, listOf(badFile), "America/New_York") }
-                    .`as`("DuckDB must reject invalid TIMESTAMPTZ zone '%s'", bad)
+                    .`as`("DuckDB must reject invalid TIMESTAMPTZ offset zone '%s'", bad)
                     .isInstanceOf(SQLException::class.java)
                 assertTrinoAtomicInvalidRefusal(invalidZoneTableName, explicitFiles.first(), badFile, bad)
             }
@@ -144,6 +156,81 @@ internal class TestDucklakeTemporalZoneAndDateWriteCrossEngine : AbstractDucklak
         }
         finally {
             tryDropTable(invalidZoneTable)
+        }
+
+        // Named/region TIMESTAMPTZ Hive zones (including tzdata-divergent 2027 Africa/Casablanca and
+        // America/Vancouver, plus America/New_York, america/new_york, pst) MUST be refused loudly as
+        // NOT_SUPPORTED before commit (0 files, 0 snapshots, no wrong UTC catalog row) and on
+        // projection of DuckDB-registered files, while pruning conservatively retains them.
+        val regionTableName = "rv16_tz_region_refused"
+        val regionTable = "test_schema.$regionTableName"
+        computeActual("CREATE TABLE $regionTable (tz TIMESTAMP(6) WITH TIME ZONE, id INTEGER) WITH (partitioned_by = ARRAY['tz'])")
+        try {
+            val snapBefore = currentSnapshotId()
+            val filesBefore = countParquetFilesInDataDir()
+            val casablancaFile = writeParquet(
+                baseDir.resolve("reg_casa").resolve("tz=2027-03-15 12:00:00 Africa%2FCasablanca").resolve("f.parquet"),
+                "SELECT 1 AS id",
+            )
+            val vancouverFile = writeParquet(
+                baseDir.resolve("reg_van").resolve("tz=2027-01-15 12:00:00 America%2FVancouver").resolve("f.parquet"),
+                "SELECT 2 AS id",
+            )
+            val nyLowerFile = writeParquet(
+                baseDir.resolve("reg_ny_lo").resolve("tz=2024-01-15 12:00:00 america%2Fnew_york").resolve("f.parquet"),
+                "SELECT 3 AS id",
+            )
+            val nyFile = writeParquet(
+                baseDir.resolve("reg_ny").resolve("tz=2024-01-15 12:00:00 America%2FNew_York").resolve("f.parquet"),
+                "SELECT 4 AS id",
+            )
+            val pstFile = writeParquet(
+                baseDir.resolve("reg_pst").resolve("tz=2024-01-15 12:00:00 pst").resolve("f.parquet"),
+                "SELECT 5 AS id",
+            )
+            val regionFiles = listOf(
+                "Africa/Casablanca" to casablancaFile,
+                "America/Vancouver" to vancouverFile,
+                "america/new_york" to nyLowerFile,
+                "America/New_York" to nyFile,
+                "pst" to pstFile,
+            )
+            for ((label, badFile) in regionFiles) {
+                assertTrinoExceptionThrownBy { addHiveFiles(regionTableName, listOf(badFile)) }
+                    .`as`("Trino add_files must refuse named/region TIMESTAMPTZ zone '%s' as unsupported", label)
+                    .hasErrorCode(NOT_SUPPORTED)
+                for (batch in listOf(listOf(explicitFiles.first(), badFile), listOf(badFile, explicitFiles.first()))) {
+                    assertTrinoExceptionThrownBy { addHiveFiles(regionTableName, batch) }
+                        .`as`("Mixed batch with named/region zone '%s' must fail atomically", label)
+                        .hasErrorCode(NOT_SUPPORTED)
+                }
+            }
+            assertThat(computeScalar("SELECT count(*) FROM \"$regionTableName\$files\"")).isEqualTo(0L)
+            assertThat(storedPartitionValuesByPath(regionTableName)).isEmpty()
+            assertThat(currentSnapshotId()).isEqualTo(snapBefore)
+            assertThat(countParquetFilesInDataDir()).isEqualTo(filesBefore)
+
+            // DuckDB registers the exact same Casablanca + Vancouver files under its pinned ICU tzdata.
+            addDuckdbHiveFilesWithSessionTz(regionTableName, listOf(casablancaFile, vancouverFile), "America/New_York")
+            // Conservative pruning: count(*) retains both files; neither DuckDB's nor JDK 25's instant
+            // filters silently prune them — projection fails loudly with NOT_SUPPORTED instead.
+            assertThat(computeScalar("SELECT count(*) FROM $regionTable")).isEqualTo(2L)
+            assertTrinoExceptionThrownBy { computeActual("SELECT id, tz FROM $regionTable") }
+                .hasErrorCode(NOT_SUPPORTED)
+            for (probeUtc in listOf(
+                "2027-03-15 12:00:00.000000 UTC", // DuckDB ICU Casablanca
+                "2027-03-15 11:00:00.000000 UTC", // JDK 25 tzdb Casablanca
+                "2027-01-15 19:00:00.000000 UTC", // DuckDB ICU Vancouver
+                "2027-01-15 20:00:00.000000 UTC", // JDK 25 tzdb Vancouver
+            )) {
+                assertTrinoExceptionThrownBy {
+                    computeActual("SELECT id, tz FROM $regionTable WHERE tz = TIMESTAMP '$probeUtc'")
+                }.`as`("Conservative pruning must retain Casablanca/Vancouver for filter %s and fail on projection", probeUtc)
+                    .hasErrorCode(NOT_SUPPORTED)
+            }
+        }
+        finally {
+            tryDropTable(regionTable)
         }
 
         // Zone-less TIMESTAMPTZ Hive paths are session-timezone-dependent in DuckDB; Trino must refuse loudly
@@ -174,12 +261,8 @@ internal class TestDucklakeTemporalZoneAndDateWriteCrossEngine : AbstractDucklak
             assertThat(computeScalar("SELECT count(*) FROM \"$zonelessTableName\$files\"")).isEqualTo(0L)
             assertThat(currentSnapshotId()).isEqualTo(snapBefore)
 
-            // DuckDB registers a zone-less file under America/New_York (persists 17:00:00+00 in catalog,
-            // while DuckDB reads re-interpret the zone-less path in the query session's timezone).
             val zlessFile = zonelessFiles.first().second
             addDuckdbHiveFilesWithSessionTz(zonelessTableName, listOf(zlessFile), "America/New_York")
-            // Conservative pruning: count(*) retains the file; projecting tz fails loudly with NOT_SUPPORTED
-            // even under equality predicates matching either UTC-assumed 12:00Z or NY 17:00Z.
             assertThat(computeScalar("SELECT count(*) FROM $zonelessTable")).isEqualTo(1L)
             assertTrinoExceptionThrownBy { computeActual("SELECT id, tz FROM $zonelessTable") }
                 .hasErrorCode(NOT_SUPPORTED)

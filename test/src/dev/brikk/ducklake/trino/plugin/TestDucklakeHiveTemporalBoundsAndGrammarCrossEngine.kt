@@ -15,6 +15,7 @@ package dev.brikk.ducklake.trino.plugin
 
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -204,7 +205,7 @@ class TestDucklakeHiveTemporalBoundsAndGrammarCrossEngine : AbstractDucklakeCros
             5 to ("2024-01-15 10:30:00-05:30:15" to "2024-01-15T16:00:15Z"),
             6 to ("2024-01-15 10:30:00Z" to "2024-01-15T10:30Z"),
             7 to ("2024-01-15 10:30:00 UTC" to "2024-01-15T10:30Z"),
-            8 to ("2024-01-15 10:30:00 America%2FNew_York" to "2024-01-15T15:30Z"),
+            8 to ("2024-01-15 10:30:00 Etc%2FGMT+5" to "2024-01-15T15:30Z"),
             9 to ("2024-01-15 24:00:00+02" to "2024-01-15T22:00Z"),
             10 to ("epoch" to "1970-01-01T00:00Z"),
         )
@@ -296,21 +297,35 @@ class TestDucklakeHiveTemporalBoundsAndGrammarCrossEngine : AbstractDucklakeCros
             "2024-01-15t10:30:00",
             "2024-01-15 24:00:01",
         )
-        for ((tag, trinoType, extraBad) in listOf(
-            Triple("ts6_rej", "TIMESTAMP(6)", emptyList()),
-            Triple("tz6_rej", "TIMESTAMP(6) WITH TIME ZONE", listOf("2024-01-15 10:30:00 Not%2FA_Zone")),
+        for ((tag, trinoType) in listOf(
+            "ts6_rej" to "TIMESTAMP(6)",
+            "tz6_rej" to "TIMESTAMP(6) WITH TIME ZONE",
         )) {
             val tableName = "rv16_$tag"
             val table = "test_schema.$tableName"
             computeActual("CREATE TABLE $table (p $trinoType, id INTEGER) WITH (partitioned_by = ARRAY['p'])")
             try {
                 val snap = currentSnapshotId()
-                for ((idx, bad) in (tsRejects + extraBad).withIndex()) {
+                for ((idx, bad) in tsRejects.withIndex()) {
                     val badFile = writeParquet(baseDir.resolve("${tag}_$idx").resolve("p=$bad").resolve("bad.parquet"), "SELECT ${idx + 1} AS id")
                     assertThatThrownBy { addDuckdbHiveFiles(tableName, listOf(badFile)) }
                         .`as`("DuckLake must reject %s '%s'", trinoType, bad)
                         .isInstanceOf(SQLException::class.java)
                     assertTrinoAtomicRefusal(tableName, ts6Files.last(), badFile, trinoType, bad)
+                }
+                if (tag == "tz6_rej") {
+                    for ((idx, namedZone) in listOf(
+                        "2024-01-15 10:30:00 America%2FNew_York",
+                        "2024-01-15 10:30:00 Not%2FA_Zone",
+                    ).withIndex()) {
+                        val namedFile = writeParquet(
+                            baseDir.resolve("${tag}_named_$idx").resolve("p=$namedZone").resolve("bad.parquet"),
+                            "SELECT ${idx + 1} AS id",
+                        )
+                        assertTrinoExceptionThrownBy { addHiveFiles(tableName, listOf(namedFile)) }
+                            .`as`("Trino add_files must refuse named TIMESTAMPTZ zone '%s' as NOT_SUPPORTED", namedZone)
+                            .hasErrorCode(NOT_SUPPORTED)
+                    }
                 }
                 assertThat(computeScalar("SELECT count(*) FROM \"$tableName\$files\"")).isEqualTo(0L)
                 assertThat(currentSnapshotId()).isEqualTo(snap)

@@ -13,83 +13,126 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
-import java.time.DateTimeException
-import java.time.LocalDateTime
-import java.time.ZoneId
-import java.time.ZoneOffset
 import java.util.Locale
 
 /**
- * Exact port of DuckDB 2.0.1's ICU timezone name resolution (`extension/icu/icu-datefunc.cpp`
- * `GetTimeZoneInternal` / `GetNormalizedTimeZone` and `extension/icu/datetime/timezone.cpp`
- * `TimeZone::TryCreate` / `TryParseCustomOffset`):
- *  1. Exact lookup in IANA + ICU short-ID zone table (`ZoneId.getAvailableZoneIds()` +
- *     `ZoneId.SHORT_IDS`).
- *  2. Custom `GMT[+-]hh[:mm[:ss]]` or `GMT[+-]H..HHmmss` fixed offsets (case-insensitive `GMT`,
- *     up to `±23:59:59`).
- *  3. Case-sensitive `UTC±...` normalization mapped to `Etc/GMT∓H` (extracting the whole-hour
- *     prefix and dropping sub-hour minutes, e.g., `UTC+05:30` -> `Etc/GMT-5` = `+05:00`,
- *     matching DuckDB ICU).
- *  4. Case-insensitive lookup across all IANA + ICU short-ID zone names (e.g., `america/new_york`,
- *     `etc/gmt+5`, `pst`).
+ * Rule-independent, JDK-tzdb-free timezone resolver for DuckDB 2.0.1 `TIMESTAMPTZ` literals.
  *
- * Ambiguous DST fall-back wall times resolve to the later (standard) offset via
- * `withLaterOffsetAtOverlap()`, matching ICU's `UCAL_WALLTIME_LAST`.
+ * Accepts ONLY mathematically fixed, tzdata-independent zones whose semantics are guaranteed
+ * identical to DuckDB 2.0.1's pinned ICU rules across every JDK version:
+ *  1. Fixed zero-offset UTC/GMT aliases (case-insensitive, matching DuckDB `pg_timezone_names()`):
+ *     `UTC`, `GMT`, `GMT0`, `Etc/UTC`, `Etc/GMT`, `Etc/GMT0`, `Etc/Universal`, `Etc/Zulu`,
+ *     `Etc/UCT`, `Etc/Greenwich`, `Universal`, `Zulu`, `UCT`, `Greenwich`.
+ *  2. Fixed `Etc/GMT[+-]H` integer-hour offsets (case-insensitive, POSIX inverted sign:
+ *     `Etc/GMT+0`/`Etc/GMT-0` = 0, `Etc/GMT+1..+12` = `-1h..-12h`, `Etc/GMT-1..-14` = `+1h..+14h`).
+ *  3. DuckDB ICU custom `GMT[+-]hh[:mm[:ss]]` / `GMT[+-]H..HHmmss` fixed offsets
+ *     (case-insensitive `GMT`, `0..23:0..59:0..59`; `datetime/timezone.cpp` `TryParseCustomOffset`).
+ *  4. DuckDB ICU case-sensitive `UTC[+-]...` normalization mapped to `Etc/GMT∓H` (whole-hour
+ *     prefix only, dropping sub-hour minutes, e.g., `UTC+05:30` -> `Etc/GMT-5` = `+05:00`;
+ *     `icu-datefunc.cpp` `GetNormalizedTimeZone`).
+ *
+ * All region/named/abbreviated zones (e.g., `Africa/Casablanca`, `America/Vancouver`,
+ * `America/New_York`, `Europe/Berlin`, `PST`) depend on ICU tzdata rules that can diverge from
+ * runtime JDK tzdb across JDK releases, and are therefore refused explicitly as unsupported rather
+ * than evaluated with runtime JDK rules.
  */
 internal object DucklakeDuckdbTimeZoneResolver {
 
     private const val MICROS_PER_SEC = 1_000_000L
+    private const val SECONDS_PER_HOUR = 3_600L
 
-    private val EXACT_ZONE_IDS: Map<String, ZoneId>
-    private val LOWERCASE_ZONE_IDS: Map<String, ZoneId>
+    private val ZERO_OFFSET_ALIASES: Set<String> = setOf(
+        "utc",
+        "gmt",
+        "gmt0",
+        "etc/utc",
+        "etc/gmt",
+        "etc/gmt0",
+        "etc/universal",
+        "etc/zulu",
+        "etc/uct",
+        "etc/greenwich",
+        "universal",
+        "zulu",
+        "uct",
+        "greenwich",
+    )
 
-    init {
-        val exact = HashMap<String, ZoneId>(700)
-        for (id in ZoneId.getAvailableZoneIds()) {
-            exact[id] = ZoneId.of(id)
-        }
-        for ((shortId, target) in ZoneId.SHORT_IDS) {
-            exact.putIfAbsent(shortId, ZoneId.of(target))
-        }
-        val lower = HashMap<String, ZoneId>(exact.size)
-        for ((id, zone) in exact) {
-            lower.putIfAbsent(id.lowercase(Locale.ROOT), zone)
-        }
-        EXACT_ZONE_IDS = exact
-        LOWERCASE_ZONE_IDS = lower
+    internal sealed class ZoneResolveResult {
+        data class Resolved(val utcMicros: Long) : ZoneResolveResult()
+        data object OutOfRange : ZoneResolveResult()
+        data object InvalidFormat : ZoneResolveResult()
+        data class UnsupportedNamedZone(val tzName: String) : ZoneResolveResult()
     }
 
-    fun resolveNamedZoneToUtcMicros(localMicros: Long, tzName: String): Long? {
-        EXACT_ZONE_IDS[tzName]?.let { return applyZoneIdToUtcMicros(localMicros, it) }
-        tryParseCustomGmtOffsetSeconds(tzName)?.let { offsetSeconds ->
-            return DucklakeDuckdbTemporalParser.checkedSubtractFinite(localMicros, offsetSeconds * MICROS_PER_SEC)
+    fun resolveNamedZoneToUtcMicros(localMicros: Long, tzName: String): ZoneResolveResult {
+        val lower = tzName.lowercase(Locale.ROOT)
+        if (lower in ZERO_OFFSET_ALIASES) {
+            return ZoneResolveResult.Resolved(localMicros)
         }
-        tryNormalizeUtcOffsetZone(tzName)?.let { return applyZoneIdToUtcMicros(localMicros, it) }
-        LOWERCASE_ZONE_IDS[tzName.lowercase(Locale.ROOT)]?.let { return applyZoneIdToUtcMicros(localMicros, it) }
-        return null
+        if (lower.startsWith("etc/gmt")) {
+            val offsetSeconds = tryParseEtcGmtOffsetSeconds(tzName) ?: return ZoneResolveResult.InvalidFormat
+            return subtractOffset(localMicros, offsetSeconds)
+        }
+        if (hasSignedPrefix(lower, "gmt")) {
+            val offsetSeconds = tryParseCustomGmtOffsetSeconds(tzName) ?: return ZoneResolveResult.InvalidFormat
+            return subtractOffset(localMicros, offsetSeconds)
+        }
+        if (hasSignedPrefix(lower, "utc")) {
+            val offsetSeconds = tryNormalizeUtcOffsetSeconds(tzName) ?: return ZoneResolveResult.InvalidFormat
+            return subtractOffset(localMicros, offsetSeconds)
+        }
+        if (isDisallowedSpaceZoneSyntax(tzName)) {
+            return ZoneResolveResult.InvalidFormat
+        }
+        return ZoneResolveResult.UnsupportedNamedZone(tzName)
     }
 
-    private fun applyZoneIdToUtcMicros(localMicros: Long, zoneId: ZoneId): Long? {
-        val seconds = Math.floorDiv(localMicros, MICROS_PER_SEC)
-        val microsOfSec = Math.floorMod(localMicros, MICROS_PER_SEC).toInt()
-        val instant = try {
-            LocalDateTime.ofEpochSecond(seconds, microsOfSec * 1_000, ZoneOffset.UTC)
-                .atZone(zoneId)
-                .withLaterOffsetAtOverlap()
-                .toInstant()
-        } catch (_: DateTimeException) {
+    private fun hasSignedPrefix(lower: String, prefix: String): Boolean {
+        if (lower.length <= prefix.length || !lower.startsWith(prefix)) {
+            return false
+        }
+        val sign = lower[prefix.length]
+        return sign == '+' || sign == '-'
+    }
+
+    private fun subtractOffset(localMicros: Long, offsetSeconds: Long): ZoneResolveResult {
+        val shifted = DucklakeDuckdbTemporalParser.checkedSubtractFinite(localMicros, offsetSeconds * MICROS_PER_SEC)
+            ?: return ZoneResolveResult.OutOfRange
+        return ZoneResolveResult.Resolved(shifted)
+    }
+
+    private fun isDisallowedSpaceZoneSyntax(tzName: String): Boolean {
+        val first = tzName[0]
+        if (first == '+' || first == '-') {
+            return true
+        }
+        return tzName == "Z" || tzName == "UT" || tzName.startsWith("UT+") || tzName.startsWith("UT-")
+    }
+
+    /** Fixed `Etc/GMT[+-]H` integer-hour offset (POSIX inverted sign; no leading zeros on non-zero hours). */
+    private fun tryParseEtcGmtOffsetSeconds(id: String): Long? {
+        if (!id.regionMatches(0, "Etc/GMT", 0, 7, ignoreCase = true) || id.length < 9) {
             return null
         }
-        val utcMicros = DucklakeDuckdbTemporalParser.tryCombineUnits(
-            instant.epochSecond,
-            (instant.nano / 1_000).toLong(),
-            MICROS_PER_SEC,
-        ) ?: return null
-        return if (DucklakeDuckdbTemporalParser.isFiniteLong(utcMicros)) utcMicros else null
+        val signChar = id[7]
+        val hoursPart = id.substring(8)
+        if (hoursPart == "0" && (signChar == '+' || signChar == '-')) {
+            return 0L
+        }
+        if (hoursPart[0] == '0' || hoursPart.any { !DucklakeDuckdbNumericParser.isAsciiDigit(it) }) {
+            return null
+        }
+        val hours = hoursPart.toIntOrNull() ?: return null
+        return when (signChar) {
+            '+' -> if (hours in 1..12) -hours * SECONDS_PER_HOUR else null
+            '-' -> if (hours in 1..14) hours * SECONDS_PER_HOUR else null
+            else -> null
+        }
     }
 
     /** Exact port of DuckDB 2.0.1 `icu-datefunc.cpp` `GetNormalizedTimeZone` for `UTC±...`. */
-    private fun tryNormalizeUtcOffsetZone(tzName: String): ZoneId? {
+    private fun tryNormalizeUtcOffsetSeconds(tzName: String): Long? {
         if (tzName.length <= 4 || !tzName.startsWith("UTC")) {
             return null
         }
@@ -115,8 +158,10 @@ internal object DucklakeDuckdbTimeZoneResolver {
             remainder.length <= 2 -> remainder
             else -> remainder.substring(0, remainder.length - 2)
         }
-        val mapped = if (hoursStr.isEmpty()) "Etc/GMT+0" else "Etc/GMT$invertedSign$hoursStr"
-        return EXACT_ZONE_IDS[mapped]
+        if (hoursStr.isEmpty()) {
+            return 0L
+        }
+        return tryParseEtcGmtOffsetSeconds("Etc/GMT$invertedSign$hoursStr")
     }
 
     /** Exact port of DuckDB 2.0.1 `datetime/timezone.cpp` `TryParseCustomOffset` for `GMT[+-]...`. */

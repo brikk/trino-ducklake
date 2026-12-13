@@ -423,6 +423,101 @@ internal class TestDucklakeStatsCorrectnessCrossEngine : AbstractDucklakeCrossEn
         }
     }
 
+    @Test
+    fun contradictoryRequiredLeafAllNullMixedRowGroupsCannotDropMatchingDecimalRow() {
+        val dir = outputDir("contradictory_required_decimal_mixed_rg")
+        // Build two multi-row-group Parquet files where RG1 actually holds matching value 123.45
+        // and RG2 holds [500.00, 600.00]: one rescaled DECIMAL(10, 2) and one same-scale DECIMAL(12, 4).
+        val rescaledPath = writeMultiRowGroupParquet(
+                dir.resolve("req_rescaled_mixed_rg.parquet"),
+                "SELECT CASE WHEN i = 1 THEN CAST(123.45 AS DECIMAL(10, 2)) " +
+                        "WHEN i <= 2048 THEN CAST(124.00 AS DECIMAL(10, 2)) " +
+                        "WHEN i = 2049 THEN CAST(500.00 AS DECIMAL(10, 2)) " +
+                        "ELSE CAST(600.00 AS DECIMAL(10, 2)) END AS v " +
+                        "FROM range(1, 4097) t(i) ORDER BY i",
+                rowGroupSize = 2048)
+        val sameScalePath = writeMultiRowGroupParquet(
+                dir.resolve("req_same_scale_mixed_rg.parquet"),
+                "SELECT CASE WHEN i = 1 THEN CAST(123.4500 AS DECIMAL(12, 4)) " +
+                        "WHEN i <= 2048 THEN CAST(124.0000 AS DECIMAL(12, 4)) " +
+                        "WHEN i = 2049 THEN CAST(500.0000 AS DECIMAL(12, 4)) " +
+                        "ELSE CAST(600.0000 AS DECIMAL(12, 4)) END AS v " +
+                        "FROM range(1, 4097) t(i) ORDER BY i",
+                rowGroupSize = 2048)
+        val disjointControl = writeParquet(
+                dir.resolve("disjoint_control.parquet"),
+                "SELECT CAST(9000.0000 AS DECIMAL(12, 4)) AS v UNION ALL SELECT CAST(9500.0000 AS DECIMAL(12, 4))")
+
+        // Mark column `v` REQUIRED in the Parquet schema before registering so both files have a
+        // real required leaf (maxDefinitionLevel == 0).
+        rewriteFooter(rescaledPath, rescaledPath) { meta ->
+            meta.schema[1].setRepetition_type(org.apache.parquet.format.FieldRepetitionType.REQUIRED)
+        }
+        rewriteFooter(sameScalePath, sameScalePath) { meta ->
+            meta.schema[1].setRepetition_type(org.apache.parquet.format.FieldRepetitionType.REQUIRED)
+        }
+
+        val tableName = "contradictory_req_decimal_mixed_rg"
+        val table = "test_schema.$tableName"
+        computeActual("CREATE TABLE $table (v DECIMAL(12, 4))")
+        try {
+            addFiles(tableName, rescaledPath, sameScalePath, disjointControl)
+
+            // Patch both registered files on disk to simulate legacy contradictory footers:
+            // RG1 has required leaf with null_count == num_values and absent bounds (while still
+            // holding real row 123.45), RG2 has [500.00, 600.00]; seed catalog bounds [500, 600].
+            for (path in listOf(rescaledPath, sameScalePath)) {
+                rewriteFooter(path, path) { meta ->
+                    val rg1Chunk = meta.row_groups[0].columns[0].meta_data
+                    val stats = rg1Chunk.statistics
+                    stats.setNull_count(rg1Chunk.num_values)
+                    stats.unsetMin_value()
+                    stats.unsetMax_value()
+                    stats.unsetMin()
+                    stats.unsetMax()
+                }
+                val newSize = Files.size(path)
+                val newFooterLen = footerLengthOf(path)
+                updateCatalogFileSizes(tableName, path.toString(), newSize, newFooterLen)
+                seedColumnStatBounds(tableName, "v", path.toString(), "500.0000", "600.0000")
+            }
+
+            // Coordinator guard must invalidate exclusion for both contradictory files (keeping
+            // matching rows in RG1), worker must skip unsafe pushdown and return both 123.4500 rows,
+            // while disjointControl is still pruned (2 splits scanned, not 3).
+            assertScan("SELECT count(*) FROM $table WHERE v = DECIMAL '123.4500'", rows = 2L, splits = 2L)
+            assertScan("SELECT count(*) FROM $table WHERE v = DECIMAL '9000.0000'", rows = 1L, splits = 3L)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    private fun footerLengthOf(path: Path): Long {
+        val bytes = Files.readAllBytes(path)
+        return java.nio.ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int.toLong()
+    }
+
+    private fun updateCatalogFileSizes(tableName: String, filePath: String, fileSize: Long, footerSize: Long) {
+        val isolated = getIsolatedCatalog()
+        DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { connection ->
+            connection.prepareStatement(
+                    "UPDATE ducklake_data_file f " +
+                            "SET file_size_bytes = ?, footer_size = ? " +
+                            "FROM ducklake_table t " +
+                            "WHERE f.table_id = t.table_id " +
+                            "AND t.table_name = ? AND f.path = ? " +
+                            "AND t.end_snapshot IS NULL AND f.end_snapshot IS NULL")
+                    .use { statement ->
+                        statement.setLong(1, fileSize)
+                        statement.setLong(2, footerSize)
+                        statement.setString(3, tableName)
+                        statement.setString(4, filePath)
+                        assertThat(statement.executeUpdate()).isEqualTo(1)
+                    }
+        }
+    }
+
     private fun seedColumnStatBounds(
             tableName: String,
             columnName: String,

@@ -215,6 +215,38 @@ internal class TestDucklakeStatsCorrectness {
         assertThat(stats[4]).isEqualTo(DucklakeFileColumnStats(5L, 105L, 4L, 0L, null, null, null))
     }
 
+    @Test
+    fun requiredLeafWithContradictoryAllNullChunkAndAbsentBoundsInvalidatesMixedRowGroupStats() {
+        val schema = Types.buildMessage()
+                .addField(Types.required(PrimitiveTypeName.INT64)
+                        .`as`(LogicalTypeAnnotation.decimalType(2, 10)).named("req_dec"))
+                .addField(Types.optionalGroup()
+                        .addField(Types.required(PrimitiveTypeName.INT64)
+                                .`as`(LogicalTypeAnnotation.decimalType(2, 10)).named("nested_req_dec"))
+                        .named("opt_struct"))
+                .named("root")
+        // RG1 has null_count == num_values with NO min/max bounds (contradictory on top-level
+        // required leaf, legal on required leaf inside optional struct); RG2 has [500.00, 600.00].
+        val file = fileMetaData(
+                rowGroup(5L,
+                        columnWithoutBounds(Type.INT64, nullCount = 5L, compressedSize = 10L),
+                        columnWithoutBounds(Type.INT64, nullCount = 5L, compressedSize = 20L)),
+                rowGroup(5L,
+                        column(Type.INT64, longBytes(50000L), longBytes(60000L), 0L, compressedSize = 15L),
+                        column(Type.INT64, longBytes(50000L), longBytes(60000L), 0L, compressedSize = 25L)))
+
+        val target12Scale4 = DecimalType.createDecimalType(12, 4)
+        val stats = DucklakeStatsExtractor.extractStats(
+                file,
+                listOf(
+                        LeafStatsTarget(1L, target12Scale4, 0),
+                        LeafStatsTarget(2L, target12Scale4, 1)),
+                schema)
+
+        assertThat(stats[0]).isEqualTo(DucklakeFileColumnStats(1L, 25L, null, null, null, null, null))
+        assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(2L, 45L, 5L, 5L, "500.0000", "600.0000", null))
+    }
+
     private companion object {
         fun fileMetaData(vararg rowGroups: RowGroup): FileMetaData =
             FileMetaData().apply {
@@ -252,6 +284,29 @@ internal class TestDucklakeStatsCorrectness {
                 setStatistics(Statistics().apply {
                     setMin_value(minValue)
                     setMax_value(maxValue)
+                    setNull_count(nullCount)
+                })
+            }
+            return ColumnChunk().apply {
+                setFile_offset(0L)
+                setMeta_data(meta)
+            }
+        }
+
+        fun columnWithoutBounds(
+                type: Type,
+                nullCount: Long,
+                compressedSize: Long = 0L): ColumnChunk {
+            val meta = ColumnMetaData().apply {
+                setType(type)
+                setEncodings(listOf(Encoding.PLAIN))
+                setPath_in_schema(listOf("leaf"))
+                setCodec(CompressionCodec.UNCOMPRESSED)
+                setNum_values(0L)
+                setTotal_uncompressed_size(0L)
+                setTotal_compressed_size(compressedSize)
+                setData_page_offset(0L)
+                setStatistics(Statistics().apply {
                     setNull_count(nullCount)
                 })
             }

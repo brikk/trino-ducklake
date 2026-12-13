@@ -69,12 +69,14 @@ object DucklakeStatsExtractor {
             leafTargets: List<LeafStatsTarget>,
             parquetSchema: MessageType? = null,
             footerNanCounts: List<List<Long?>>? = null): List<DucklakeFileColumnStats> {
-        val physicalLeaves = parquetSchema?.let { primitiveLeaves(it) }.orEmpty()
+        val columnDescriptors = parquetSchema?.columns.orEmpty()
         val nanCountsDecoded = DucklakeTrinoApi.supportsParquetStatNanCount || footerNanCounts != null
         return leafTargets.map { target ->
+            val descriptor = columnDescriptors.getOrNull(target.parquetColumnIndex)
             val accumulator = StatsAccumulator(
                     target,
-                    physicalLeaves.getOrNull(target.parquetColumnIndex),
+                    descriptor?.primitiveType,
+                    fullyRequired = descriptor?.maxDefinitionLevel == 0,
                     nanCountsDecoded)
             fileMetaData.getRow_groups().orEmpty().forEachIndexed { rgIndex, rowGroup ->
                 val decodedNanCount = footerNanCounts?.getOrNull(rgIndex)?.getOrNull(target.parquetColumnIndex)
@@ -87,6 +89,7 @@ object DucklakeStatsExtractor {
     private class StatsAccumulator(
             private val target: LeafStatsTarget,
             private val physicalLeaf: PrimitiveType?,
+            private val fullyRequired: Boolean,
             private val nanCountsDecoded: Boolean) {
         private var totalCompressedSize = 0L
         private var totalValueCount = 0L
@@ -99,12 +102,16 @@ object DucklakeStatsExtractor {
         private var anyNanSeen = false
         private var nanCountKnown = true
 
+        private fun invalidateAll() {
+            countsKnown = false
+            boundsKnown = false
+            nanCountKnown = false
+        }
+
         fun add(rowGroup: org.apache.parquet.format.RowGroup, decodedNanCount: Long? = null) {
             val columnMeta = rowGroup.columns?.getOrNull(target.parquetColumnIndex)?.meta_data
             if (columnMeta == null) {
-                countsKnown = false
-                boundsKnown = false
-                nanCountKnown = false
+                invalidateAll()
                 return
             }
             totalCompressedSize += columnMeta.total_compressed_size
@@ -113,10 +120,12 @@ object DucklakeStatsExtractor {
                 statistics.null_count
             else
                 null
-            if (nullCount == null || nullCount < 0 || nullCount > columnMeta.num_values) {
-                countsKnown = false
-                boundsKnown = false
-                nanCountKnown = false
+            if (nullCount == null || nullCount !in 0..columnMeta.num_values) {
+                invalidateAll()
+                return
+            }
+            if (fullyRequired && nullCount > 0) {
+                invalidateAll()
                 return
             }
             val valueCount = columnMeta.num_values - nullCount

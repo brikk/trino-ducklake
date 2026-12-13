@@ -1,0 +1,440 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package dev.brikk.ducklake.trino.plugin
+
+import dev.brikk.ducklake.catalog.ColumnRangePredicate
+import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.catalog.DucklakeDataFile
+import io.airlift.slice.Slice
+import io.trino.filesystem.Location
+import io.trino.filesystem.TrinoFileSystem
+import io.trino.filesystem.TrinoInput
+import io.trino.filesystem.TrinoInputFile
+import io.trino.filesystem.TrinoInputStream
+import io.trino.filesystem.local.LocalFileSystemFactory
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.hive.parquet.ParquetReaderConfig
+import io.trino.spi.security.AccessDeniedException
+import io.trino.spi.security.ConnectorIdentity
+import io.trino.spi.type.DecimalType.createDecimalType
+import io.trino.testing.connector.TestingConnectorSession.SESSION
+import org.apache.parquet.format.KeyValue
+import org.apache.parquet.format.Util
+import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.UncheckedIOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.nio.file.Path
+import java.sql.DriverManager
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+internal class TestDucklakeDecimalStatsGuard {
+    @Test
+    fun largeFileReadsFooterOnlyNeverWholeFileStream(@TempDir tempDir: Path) {
+        val parquetFile = writeDuckdbParquet(
+                tempDir.resolve("large_body.parquet"),
+                "SELECT CAST(5000.00 + (i % 50000) / 100.0 AS DECIMAL(10, 2)) AS v FROM range(1, 200000) t(i)",
+                uncompressed = true)
+        val fileSize = Files.size(parquetFile)
+        val footerSize = footerLength(parquetFile)
+        // File body must be big enough (> 1 MiB, below 8 MiB maxBufferSize) that a whole-file
+        // MemoryParquetDataSource read is obvious.
+        assertThat(fileSize).isGreaterThan(1_000_000L)
+        assertThat(footerSize).isLessThan(16_384L)
+
+        val instrumented = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val guard = newGuard(instrumented)
+        val column = DucklakeColumnHandle(1L, "v", createDecimalType(12, 4), true)
+        val dataFile = importedDataFile(1L, parquetFile, fileSize, footerSize)
+        val session = guard.newSession(SESSION, tempDir.toString(), listOf(column), mapOf(10L to mapOf(1L to "v")))
+
+        val excluded = session.canSafelyExclude(dataFile, column, ColumnRangePredicate(1L, "123.4500", "123.4500"))
+
+        assertThat(excluded).isTrue()
+        assertThat(instrumented.newStreamCalls.get())
+                .`as`("optional footer guard must never open a whole-file stream")
+                .isZero()
+        assertThat(instrumented.totalBytesRead.get())
+                .`as`("footer-only read must read only the footer, never the whole file")
+                .isLessThanOrEqualTo(footerSize + 64L)
+    }
+
+    @Test
+    fun singleFileHard4MiBCapBlocksOversizedFooterWithAccurateAbsentAndUnderstatedHints(@TempDir tempDir: Path) {
+        val base = writeDuckdbParquet(
+                tempDir.resolve("base.parquet"),
+                "SELECT CAST(5000.00 AS DECIMAL(10, 2)) AS v UNION ALL SELECT CAST(6000.00 AS DECIMAL(10, 2))")
+        val oversizedFooterFile = writePaddedFooterParquet(
+                base, tempDir.resolve("oversized_footer.parquet"), padBytes = 4 * 1024 * 1024 + 128 * 1024)
+        val oversizedSize = Files.size(oversizedFooterFile)
+        val oversizedFooterLen = footerLength(oversizedFooterFile)
+        assertThat(oversizedFooterLen).isGreaterThan(FOUR_MIB)
+
+        val nearCapFile = writePaddedFooterParquet(
+                base, tempDir.resolve("near_cap_footer.parquet"), padBytes = 4 * 1024 * 1024 - 1024)
+        val nearCapSize = Files.size(nearCapFile)
+        val nearCapFooterLen = footerLength(nearCapFile)
+        assertThat(nearCapFooterLen).isLessThan(FOUR_MIB)
+        assertThat(nearCapFooterLen + 2048L).isGreaterThan(FOUR_MIB)
+
+        val column = DucklakeColumnHandle(1L, "v", createDecimalType(12, 4), true)
+        val predicate = ColumnRangePredicate(1L, "123.4500", "123.4500")
+        val nameMaps = mapOf(10L to mapOf(1L to "v"))
+
+        // 1. Accurate oversized hint (> 4 MiB): rejected before opening, 0 bytes read.
+        val accurateFs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val accurateSession = newGuard(accurateFs).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        assertThat(accurateSession.canSafelyExclude(
+                importedDataFile(1L, oversizedFooterFile, oversizedSize, oversizedFooterLen), column, predicate))
+                .isFalse()
+        assertThat(accurateFs.totalBytesRead.get()).isZero()
+
+        // 2. Absent hint (footerSize = 0) on >4 MiB footer: initial tail read only, retry blocked before I/O.
+        val absentFs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val absentSession = newGuard(absentFs).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        assertThat(absentSession.canSafelyExclude(
+                importedDataFile(2L, oversizedFooterFile, oversizedSize, 0L), column, predicate))
+                .isFalse()
+        assertThat(absentFs.totalBytesRead.get()).isLessThanOrEqualTo(64L * 1024L)
+        assertThat(absentFs.newStreamCalls.get()).isZero()
+
+        // 3. Understated hint (footerSize = 100) on >4 MiB footer: retry blocked before I/O.
+        val understatedFs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val understatedSession = newGuard(understatedFs).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        assertThat(understatedSession.canSafelyExclude(
+                importedDataFile(3L, oversizedFooterFile, oversizedSize, 100L), column, predicate))
+                .isFalse()
+        assertThat(understatedFs.totalBytesRead.get()).isLessThanOrEqualTo(256L)
+
+        // 4. Understated hint (footerSize = 2048) on footer just under 4 MiB so initial + retry > 4 MiB:
+        //    per-file hard 4 MiB cap must block retry BEFORE I/O.
+        val retryOverCapFs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val retryOverCapSession = newGuard(retryOverCapFs).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        assertThat(retryOverCapSession.canSafelyExclude(
+                importedDataFile(4L, nearCapFile, nearCapSize, 2048L), column, predicate))
+                .isFalse()
+        assertThat(retryOverCapFs.totalBytesRead.get()).isLessThanOrEqualTo(FOUR_MIB)
+        assertThat(retryOverCapFs.totalBytesRead.get()).isLessThanOrEqualTo(4096L)
+    }
+
+    @Test
+    fun cumulativeHard16MiBCapEnforcedBeforeIOAcrossMultipleFiles(@TempDir tempDir: Path) {
+        val base = writeDuckdbParquet(
+                tempDir.resolve("cum_base.parquet"),
+                "SELECT CAST(5000.00 AS DECIMAL(10, 2)) AS v UNION ALL SELECT CAST(6000.00 AS DECIMAL(10, 2))")
+        // 5 files each with ~3.5 MiB footer -> 4 files = ~14 MiB (fit in 16 MiB), 5th would exceed 16 MiB.
+        val files = (1..5).map { idx ->
+            val path = writePaddedFooterParquet(
+                    base, tempDir.resolve("cum_$idx.parquet"), padBytes = 3 * 1024 * 1024 + 512 * 1024)
+            Triple(idx.toLong(), path, footerLength(path))
+        }
+        val column = DucklakeColumnHandle(1L, "v", createDecimalType(12, 4), true)
+        val predicate = ColumnRangePredicate(1L, "123.4500", "123.4500")
+        val nameMaps = mapOf(10L to mapOf(1L to "v"))
+
+        // 1. Accurate hints: first 4 excluded, 5th retained before I/O, total read <= 16 MiB.
+        val accurateFs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val accurateSession = newGuard(accurateFs).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        val accurateResults = files.map { (id, path, flen) ->
+            accurateSession.canSafelyExclude(importedDataFile(id, path, Files.size(path), flen), column, predicate)
+        }
+        assertThat(accurateResults).containsExactly(true, true, true, true, false)
+        assertThat(accurateFs.totalBytesRead.get()).isLessThanOrEqualTo(SIXTEEN_MIB)
+        assertThat(accurateFs.newStreamCalls.get()).isZero()
+
+        // 2. Absent hints (footerSize = 0): initial read + retry never breaches 16 MiB cumulative cap.
+        val absentFs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val absentSession = newGuard(absentFs).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        val absentResults = files.map { (id, path, _) ->
+            absentSession.canSafelyExclude(importedDataFile(id, path, Files.size(path), 0L), column, predicate)
+        }
+        assertThat(absentResults.last()).isFalse()
+        assertThat(absentFs.totalBytesRead.get()).isLessThanOrEqualTo(SIXTEEN_MIB)
+        assertThat(absentFs.newStreamCalls.get()).isZero()
+    }
+
+    @Test
+    fun fsCreationAccessDeniedEncryptedFooterAndUncheckedIoRetainWithoutHidingDefects(@TempDir tempDir: Path) {
+        val base = writeDuckdbParquet(
+                tempDir.resolve("ok.parquet"),
+                "SELECT CAST(5000.00 AS DECIMAL(10, 2)) AS v")
+        val encryptedPath = writeEncryptedMagicParquet(base, tempDir.resolve("encrypted.parquet"))
+        val column = DucklakeColumnHandle(1L, "v", createDecimalType(12, 4), true)
+        val predicate = ColumnRangePredicate(1L, "123.4500", "123.4500")
+        val nameMaps = mapOf(10L to mapOf(1L to "v"))
+        val file1 = importedDataFile(1L, base, Files.size(base), footerLength(base))
+        val file2 = importedDataFile(2L, base, Files.size(base), footerLength(base))
+
+        // 1. AccessDeniedException from fsFactory.create(identity) is caught and retained cleanly;
+        //    subsequent files in the same session do not repeatedly call create().
+        val createCalls = AtomicInteger()
+        val deniedFsFactory = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem {
+                createCalls.incrementAndGet()
+                throw AccessDeniedException("security mapping denied")
+            }
+        }
+        val deniedSession = newGuard(deniedFsFactory).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        assertThat(deniedSession.canSafelyExclude(file1, column, predicate)).isFalse()
+        assertThat(deniedSession.canSafelyExclude(file2, column, predicate)).isFalse()
+        assertThat(createCalls.get()).isEqualTo(1)
+        // Normal worker read of the retained split still surfaces AccessDeniedException.
+        val deniedWorker = DucklakePageSourceProvider(
+                deniedFsFactory,
+                FileFormatDataSourceStats(),
+                ParquetReaderConfig().toParquetReaderOptions(),
+                stubCatalog(),
+                DucklakeConfig().setDataPath("/tmp"),
+                DucklakeTypeConverter(io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER))
+        val retainedPlainSplit = DucklakeSplit(
+                base.toString(),
+                emptyList(),
+                0L,
+                1L,
+                Files.size(base),
+                "parquet",
+                io.trino.spi.predicate.TupleDomain.all(),
+                footerLength(base),
+                emptyMap(),
+                emptyMap(),
+                mapOf(1L to "v"),
+                emptySet(),
+                java.util.Optional.empty(),
+                1L)
+        val tableHandle = DucklakeTableHandle("s", "t", 1L, 1L)
+        assertThatThrownBy {
+            deniedWorker.createPageSource(
+                    DucklakeTransactionHandle(),
+                    SESSION,
+                    retainedPlainSplit,
+                    tableHandle,
+                    java.util.Optional.empty(),
+                    listOf(column),
+                    io.trino.spi.connector.DynamicFilter.EMPTY)
+        }.isInstanceOf(AccessDeniedException::class.java)
+                .hasMessageContaining("security mapping denied")
+
+        // 2. Encrypted footer (PARE magic -> ParquetCryptoException) is caught and retained cleanly.
+        val cryptoFs = InstrumentedFileSystemFactory(LocalFileSystemFactory(Path.of("/")))
+        val cryptoSession = newGuard(cryptoFs).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        val encryptedFile = importedDataFile(3L, encryptedPath, Files.size(encryptedPath), footerLength(encryptedPath))
+        assertThat(cryptoSession.canSafelyExclude(encryptedFile, column, predicate)).isFalse()
+        // Normal worker read of the retained encrypted split still surfaces ParquetCryptoException.
+        val workerProvider = DucklakePageSourceProvider(
+                LocalFileSystemFactory(Path.of("/")),
+                FileFormatDataSourceStats(),
+                ParquetReaderConfig().toParquetReaderOptions(),
+                stubCatalog(),
+                DucklakeConfig().setDataPath("/tmp"),
+                DucklakeTypeConverter(io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER))
+        val retainedEncryptedSplit = DucklakeSplit(
+                encryptedPath.toString(),
+                emptyList(),
+                0L,
+                1L,
+                Files.size(encryptedPath),
+                "parquet",
+                io.trino.spi.predicate.TupleDomain.all(),
+                footerLength(encryptedPath),
+                emptyMap(),
+                emptyMap(),
+                mapOf(1L to "v"),
+                emptySet(),
+                java.util.Optional.empty(),
+                1L)
+        assertThatThrownBy {
+            workerProvider.createPageSource(
+                    DucklakeTransactionHandle(),
+                    SESSION,
+                    retainedEncryptedSplit,
+                    tableHandle,
+                    java.util.Optional.empty(),
+                    listOf(column),
+                    io.trino.spi.connector.DynamicFilter.EMPTY)
+        }.isInstanceOf(io.trino.parquet.crypto.ParquetCryptoException::class.java)
+
+        // 3. UncheckedIOException from file system is caught and retained cleanly.
+        val uncheckedIoFs = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem =
+                throw UncheckedIOException(java.io.IOException("transient wrapped I/O"))
+        }
+        val uncheckedSession = newGuard(uncheckedIoFs).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        assertThat(uncheckedSession.canSafelyExclude(file1, column, predicate)).isFalse()
+
+        // 4. Unexpected programming defect (IllegalStateException) is NOT swallowed.
+        val bugFs = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem =
+                throw IllegalStateException("unexpected connector bug")
+        }
+        val bugSession = newGuard(bugFs).newSession(SESSION, tempDir.toString(), listOf(column), nameMaps)
+        assertThatThrownBy { bugSession.canSafelyExclude(file1, column, predicate) }
+                .isInstanceOf(IllegalStateException::class.java)
+                .hasMessageContaining("unexpected connector bug")
+    }
+
+    private fun stubCatalog(): DucklakeCatalog =
+        java.lang.reflect.Proxy.newProxyInstance(
+                DucklakeCatalog::class.java.classLoader,
+                arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
+            when (method.name) {
+                "readSession" -> (args[0] as java.util.function.Supplier<*>).get()
+                "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(1L, java.time.Instant.EPOCH, 1L, 1L, 1L)
+                "getTableColumns", "getAllColumnsWithParentage" -> listOf(
+                        dev.brikk.ducklake.catalog.DucklakeColumn(1L, 1L, null, 1L, 0L, "v", "decimal(12,4)", true, null, null))
+                else -> throw UnsupportedOperationException("unexpected catalog call: ${method.name}")
+            }
+        } as DucklakeCatalog
+
+    private fun newGuard(fsFactory: DucklakeFileSystemFactory): DucklakeDecimalStatsGuard {
+        val config = DucklakeConfig().setDataPath("/tmp")
+        return DucklakeDecimalStatsGuard(
+                fsFactory,
+                DucklakePathResolver(stubCatalog(), config),
+                ParquetReaderConfig().toParquetReaderOptions(),
+                FileFormatDataSourceStats())
+    }
+
+    private fun importedDataFile(id: Long, path: Path, fileSize: Long, footerSize: Long): DucklakeDataFile =
+        DucklakeDataFile(
+                id,
+                1L,
+                1L,
+                null,
+                id,
+                path.toAbsolutePath().toString(),
+                false,
+                "parquet",
+                2L,
+                fileSize,
+                footerSize,
+                0L,
+                null,
+                null,
+                null,
+                null,
+                null,
+                10L,
+                null,
+                null)
+
+    private fun writeDuckdbParquet(path: Path, query: String, uncompressed: Boolean = false): Path {
+        val abs = path.toAbsolutePath()
+        val options = if (uncompressed) "FORMAT PARQUET, COMPRESSION UNCOMPRESSED" else "FORMAT PARQUET"
+        DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.execute("COPY ($query) TO '$abs' ($options)")
+            }
+        }
+        return abs
+    }
+
+    private fun footerLength(path: Path): Long {
+        val bytes = Files.readAllBytes(path)
+        return ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong()
+    }
+
+    private fun writePaddedFooterParquet(source: Path, destination: Path, padBytes: Int): Path {
+        val bytes = Files.readAllBytes(source)
+        val oldFooterLen = ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
+        val oldFooterStart = bytes.size - 8 - oldFooterLen
+        val metadata = Util.readFileMetaData(ByteArrayInputStream(bytes, oldFooterStart, oldFooterLen))
+        val kv = metadata.getKey_value_metadata()?.toMutableList() ?: mutableListOf()
+        kv.add(KeyValue("test.padding").setValue("x".repeat(padBytes)))
+        metadata.setKey_value_metadata(kv)
+        val newFooter = ByteArrayOutputStream()
+        Util.writeFileMetaData(metadata, newFooter)
+        val footerBytes = newFooter.toByteArray()
+        val out = ByteArrayOutputStream(oldFooterStart + footerBytes.size + 8)
+        out.write(bytes, 0, oldFooterStart)
+        out.write(footerBytes)
+        out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(footerBytes.size).array())
+        out.write("PAR1".toByteArray(Charsets.US_ASCII))
+        Files.write(destination, out.toByteArray())
+        return destination.toAbsolutePath()
+    }
+
+    private fun writeEncryptedMagicParquet(source: Path, destination: Path): Path {
+        val bytes = Files.readAllBytes(source).copyOf()
+        val emagic = "PARE".toByteArray(Charsets.US_ASCII)
+        System.arraycopy(emagic, 0, bytes, bytes.size - 4, 4)
+        Files.write(destination, bytes)
+        return destination.toAbsolutePath()
+    }
+
+    private class InstrumentedFileSystemFactory(
+            private val delegate: LocalFileSystemFactory) : DucklakeFileSystemFactory {
+        val totalBytesRead = AtomicLong()
+        val newStreamCalls = AtomicInteger()
+
+        override fun create(identity: ConnectorIdentity): TrinoFileSystem {
+            val fs = delegate.create(identity)
+            return object : TrinoFileSystem by fs {
+                override fun newInputFile(location: Location): TrinoInputFile = wrap(fs.newInputFile(location))
+                override fun newInputFile(location: Location, length: Long): TrinoInputFile = wrap(fs.newInputFile(location, length))
+                override fun newInputFile(location: Location, length: Long, lastModified: java.time.Instant): TrinoInputFile =
+                    wrap(fs.newInputFile(location, length, lastModified))
+            }
+        }
+
+        private fun wrap(inputFile: TrinoInputFile): TrinoInputFile =
+            object : TrinoInputFile by inputFile {
+                override fun newStream(): TrinoInputStream {
+                    newStreamCalls.incrementAndGet()
+                    return inputFile.newStream()
+                }
+
+                override fun newInput(): TrinoInput {
+                    val input = inputFile.newInput()
+                    return object : TrinoInput {
+                        override fun readFully(position: Long, buffer: ByteArray, bufferOffset: Int, bufferLength: Int) {
+                            totalBytesRead.addAndGet(bufferLength.toLong())
+                            input.readFully(position, buffer, bufferOffset, bufferLength)
+                        }
+
+                        override fun readTail(buffer: ByteArray, bufferOffset: Int, bufferLength: Int): Int {
+                            val read = input.readTail(buffer, bufferOffset, bufferLength)
+                            totalBytesRead.addAndGet(read.toLong())
+                            return read
+                        }
+
+                        override fun readFully(position: Long, length: Int): Slice {
+                            val slice = input.readFully(position, length)
+                            totalBytesRead.addAndGet(slice.length().toLong())
+                            return slice
+                        }
+
+                        override fun readTail(length: Int): Slice {
+                            val slice = input.readTail(length)
+                            totalBytesRead.addAndGet(slice.length().toLong())
+                            return slice
+                        }
+
+                        override fun close() = input.close()
+                    }
+                }
+            }
+    }
+
+    private companion object {
+        const val FOUR_MIB = 4L * 1024L * 1024L
+        const val SIXTEEN_MIB = 16L * 1024L * 1024L
+    }
+}

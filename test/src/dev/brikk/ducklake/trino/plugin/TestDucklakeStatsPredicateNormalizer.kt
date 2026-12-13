@@ -108,6 +108,7 @@ class TestDucklakeStatsPredicateNormalizer {
         }
         assertThat(DucklakeStatsPredicateNormalizer.toStatText(REAL, java.lang.Float.NaN.toRawBits().toLong())).isNull()
         assertThat(DucklakeStatsPredicateNormalizer.toStatText(REAL, java.lang.Float.POSITIVE_INFINITY.toRawBits().toLong())).isNull()
+        assertThat(DucklakeStatsPredicateNormalizer.toStatText(REAL, java.lang.Float.NEGATIVE_INFINITY.toRawBits().toLong())).isNull()
     }
 
     @Test
@@ -130,6 +131,8 @@ class TestDucklakeStatsPredicateNormalizer {
             assertSameKey(DOUBLE, "float64", d, BigDecimal(d).toPlainString())
         }
         assertThat(DucklakeStatsPredicateNormalizer.toStatText(DOUBLE, Double.NaN)).isNull()
+        assertThat(DucklakeStatsPredicateNormalizer.toStatText(DOUBLE, Double.POSITIVE_INFINITY)).isNull()
+        assertThat(DucklakeStatsPredicateNormalizer.toStatText(DOUBLE, Double.NEGATIVE_INFINITY)).isNull()
     }
 
     @Test

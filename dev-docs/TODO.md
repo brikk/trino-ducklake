@@ -36,13 +36,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Reads, types and statistics
 
-- [ ] RV-20a: written DOUBLE statistics drop `-Infinity` (row groups `[-Infinity,-2]` and
-  `[-1,-0.5]` give min `-1.0`): `DucklakeStatsExtractor` uses the catalog's
-  `DucklakeStatTypes.compare`, which falls back to code-point order for non-finite values. Now
-  that catalog-stats pruning runs in real queries this can exclude matching files. Compare typed
-  values; emit unknown bounds for non-finite inputs.
-- [ ] RV-20b: imported DECIMAL statistics are decoded with the target scale, not the file's
-  (`DECIMAL(10,2)` unscaled `12345` imported as `DECIMAL(12,4)` gives `1.2345`).
 - [ ] RV-20c: BCE and five-digit-year temporal bounds compare lexically. Add a test; compare
   chronologically.
 - [ ] Q-06 upgrade adoption: connector decoding, footer validation and worker guards

@@ -13,13 +13,13 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import dev.brikk.ducklake.trino.plugin.DucklakeDeleteFileSchema.DeleteFileSchema
 import dev.brikk.ducklake.trino.plugin.DucklakeReadSupport.toLocation
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.TrinoInputFile
 import io.trino.memory.context.AggregatedMemoryContext
 import io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext
 import io.trino.parquet.Column
-import io.trino.parquet.Field
 import io.trino.parquet.ParquetDataSource
 import io.trino.parquet.ParquetDataSourceId
 import io.trino.parquet.ParquetReaderOptions
@@ -40,15 +40,10 @@ import io.trino.spi.connector.ConnectorPageSource
 import io.trino.spi.predicate.Domain
 import io.trino.spi.predicate.TupleDomain
 import io.trino.spi.type.BigintType.BIGINT
-import io.trino.spi.type.IntegerType.INTEGER
-import io.trino.spi.type.Type
 import org.apache.parquet.ParquetRuntimeException
 import org.apache.parquet.column.ColumnDescriptor
-import org.apache.parquet.io.ColumnIO
 import org.apache.parquet.io.MessageColumnIO
-import org.apache.parquet.io.PrimitiveColumnIO
 import org.apache.parquet.schema.MessageType
-import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.joda.time.DateTimeZone.UTC
 import java.io.IOException
 import java.util.Optional
@@ -58,8 +53,9 @@ import java.util.OptionalLong
  * Reads positional rows from a DuckLake delete parquet file. Two producer schemas exist,
  * and the value vocabulary follows from which one a file carries:
  *
- *  - DuckLake-spec files — what the DuckDB extension AND this connector's merge sink write —
- *    carry `(file_path, pos)`, whose INT64 `pos` column holds FILE-LOCAL row offsets;
+ *  - DuckLake/Iceberg-spec files — what the DuckDB extension AND this connector's merge sink write —
+ *    carry `(file_path, pos)` (with optional Iceberg `row` struct payload, ignored on read, and
+ *    optional `_ducklake_internal_snapshot_id`), whose INT64 `pos` column holds FILE-LOCAL row offsets;
  *  - Legacy Trino files carry a single
  *    [TRINO_ROW_ID_COLUMN] (`row_id`) INT64 column holding GLOBAL row ids
  *    (`rowIdStart + file position`). DuckDB rejects this shape, which is why the sink no
@@ -82,6 +78,8 @@ object DucklakeDeleteFileReader {
     /** DuckLake-spec delete file columns (what upstream's writer and reader use). */
     const val SPEC_FILE_PATH_COLUMN: String = "file_path"
     const val SPEC_POSITION_COLUMN: String = "pos"
+    /** Optional Iceberg v2 positional-delete column carrying the deleted row payload (ignored on read). */
+    const val SPEC_ROW_COLUMN: String = "row"
 
     /**
      * Physical per-row column DuckLake writes into a cross-snapshot compacted ("partial") data
@@ -89,44 +87,10 @@ object DucklakeDeleteFileReader {
      */
     const val INTERNAL_SNAPSHOT_ID_COLUMN: String = "_ducklake_internal_snapshot_id"
 
-    /**
-     * Non-null values of one delete file, unordered and dedup'd, plus their vocabulary:
-     * [global] = true for global row ids (`row_id` schema), false for file-local offsets
-     * (DuckLake-spec `pos` schema).
-     */
-    data class DeletePositions(val values: DucklakeLongSet, val global: Boolean)
-
-    /**
-     * Reads all non-null positions from a single parquet delete file. The returned set
-     * is unordered and deduplicated, including overlapping tombstones.
-     */
-    @Throws(IOException::class)
-    fun readPositions(
-            fileSystem: TrinoFileSystem,
-            deleteFilePath: String,
-            footerSizeHint: Long,
-            parquetReaderOptions: ParquetReaderOptions,
-            stats: FileFormatDataSourceStats): DeletePositions {
-        val inputFile = fileSystem.newInputFile(toLocation(deleteFilePath))
-
-        return readFile(inputFile, footerSizeHint, parquetReaderOptions, stats) { dataSource, memoryContext ->
-            val parquetMetadata = MetadataReader.readFooter(
-                    dataSource,
-                    parquetReaderOptions,
-                    Optional.empty(),
-                    Optional.empty())
-            val deleteFileColumn = getDeleteFileColumn(
-                    parquetMetadata.fileMetaData.schema,
-                    getColumnIO(parquetMetadata.fileMetaData.schema, parquetMetadata.fileMetaData.schema))
-            val parquetReader = createParquetReader(
-                    dataSource, inputFile.length(), parquetMetadata,
-                    Column(deleteFileColumn.columnName, deleteFileColumn.field), memoryContext, parquetReaderOptions)
-
-            val deletedRows = readNonNullValues(ParquetPageSource(parquetReader), deleteFileColumn.columnType)
-            val global: Boolean = deleteFileColumn.columnName.equals(TRINO_ROW_ID_COLUMN, ignoreCase = true)
-            DeletePositions(deletedRows, global)
-        }
-    }
+    /** Iceberg / DuckLake reserved parquet field-ids for delete file columns. */
+    const val FILE_PATH_PARQUET_FIELD_ID: Int = 2_147_483_546
+    const val POSITION_PARQUET_FIELD_ID: Int = 2_147_483_545
+    const val DELETE_ROW_PARQUET_FIELD_ID: Int = 2_147_483_544
 
     /**
      * Iceberg / DuckLake reserved parquet field-id for the row-lineage column. Files written by
@@ -137,6 +101,26 @@ object DucklakeDeleteFileReader {
      */
     const val ROW_ID_PARQUET_FIELD_ID: Int = 2_147_483_540
     const val SNAPSHOT_ID_PARQUET_FIELD_ID: Int = 2_147_483_539
+
+    /**
+     * Validated values of one delete file, unordered and dedup'd, plus their vocabulary:
+     * [global] = true for global row ids (`row_id` schema), false for file-local offsets
+     * (DuckLake-spec `pos` schema).
+     */
+    data class DeletePositions(val values: DucklakeLongSet, val global: Boolean)
+
+    /**
+     * Reads all positions from a single parquet delete file. The returned set
+     * is unordered and deduplicated, including overlapping tombstones.
+     */
+    @Throws(IOException::class)
+    fun readPositions(
+            fileSystem: TrinoFileSystem,
+            deleteFilePath: String,
+            footerSizeHint: Long,
+            parquetReaderOptions: ParquetReaderOptions,
+            stats: FileFormatDataSourceStats): DeletePositions =
+        readDeletePositions(fileSystem, deleteFilePath, footerSizeHint, null, parquetReaderOptions, stats)
 
     class DataFileInfo(val metadata: ParquetMetadata, val lineage: LongArray?, val origins: LongArray?) {
         fun getRetainedSizeInBytes(): Long {
@@ -159,13 +143,10 @@ object DucklakeDeleteFileReader {
             val rows = metadata.blocks.fold(0L) { n, block -> Math.addExact(n, block.rowCount) }
             checkRows(rows)
             val schema = metadata.fileMetaData.schema
+            DucklakeDeleteFileSchema.requireUniqueInternalMarkerPaths(schema, path, checkLineage = true, checkOrigins = true)
             val columnIO = getColumnIO(schema, schema)
-            val lineage = schema.fields.firstOrNull { it.id?.intValue() == ROW_ID_PARQUET_FIELD_ID }?.let { field ->
-                requiredNamedColumn(columnIO, field.name, path)
-            }
-            val origins = columnIO.getChild(INTERNAL_SNAPSHOT_ID_COLUMN)?.let {
-                requiredNamedColumn(columnIO, INTERNAL_SNAPSHOT_ID_COLUMN, path)
-            }
+            val lineage = DucklakeDeleteFileSchema.resolveInternalRowIdColumn(columnIO, path)
+            val origins = DucklakeDeleteFileSchema.resolveInternalSnapshotColumn(columnIO, path)
             val columns = listOfNotNull(lineage, origins)
             if (columns.isEmpty()) {
                 return@readFile DataFileInfo(metadata, null, null)
@@ -193,7 +174,10 @@ object DucklakeDeleteFileReader {
         for (i in 0 until block.positionCount) {
             if (block.isNull(i)) throw TrinoException(GENERIC_INTERNAL_ERROR,
                     "Embedded DuckLake $column column contains NULL: $path")
-            target[start + i] = BIGINT.getLong(block, i)
+            val value = BIGINT.getLong(block, i)
+            if (value < 0) throw TrinoException(GENERIC_INTERNAL_ERROR,
+                    "Embedded DuckLake $column column contains negative value ($value): $path")
+            target[start + i] = value
         }
     }
 
@@ -218,27 +202,25 @@ object DucklakeDeleteFileReader {
             val parquetMetadata = MetadataReader.readFooter(dataSource, parquetReaderOptions, Optional.empty(), Optional.empty())
             checkRows(parquetMetadata.blocks.fold(0L) { n, block -> Math.addExact(n, block.rowCount) })
             val schema: MessageType = parquetMetadata.fileMetaData.schema
-            // The lineage column is matched by its reserved FIELD-ID (its name is not guaranteed).
-            val lineageField = schema.fields.firstOrNull { it.id?.intValue() == ROW_ID_PARQUET_FIELD_ID }
-            if (lineageField == null) {
-                return@readFile null
-            }
+            DucklakeDeleteFileSchema.requireUniqueInternalMarkerPaths(schema, dataFilePath, checkLineage = true, checkOrigins = false)
             val messageColumnIO = getColumnIO(schema, schema)
-            val columnIO: ColumnIO = checkNotNull(messageColumnIO.getChild(lineageField.name)) {
-                "Embedded DuckLake row-ID column is not readable: $dataFilePath"
-            }
-            val field: Field = DucklakeParquetTypeUtils.constructField(BIGINT, columnIO).orElseThrow {
-                TrinoException(GENERIC_INTERNAL_ERROR, "Embedded DuckLake row-ID column is not a BIGINT: $dataFilePath")
-            }
+            val lineageColumn = DucklakeDeleteFileSchema.resolveInternalRowIdColumn(messageColumnIO, dataFilePath)
+                    ?: return@readFile null
             val parquetReader = createParquetReader(
                     dataSource, inputFile.length(), parquetMetadata,
-                    Column(lineageField.name, field), memoryContext, parquetReaderOptions)
-            collectRowIdsInOrder(ParquetPageSource(parquetReader), "Embedded DuckLake row-ID column contains NULL: $dataFilePath")
+                    lineageColumn, memoryContext, parquetReaderOptions)
+            collectRowIdsInOrder(
+                    ParquetPageSource(parquetReader),
+                    "Embedded DuckLake row-ID column contains NULL: $dataFilePath",
+                    "Embedded DuckLake row-ID column contains negative value: $dataFilePath")
         }
     }
 
-    /** A present lineage column is authoritative; malformed values must not become positional IDs. */
-    internal fun collectRowIdsInOrder(pageSource: ConnectorPageSource, nullMessage: String): LongArray {
+    /** A present lineage/snapshot column is authoritative; malformed values must not become positional IDs. */
+    internal fun collectRowIdsInOrder(
+            pageSource: ConnectorPageSource,
+            nullMessage: String,
+            negativeMessage: String = "Embedded DuckLake column contains negative value"): LongArray {
         val values = ArrayList<Long>()
         DucklakePageSourceDrains.drain(pageSource) { page ->
             val block = page.getBlock(0)
@@ -246,7 +228,11 @@ object DucklakeDeleteFileReader {
                 if (block.isNull(i)) {
                     throw TrinoException(GENERIC_INTERNAL_ERROR, nullMessage)
                 }
-                values.add(BIGINT.getLong(block, i))
+                val value = BIGINT.getLong(block, i)
+                if (value < 0) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR, "$negativeMessage ($value)")
+                }
+                values.add(value)
             }
         }
         return values.toLongArray()
@@ -278,21 +264,17 @@ object DucklakeDeleteFileReader {
         return readFile(inputFile, footerSizeHint, parquetReaderOptions, stats, preserveTrino = true) { dataSource, memoryContext ->
             val parquetMetadata = MetadataReader.readFooter(dataSource, parquetReaderOptions, Optional.empty(), Optional.empty())
             val schema = parquetMetadata.fileMetaData.schema
+            DucklakeDeleteFileSchema.requireUniqueInternalMarkerPaths(schema, dataFilePath, checkLineage = false, checkOrigins = true)
             val messageColumnIO = getColumnIO(schema, schema)
-            val field = requiredSnapshotField(messageColumnIO, dataFilePath, snapshotFilterMax)
+            val snapshotColumn = DucklakeDeleteFileSchema.resolveInternalSnapshotColumn(messageColumnIO, dataFilePath)
+                    ?: throw TrinoException(
+                            GENERIC_INTERNAL_ERROR,
+                            "Partial data file is missing its $INTERNAL_SNAPSHOT_ID_COLUMN column, which is " +
+                                    "required to drop rows newer than the read snapshot ($snapshotFilterMax): $dataFilePath")
             val parquetReader = createParquetReader(
                     dataSource, inputFile.length(), parquetMetadata,
-                    Column(INTERNAL_SNAPSHOT_ID_COLUMN, field), memoryContext, parquetReaderOptions)
-            collectPositionsAbove(ParquetPageSource(parquetReader), snapshotFilterMax)
-        }
-    }
-
-    private fun requiredSnapshotField(columns: MessageColumnIO, path: String, snapshot: Long): Field {
-        val column = columns.getChild(INTERNAL_SNAPSHOT_ID_COLUMN) ?: throw TrinoException(GENERIC_INTERNAL_ERROR,
-                "Partial data file is missing its $INTERNAL_SNAPSHOT_ID_COLUMN column, which is " +
-                        "required to drop rows newer than the read snapshot ($snapshot): $path")
-        return DucklakeParquetTypeUtils.constructField(BIGINT, column).orElseThrow {
-            TrinoException(GENERIC_INTERNAL_ERROR, "Could not construct field for $INTERNAL_SNAPSHOT_ID_COLUMN")
+                    snapshotColumn, memoryContext, parquetReaderOptions)
+            collectPositionsAbove(ParquetPageSource(parquetReader), snapshotFilterMax, dataFilePath)
         }
     }
 
@@ -334,27 +316,42 @@ object DucklakeDeleteFileReader {
             val parquetMetadata = MetadataReader.readFooter(dataSource, parquetReaderOptions, Optional.empty(), Optional.empty())
             checkRows(parquetMetadata.blocks.fold(0L) { n, block -> Math.addExact(n, block.rowCount) })
             val schema = parquetMetadata.fileMetaData.schema
+            DucklakeDeleteFileSchema.requireUniqueInternalMarkerPaths(schema, dataFilePath, checkLineage = false, checkOrigins = true)
             val messageColumnIO = getColumnIO(schema, schema)
-            val columnIO: ColumnIO = messageColumnIO.getChild(INTERNAL_SNAPSHOT_ID_COLUMN)
+            val snapshotColumn = DucklakeDeleteFileSchema.resolveInternalSnapshotColumn(messageColumnIO, dataFilePath)
                     ?: return@readFile null
-            val field: Field = DucklakeParquetTypeUtils.constructField(BIGINT, columnIO)
-                    .orElseThrow { TrinoException(GENERIC_INTERNAL_ERROR, "Could not construct field for $INTERNAL_SNAPSHOT_ID_COLUMN") }
             val parquetReader = createParquetReader(
                     dataSource, inputFile.length(), parquetMetadata,
-                    Column(INTERNAL_SNAPSHOT_ID_COLUMN, field), memoryContext, parquetReaderOptions)
-            collectRowIdsInOrder(ParquetPageSource(parquetReader),
-                    "Partial data file has a null value in $INTERNAL_SNAPSHOT_ID_COLUMN: $dataFilePath")
+                    snapshotColumn, memoryContext, parquetReaderOptions)
+            collectRowIdsInOrder(
+                    ParquetPageSource(parquetReader),
+                    "Partial data file has a null value in $INTERNAL_SNAPSHOT_ID_COLUMN: $dataFilePath",
+                    "Partial data file has a negative value in $INTERNAL_SNAPSHOT_ID_COLUMN: $dataFilePath")
         }
     }
 
-    /** File-local positions whose BIGINT value is strictly greater than [threshold], in file order. */
-    internal fun collectPositionsAbove(pageSource: ConnectorPageSource, threshold: Long): DucklakeLongSet {
+    /** File-local positions whose BIGINT origin snapshot strictly exceeds [threshold], in file order. */
+    internal fun collectPositionsAbove(
+            pageSource: ConnectorPageSource,
+            threshold: Long,
+            dataFilePath: String = ""): DucklakeLongSet {
         val positions = DucklakeLongSet()
         var base = 0L
         DucklakePageSourceDrains.drain(pageSource) { page ->
             val block = page.getBlock(0)
             for (i in 0 until block.positionCount) {
-                if (!block.isNull(i) && BIGINT.getLong(block, i) > threshold) {
+                if (block.isNull(i)) {
+                    throw TrinoException(
+                            GENERIC_INTERNAL_ERROR,
+                            "Partial data file has a null value in $INTERNAL_SNAPSHOT_ID_COLUMN: $dataFilePath")
+                }
+                val snapshotId = BIGINT.getLong(block, i)
+                if (snapshotId < 0) {
+                    throw TrinoException(
+                            GENERIC_INTERNAL_ERROR,
+                            "Partial data file has a negative value ($snapshotId) in $INTERNAL_SNAPSHOT_ID_COLUMN: $dataFilePath")
+                }
+                if (snapshotId > threshold) {
                     positions.addLong(base + i)
                 }
             }
@@ -365,10 +362,11 @@ object DucklakeDeleteFileReader {
 
     /**
      * Reads a PARQUET delete file and applies its embedded deletion snapshots when present.
-     * Upstream decides from the physical schema, not catalog `partial_max`: a 3-column file keeps
-     * positions whose `_ducklake_internal_snapshot_id <= snapshotFilterMax`; a legacy 2-column
-     * `(file_path, pos)` file has no marker and returns the full union. `file_path` is ignored (the
-     * catalog row already scopes the file to one data file). Legacy `row_id` files retain their global vocabulary.
+     * Upstream decides from the physical schema, not catalog `partial_max`: a snapshot-tagged file
+     * keeps positions whose `_ducklake_internal_snapshot_id <= snapshotFilterMax`; an untagged
+     * `(file_path, pos[, row])` file has no marker and returns the full union. `file_path` and
+     * optional Iceberg `row` payload are ignored (the catalog row scopes the file to one data file).
+     * Legacy `row_id` files retain their global vocabulary.
      */
     @Throws(IOException::class)
     fun readPositionsWithSnapshotFilter(
@@ -377,30 +375,50 @@ object DucklakeDeleteFileReader {
             footerSizeHint: Long,
             snapshotFilterMax: Long,
             parquetReaderOptions: ParquetReaderOptions,
+            stats: FileFormatDataSourceStats): DeletePositions =
+        readDeletePositions(fileSystem, deleteFilePath, footerSizeHint, snapshotFilterMax, parquetReaderOptions, stats)
+
+    private fun readDeletePositions(
+            fileSystem: TrinoFileSystem,
+            deleteFilePath: String,
+            footerSizeHint: Long,
+            snapshotFilterMax: Long?,
+            parquetReaderOptions: ParquetReaderOptions,
             stats: FileFormatDataSourceStats): DeletePositions {
         val inputFile = fileSystem.newInputFile(toLocation(deleteFilePath))
         return readFile(inputFile, footerSizeHint, parquetReaderOptions, stats) { dataSource, memoryContext ->
             val parquetMetadata = MetadataReader.readFooter(dataSource, parquetReaderOptions, Optional.empty(), Optional.empty())
             val schema: MessageType = parquetMetadata.fileMetaData.schema
+            DucklakeDeleteFileSchema.requireUniqueDeletePaths(schema, deleteFilePath)
             val messageColumnIO = getColumnIO(schema, schema)
-            val snapColumn = namedColumn(messageColumnIO, INTERNAL_SNAPSHOT_ID_COLUMN)
-            if (snapColumn == null) {
-                // Legacy Trino files can be one-column global `row_id`; spec files are local
-                // `pos` (with an ignored `file_path`). Reuse the ordinary detector for both.
-                val deleteFileColumn = getDeleteFileColumn(schema, messageColumnIO)
-                val parquetReader = createParquetReader(
-                        dataSource, inputFile.length(), parquetMetadata,
-                        Column(deleteFileColumn.columnName, deleteFileColumn.field), memoryContext, parquetReaderOptions)
-                val global = deleteFileColumn.columnName.equals(TRINO_ROW_ID_COLUMN, ignoreCase = true)
-                return@readFile DeletePositions(
-                        readNonNullValues(ParquetPageSource(parquetReader), deleteFileColumn.columnType),
-                        global)
+            when (val deleteSchema = resolveDeleteSchema(messageColumnIO, deleteFilePath)) {
+                is DeleteFileSchema.LegacyRowId -> {
+                    val parquetReader = createParquetReader(
+                            dataSource, inputFile.length(), parquetMetadata,
+                            deleteSchema.rowIdColumn, memoryContext, parquetReaderOptions)
+                    DeletePositions(collectDeletePositions(ParquetPageSource(parquetReader), deleteFilePath), true)
+                }
+                is DeleteFileSchema.Spec -> {
+                    val snapColumn = deleteSchema.snapshotColumn
+                    if (snapColumn == null) {
+                        val parquetReader = createParquetReader(
+                                dataSource, inputFile.length(), parquetMetadata,
+                                deleteSchema.posColumn, memoryContext, parquetReaderOptions)
+                        DeletePositions(collectDeletePositions(ParquetPageSource(parquetReader), deleteFilePath), false)
+                    }
+                    else {
+                        val parquetReader = createParquetReaderForColumns(
+                                dataSource, inputFile.length(), parquetMetadata,
+                                listOf(deleteSchema.posColumn, snapColumn), memoryContext, parquetReaderOptions)
+                        DeletePositions(
+                                collectPositionsAtOrBelow(
+                                        ParquetPageSource(parquetReader),
+                                        snapshotFilterMax ?: Long.MAX_VALUE,
+                                        deleteFilePath),
+                                false)
+                    }
+                }
             }
-            val posColumn = requiredNamedColumn(messageColumnIO, SPEC_POSITION_COLUMN, deleteFilePath)
-            val parquetReader = createParquetReaderForColumns(
-                    dataSource, inputFile.length(), parquetMetadata,
-                    listOf(posColumn, snapColumn), memoryContext, parquetReaderOptions)
-            DeletePositions(collectPositionsAtOrBelow(ParquetPageSource(parquetReader), snapshotFilterMax), false)
         }
     }
 
@@ -428,7 +446,7 @@ object DucklakeDeleteFileReader {
 
     /**
      * Reads `pos -> deletion snapshot` when the physical Parquet file carries
-     * `_ducklake_internal_snapshot_id`; returns null for an ordinary 1/2-column delete file.
+     * `_ducklake_internal_snapshot_id`; returns null for an ordinary untagged delete file.
      * Catalog `partial_max` is deliberately not consulted — upstream flush files can leave it NULL.
      */
     @Throws(IOException::class)
@@ -442,20 +460,19 @@ object DucklakeDeleteFileReader {
         return readFile(inputFile, footerSizeHint, parquetReaderOptions, stats, preserveTrino = true) { dataSource, memoryContext ->
             val parquetMetadata = MetadataReader.readFooter(dataSource, parquetReaderOptions, Optional.empty(), Optional.empty())
             val schema: MessageType = parquetMetadata.fileMetaData.schema
+            DucklakeDeleteFileSchema.requireUniqueDeletePaths(schema, deleteFilePath)
             val messageColumnIO = getColumnIO(schema, schema)
-            val snapColumn = namedColumn(messageColumnIO, INTERNAL_SNAPSHOT_ID_COLUMN)
-            if (snapColumn == null) {
-                return@readFile null
-            }
-            val posColumn = requiredNamedColumn(messageColumnIO, SPEC_POSITION_COLUMN, deleteFilePath)
+            val deleteSchema = resolveDeleteSchema(messageColumnIO, deleteFilePath)
+            val spec = deleteSchema as? DeleteFileSchema.Spec ?: return@readFile null
+            val snapColumn = spec.snapshotColumn ?: return@readFile null
             val parquetReader = createParquetReaderForColumns(
                     dataSource, inputFile.length(), parquetMetadata,
-                    listOf(posColumn, snapColumn), memoryContext, parquetReaderOptions)
+                    listOf(spec.posColumn, snapColumn), memoryContext, parquetReaderOptions)
             collectPositionSnapshots(ParquetPageSource(parquetReader), deleteFilePath)
         }
     }
 
-    /** Block 0 = `pos`, block 1 = snapshot id; returns pos → deletion snapshot (both non-null). */
+    /** Block 0 = `pos`, block 1 = snapshot id; returns pos → deletion snapshot (both non-null, non-negative). */
     internal fun collectPositionSnapshots(pageSource: ConnectorPageSource, deleteFilePath: String): Map<Long, Long> {
         val result = HashMap<Long, Long>()
         DucklakePageSourceDrains.drain(pageSource) { page ->
@@ -470,38 +487,65 @@ object DucklakeDeleteFileReader {
                 // is deleted once); MIN is defensive — consolidation writes each pos once.
                 val pos = BIGINT.getLong(posBlock, i)
                 val snap = BIGINT.getLong(snapBlock, i)
+                if (pos < 0 || snap < 0) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR,
+                            "Partial delete file has a negative pos ($pos) or $INTERNAL_SNAPSHOT_ID_COLUMN ($snap): $deleteFilePath")
+                }
                 result.merge(pos, snap) { a, b -> minOf(a, b) }
             }
         }
         return result
     }
 
-    /** Resolves a named BIGINT/INT column to a projection [Column], or null if absent. */
-    private fun namedColumn(messageColumnIO: MessageColumnIO, name: String): Column? {
-        val columnIO: ColumnIO = messageColumnIO.getChild(name) ?: return null
-        val field: Field = DucklakeParquetTypeUtils.constructField(BIGINT, columnIO).orElse(null) ?: return null
-        return Column(name, field)
-    }
-
-    /** Like [namedColumn] but throws a clear error when the expected column is missing. */
-    private fun requiredNamedColumn(messageColumnIO: MessageColumnIO, name: String, deleteFilePath: String): Column =
-        namedColumn(messageColumnIO, name)
-            ?: throw TrinoException(GENERIC_INTERNAL_ERROR, "Partial delete file missing '$name' column: $deleteFilePath")
-
-    /** Block 0 = `pos`, block 1 = snapshot id; keep `pos` where snapshot id <= [threshold]. */
-    internal fun collectPositionsAtOrBelow(pageSource: ConnectorPageSource, threshold: Long): DucklakeLongSet {
+    /** Block 0 = `pos`, block 1 = snapshot id; validate every row and keep `pos` where snapshot id <= [threshold]. */
+    internal fun collectPositionsAtOrBelow(
+            pageSource: ConnectorPageSource,
+            threshold: Long,
+            deleteFilePath: String = ""): DucklakeLongSet {
         val positions = DucklakeLongSet()
         DucklakePageSourceDrains.drain(pageSource) { page ->
             val posBlock = page.getBlock(0)
             val snapBlock = page.getBlock(1)
             for (i in 0 until posBlock.positionCount) {
-                if (!posBlock.isNull(i) && !snapBlock.isNull(i) && BIGINT.getLong(snapBlock, i) <= threshold) {
-                    positions.addLong(BIGINT.getLong(posBlock, i))
+                if (posBlock.isNull(i) || snapBlock.isNull(i)) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR,
+                            "Partial delete file has a null pos/$INTERNAL_SNAPSHOT_ID_COLUMN value: $deleteFilePath")
+                }
+                val pos = BIGINT.getLong(posBlock, i)
+                val snap = BIGINT.getLong(snapBlock, i)
+                if (pos < 0 || snap < 0) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR,
+                            "Partial delete file has a negative pos ($pos) or $INTERNAL_SNAPSHOT_ID_COLUMN ($snap): $deleteFilePath")
+                }
+                if (snap <= threshold) {
+                    positions.addLong(pos)
                 }
             }
         }
         return positions
     }
+
+    /** Drains a single BIGINT position/row_id column, failing loudly on NULL or negative values. */
+    internal fun collectDeletePositions(pageSource: ConnectorPageSource, deleteFilePath: String = ""): DucklakeLongSet {
+        val values = DucklakeLongSet()
+        DucklakePageSourceDrains.drain(pageSource) { page ->
+            val block = page.getBlock(0)
+            for (position in 0 until block.positionCount) {
+                if (block.isNull(position)) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR, "Delete file contains NULL position: $deleteFilePath")
+                }
+                val value = BIGINT.getLong(block, position)
+                if (value < 0) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR, "Delete file contains negative position ($value): $deleteFilePath")
+                }
+                values.addLong(value)
+            }
+        }
+        return values
+    }
+
+    internal fun resolveDeleteSchema(messageColumnIO: MessageColumnIO, deleteFilePath: String): DeleteFileSchema =
+        DucklakeDeleteFileSchema.resolveDeleteSchema(messageColumnIO, deleteFilePath)
 
     private fun <T> readFile(
             input: TrinoInputFile, footerSize: Long, options: ParquetReaderOptions, stats: FileFormatDataSourceStats,
@@ -540,7 +584,7 @@ object DucklakeDeleteFileReader {
             fileLength: Long,
             parquetMetadata: ParquetMetadata,
             column: Column,
-            memoryContext: io.trino.memory.context.AggregatedMemoryContext,
+            memoryContext: AggregatedMemoryContext,
             parquetReaderOptions: ParquetReaderOptions): ParquetReader =
         createParquetReaderForColumns(dataSource, fileLength, parquetMetadata,
                 listOf(column), memoryContext, parquetReaderOptions)
@@ -550,7 +594,7 @@ object DucklakeDeleteFileReader {
             fileLength: Long,
             parquetMetadata: ParquetMetadata,
             columns: List<Column>,
-            memoryContext: io.trino.memory.context.AggregatedMemoryContext,
+            memoryContext: AggregatedMemoryContext,
             parquetReaderOptions: ParquetReaderOptions): ParquetReader {
         val fileMetadata = parquetMetadata.fileMetaData
         val fileSchema: MessageType = fileMetadata.schema
@@ -585,56 +629,10 @@ object DucklakeDeleteFileReader {
                 Optional.empty())
     }
 
-    /** Drains the page source, collecting every non-null value of its single column. */
-    internal fun readNonNullValues(pageSource: ConnectorPageSource, columnType: Type): DucklakeLongSet {
-        val values = DucklakeLongSet()
-        DucklakePageSourceDrains.drain(pageSource) { page ->
-            val block = page.getBlock(0)
-            for (position in 0 until block.positionCount) {
-                if (!block.isNull(position)) {
-                    values.addLong(readDeleteValue(columnType, block, position))
-                }
-            }
-        }
-        return values
-    }
-
-    private fun getDeleteFileColumn(fileSchema: MessageType, messageColumnIO: MessageColumnIO): DeleteFileColumn {
-        for (field in fileSchema.fields.filter { it.isPrimitive }) {
-            val columnIO: ColumnIO = messageColumnIO.getChild(field.name)
-            if (columnIO !is PrimitiveColumnIO) {
-                continue
-            }
-
-            val primitiveTypeName: PrimitiveTypeName = columnIO.primitive
-            val columnType: Type? = when (primitiveTypeName) {
-                PrimitiveTypeName.INT64 -> BIGINT
-                PrimitiveTypeName.INT32 -> INTEGER
-                else -> null
-            }
-
-            if (columnType != null) {
-                val fieldDefinition: Field = DucklakeParquetTypeUtils.constructField(columnType, columnIO)
-                        .orElseThrow { TrinoException(GENERIC_INTERNAL_ERROR, "Could not construct field for delete file column: ${field.name}") }
-                return DeleteFileColumn(field.name, columnType, fieldDefinition)
-            }
-        }
-
-        throw TrinoException(GENERIC_INTERNAL_ERROR, "Delete file must contain at least one INT32/INT64 primitive column")
-    }
-
-    private fun readDeleteValue(type: Type, block: Block, position: Int): Long = when {
-        type == BIGINT -> BIGINT.getLong(block, position)
-        type == INTEGER -> INTEGER.getInt(block, position).toLong()
-        else -> throw IllegalArgumentException("Unsupported delete file value type: $type")
-    }
-
     private fun handleParquetException(dataSourceId: ParquetDataSourceId, exception: Exception): RuntimeException =
         exception as? TrinoException
             ?: TrinoException(
                 GENERIC_INTERNAL_ERROR,
                 "Error reading Parquet file: $dataSourceId",
                 exception)
-
-    private data class DeleteFileColumn(val columnName: String, val columnType: Type, val field: Field)
 }

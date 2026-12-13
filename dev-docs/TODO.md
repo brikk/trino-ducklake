@@ -26,8 +26,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Values, history and transactions
 
-- [ ] RV-09a: SERIALIZABLE is advertised, but the 1.0 path resolves the current snapshot on each
-  call (`DucklakeSnapshotResolver`). Pin the default snapshot per transaction or stop claiming it.
 - [ ] RV-14a-d adoption: shared per-file mappings, partition constants, inline era-aware
   decoding and exact deletion IDs are verified in the CDC candidate stack through c038ec9.
   Adopt with the catalog release containing those APIs; no local snapshot pin on main.

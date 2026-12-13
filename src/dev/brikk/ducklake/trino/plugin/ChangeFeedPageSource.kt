@@ -25,6 +25,7 @@ import io.trino.spi.type.TypeUtils.writeNativeValue
 import io.trino.spi.type.VarcharType.VARCHAR
 import java.io.IOException
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * One data file to read for the change feed. [baseSource] lazily opens the connector's normal
@@ -83,20 +84,21 @@ class ChangeFeedPageSource(
         private val dataColumns: List<DucklakeColumnHandle>,
         private val emitChangeType: Boolean,
         private val retainedFileBytes: Long = 0,
+        private val cancelOnAbort: () -> Unit = {},
         private val releaseFiles: () -> Unit = {}) : ConnectorPageSource {
-    private val units = units.toMutableList()
+    private val units: List<ChangeFeedUnit> = units.toList()
     private val rowIdChannel: Int = dataColumns.size
     private val dataChannelByColumnId: Map<Long, Int> = dataColumns.withIndex()
             .associate { (i, col) -> col.columnId to i }
 
     private var unitIndex: Int = 0
     private var currentUnit: ChangeFeedUnit? = null
-    private var currentSource: ConnectorPageSource? = null
-    private var finished: Boolean = false
+    @Volatile private var currentSource: ConnectorPageSource? = null
+    @Volatile private var finished: Boolean = false
     private var completedBytes: Long = 0
     private var readTimeNanos: Long = 0
     private val retainedUnitBytes = retainedUnitBytes()
-    private var closed = false
+    private val closed = AtomicBoolean(false)
 
     override fun getCompletedBytes(): Long = completedBytes
 
@@ -105,9 +107,9 @@ class ChangeFeedPageSource(
     override fun isFinished(): Boolean = finished
 
     override fun isBlocked(): CompletableFuture<*> =
-        if (finished || closed) NOT_BLOCKED else currentSource?.isBlocked() ?: NOT_BLOCKED
+        if (finished || closed.get()) NOT_BLOCKED else currentSource?.isBlocked() ?: NOT_BLOCKED
 
-    override fun getMemoryUsage(): Long = if (closed) 0 else retainedFileBytes + retainedUnitBytes + (currentSource?.memoryUsage ?: 0L)
+    override fun getMemoryUsage(): Long = if (closed.get()) 0 else retainedFileBytes + retainedUnitBytes + (currentSource?.memoryUsage ?: 0L)
 
     private fun retainedUnitBytes(): Long {
         val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
@@ -150,7 +152,7 @@ class ChangeFeedPageSource(
     }
 
     private fun nextActiveSource(): ConnectorPageSource? {
-        while (!finished) {
+        while (!finished && !closed.get()) {
             val source = currentSource
             if (source != null) {
                 if (!source.isFinished) {
@@ -164,8 +166,14 @@ class ChangeFeedPageSource(
                 close()
                 return null
             }
-            currentUnit = units[unitIndex]
-            currentSource = units[unitIndex].baseSource()
+            val unit = units[unitIndex]
+            currentUnit = unit
+            val opened = unit.baseSource()
+            if (closed.get()) {
+                opened.close()
+                return null
+            }
+            currentSource = opened
         }
         return null
     }
@@ -260,19 +268,37 @@ class ChangeFeedPageSource(
     }
 
     @Throws(IOException::class)
+    @Suppress("TooGenericExceptionCaught") // Cancel, delegate close, and file release must all run on teardown.
     override fun close() {
-        val wasClosed = closed
-        try { currentSource?.close() }
-        finally {
+        val aborting = !finished && closed.compareAndSet(false, true)
+        val firstClose = aborting || closed.compareAndSet(false, true)
+        var failure: Throwable? = null
+        if (aborting) {
+            try {
+                cancelOnAbort()
+            } catch (e: Throwable) {
+                failure = e
+            }
+        }
+        try {
+            currentSource?.close()
+        } catch (e: Throwable) {
+            if (failure == null) failure = e
+            else if (failure !== e) failure.addSuppressed(e)
+        } finally {
             currentSource = null
             currentUnit = null
-            units.clear()
-            if (!wasClosed) {
-                releaseFiles()
+            if (firstClose) {
+                try {
+                    releaseFiles()
+                } catch (e: Throwable) {
+                    if (failure == null) failure = e
+                    else if (failure !== e) failure.addSuppressed(e)
+                }
             }
             finished = true
-            closed = true
         }
+        failure?.let { throw it }
     }
 
     companion object {

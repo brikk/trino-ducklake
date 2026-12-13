@@ -21,11 +21,17 @@ import java.util.function.Supplier
 /** Public API adapter boundary. The released build has no candidate class references. */
 internal interface DucklakeControlledReads {
     val jdbc: JdbcDucklakeCatalog
-    fun <T> queryRead(queryId: String?, action: Supplier<T>): T
+    fun beginQuery(queryId: String)
+    fun <T> queryRead(queryId: String?, action: Supplier<T>): T = queryRead(queryId, null, action)
+    fun <T> queryRead(queryId: String?, scope: Any?, action: Supplier<T>): T
     fun cancelQuery(queryId: String)
+    fun cleanupQuery(queryId: String)
+    fun cancelScope(scope: Any)
     fun inlineRows(tableId: Long, version: Long, snapshot: Long, ids: List<Long>): List<DucklakeInlinedChangeRow>
     fun fileDefault(tableId: Long, columnId: Long, snapshot: Long): Any?
     fun chargePlanningText(text: String)
+    fun chargePhysicalRows(rows: Long)
+    fun chargeCdcEvents(events: Long)
     fun refusePlanning(reason: String)
 }
 
@@ -33,18 +39,41 @@ internal fun DucklakeCatalog.chargePlanningText(text: String) {
     if (this is DucklakeControlledReads) chargePlanningText(text)
 }
 
+internal fun DucklakeCatalog.chargePhysicalRows(rows: Long) {
+    if (this is DucklakeControlledReads) chargePhysicalRows(rows)
+}
+
+internal fun DucklakeCatalog.chargeCdcEvents(events: Long) {
+    if (this is DucklakeControlledReads) chargeCdcEvents(events)
+}
+
 internal fun DucklakeCatalog.refusePlanning(reason: String) {
     if (this is DucklakeControlledReads) refusePlanning(reason)
 }
 
-internal fun <T> DucklakeCatalog.queryReadSession(queryId: String?, action: () -> T): T = try {
-    if (this is DucklakeControlledReads) queryRead(queryId, Supplier(action)) else readSession(Supplier(action))
+internal fun DucklakeCatalog.beginReadQuery(queryId: String) {
+    if (this is DucklakeControlledReads) beginQuery(queryId)
+}
+
+internal fun <T> DucklakeCatalog.queryReadSession(queryId: String?, action: () -> T): T =
+    queryReadSession(queryId, null, action)
+
+internal fun <T> DucklakeCatalog.queryReadSession(queryId: String?, scope: Any?, action: () -> T): T = try {
+    if (this is DucklakeControlledReads) queryRead(queryId, scope, Supplier(action)) else readSession(Supplier(action))
 } catch (failure: DucklakeUnsupportedCatalogVersionException) {
     throw TrinoException(NOT_SUPPORTED, failure.message, failure)
 }
 
 internal fun DucklakeCatalog.cancelReadQuery(queryId: String) {
     if (this is DucklakeControlledReads) cancelQuery(queryId)
+}
+
+internal fun DucklakeCatalog.cleanupReadQuery(queryId: String) {
+    if (this is DucklakeControlledReads) cleanupQuery(queryId)
+}
+
+internal fun DucklakeCatalog.cancelReadScope(scope: Any) {
+    if (this is DucklakeControlledReads) cancelScope(scope)
 }
 
 /** Final-1.1 controlled reads must not load the legacy unbounded statistics aggregate. */

@@ -384,11 +384,28 @@ class DucklakeMetadata(
         return Optional.empty()
     }
 
+    override fun beginQuery(session: ConnectorSession)
+    {
+        catalog.beginReadQuery(session.queryId)
+    }
+
+    override fun cleanupQuery(session: ConnectorSession)
+    {
+        catalog.cleanupReadQuery(session.queryId)
+    }
+
     override fun applyFilter(
             session: ConnectorSession,
             handle: ConnectorTableHandle,
             constraint: Constraint): Optional<ConstraintApplicationResult<ConnectorTableHandle>> =
-            filterPushdown.applyFilter(handle, constraint)
+            if (handle is DucklakeTableHandle && !constraint.summary.isAll) {
+                catalog.queryReadSession(session.queryId) {
+                    filterPushdown.applyFilter(handle, constraint)
+                }
+            }
+            else {
+                filterPushdown.applyFilter(handle, constraint)
+            }
 
     override fun listTableColumns(
             session: ConnectorSession,

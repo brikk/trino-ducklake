@@ -33,7 +33,10 @@ internal sealed class DucklakeReadStrategy {
     abstract fun pinReadSession(catalog: DucklakeCatalog)
 
     /** Charges physical rows against the read budget; [count] is only evaluated when bounded. */
-    abstract fun chargeRows(count: () -> Long)
+    abstract fun chargeRows(catalog: DucklakeCatalog, count: () -> Long)
+
+    /** Checks a local upper bound against stateless limits without double-charging the catalog budget. */
+    abstract fun checkRows(count: () -> Long)
 
     /** The table's column tree at [snapshotId] used to project a data file. */
     abstract fun fileColumnTree(catalog: DucklakeCatalog, trees: DucklakeColumnTreeCache, tableId: Long, snapshotId: Long): List<DucklakeColumn>
@@ -72,7 +75,11 @@ internal sealed class DucklakeReadStrategy {
             // Only final-1.1 reads pin the owned read view up front.
         }
 
-        override fun chargeRows(count: () -> Long) {
+        override fun chargeRows(catalog: DucklakeCatalog, count: () -> Long) {
+            // Format-1.0 reads are not budgeted.
+        }
+
+        override fun checkRows(count: () -> Long) {
             // Format-1.0 reads are not budgeted.
         }
 
@@ -123,7 +130,12 @@ internal sealed class DucklakeReadStrategy {
             catalog.currentSnapshotId
         }
 
-        override fun chargeRows(count: () -> Long) = limits.rows(count())
+        override fun chargeRows(catalog: DucklakeCatalog, count: () -> Long) {
+            val rows = count()
+            if (catalog is DucklakeControlledReads) catalog.chargePhysicalRows(rows) else limits.rows(rows)
+        }
+
+        override fun checkRows(count: () -> Long) = limits.rows(count())
 
         override fun fileColumnTree(catalog: DucklakeCatalog, trees: DucklakeColumnTreeCache, tableId: Long, snapshotId: Long) =
             catalog.getAllColumnsWithParentage(tableId, snapshotId)

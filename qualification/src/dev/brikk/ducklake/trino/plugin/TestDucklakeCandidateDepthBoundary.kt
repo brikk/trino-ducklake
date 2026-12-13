@@ -166,9 +166,20 @@ class TestDucklakeCandidateDepthBoundary {
                         .isInstanceOf(TrinoException::class.java)
                         .hasMessageContaining("total planning byte budget")
 
+                // Same query remains poisoned until cleanupQuery tears down its shared budget.
+                assertThatThrownBy {
+                    metadata.getTableMetadata(session, DucklakeTableHandle("main", "t_small", smallId, snapshotId))
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("total planning byte budget")
+                metadata.cleanupQuery(session)
+                assertThat(paged.retainedQueryCount()).isZero()
+
                 // Recovery: subsequent queries on a normal table succeed cleanly.
                 val smallMeta = metadata.getTableMetadata(session, DucklakeTableHandle("main", "t_small", smallId, snapshotId))
                 assertThat(smallMeta.columns.filterNot { it.isHidden }.map { it.name }).containsExactly("i")
+                metadata.cleanupQuery(session)
+                assertThat(paged.retainedQueryCount()).isZero()
             }
         }
         finally {
@@ -305,9 +316,19 @@ class TestDucklakeCandidateDepthBoundary {
                         .isInstanceOf(TrinoException::class.java)
                         .hasMessageContaining("scalar column has children")
 
+                assertThatThrownBy {
+                    metadata.getColumnHandles(session, DucklakeTableHandle("main", "t_good", goodId, snapshotId))
+                }
+                        .isInstanceOf(TrinoException::class.java)
+                        .hasMessageContaining("scalar column has children")
+                metadata.cleanupQuery(session)
+                assertThat(paged.retainedQueryCount()).isZero()
+
                 val goodHandles = metadata.getColumnHandles(
                         session, DucklakeTableHandle("main", "t_good", goodId, snapshotId))
                 assertThat((goodHandles.getValue("i") as DucklakeColumnHandle).columnType).isEqualTo(INTEGER)
+                metadata.cleanupQuery(session)
+                assertThat(paged.retainedQueryCount()).isZero()
             }
 
             // Legacy 1.0 behavior remains unchanged (no candidate rejection on pre-rendered struct signature).

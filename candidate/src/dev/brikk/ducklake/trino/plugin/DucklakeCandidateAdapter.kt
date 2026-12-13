@@ -11,37 +11,40 @@
 package dev.brikk.ducklake.trino.plugin
 
 import com.google.common.base.Ascii
+import dev.brikk.ducklake.catalog.ColumnRangePredicate
+import dev.brikk.ducklake.catalog.DucklakeAddedFileCursor
+import dev.brikk.ducklake.catalog.DucklakeAddedFilePageEntry
 import dev.brikk.ducklake.catalog.DucklakeCatalog
-import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeChangeFeedDeletion
-import dev.brikk.ducklake.catalog.DucklakeDeletionCursor
-import dev.brikk.ducklake.catalog.DucklakeDeletionPageEntry
-import dev.brikk.ducklake.catalog.DucklakeInlineCursor
-import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
-import dev.brikk.ducklake.catalog.DucklakeInlinedFileDelete
-import dev.brikk.ducklake.catalog.DucklakeInlinedFileDeleteCursor
-import dev.brikk.ducklake.catalog.DucklakeSnapshot
-import dev.brikk.ducklake.catalog.DucklakeSnapshotChange
+import dev.brikk.ducklake.catalog.DucklakeColumn
+import dev.brikk.ducklake.catalog.DucklakeColumnBounds
+import dev.brikk.ducklake.catalog.DucklakeColumnStats
 import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeDataFileCursor
 import dev.brikk.ducklake.catalog.DucklakeDataFilePageEntry
-import dev.brikk.ducklake.catalog.DucklakeAddedFileCursor
-import dev.brikk.ducklake.catalog.DucklakeAddedFilePageEntry
+import dev.brikk.ducklake.catalog.DucklakeDeletionCursor
+import dev.brikk.ducklake.catalog.DucklakeDeletionPageEntry
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionCursor
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
+import dev.brikk.ducklake.catalog.DucklakeInlineCursor
+import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
+import dev.brikk.ducklake.catalog.DucklakeInlinedFileDelete
+import dev.brikk.ducklake.catalog.DucklakeInlinedFileDeleteCursor
 import dev.brikk.ducklake.catalog.DucklakeNameMappingRow
-import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakePartitionFieldCursor
 import dev.brikk.ducklake.catalog.DucklakePartitionFieldPageEntry
-import dev.brikk.ducklake.catalog.DucklakeReadSessionControl
+import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakeSchema
+import dev.brikk.ducklake.catalog.DucklakeSnapshot
+import dev.brikk.ducklake.catalog.DucklakeSnapshotChange
+import dev.brikk.ducklake.catalog.DucklakeSortKey
 import dev.brikk.ducklake.catalog.DucklakeTable
+import dev.brikk.ducklake.catalog.DucklakeTableStats
+import dev.brikk.ducklake.catalog.DucklakeView
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
-import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
-import io.trino.spi.TrinoException
+import java.time.Instant
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.function.Supplier
 
 internal fun candidateReadAdapter(config: DucklakeConfig, openCatalog: () -> JdbcDucklakeCatalog): DucklakeCatalog {
@@ -49,71 +52,81 @@ internal fun candidateReadAdapter(config: DucklakeConfig, openCatalog: () -> Jdb
     return if (config.isEnableFinal11Reads()) PagedDucklakeCatalog(catalog, config) else catalog
 }
 
-/** Typed public candidate APIs only; list shapes remain compatible with the released consumer. */
-internal class PagedDucklakeCatalog(
+/**
+ * Typed public candidate APIs only; list shapes remain compatible with the released consumer.
+ *
+ * Delegates per-query budget sharing, deadlines, cancellation, and idle retention to
+ * [DucklakeReadQueryRegistry].
+ */
+internal class PagedDucklakeCatalog internal constructor(
     override val jdbc: JdbcDucklakeCatalog,
     private val config: DucklakeConfig,
+    maxRetainedQueries: Int = DucklakeReadQueryRegistry.DEFAULT_MAX_RETAINED_QUERIES,
+    idleRetentionNanos: Long = DucklakeReadQueryRegistry.defaultIdleRetentionNanos(config),
+    clock: () -> Long = System::nanoTime,
 ) : DucklakeCatalog by jdbc, DucklakeControlledReads {
-    private class View(val control: DucklakeReadSessionControl) {
-        val budget = PlanningBudget()
-        var final11: Boolean? = null
-    }
-    private val owned = ThreadLocal<View>()
-    private val active = ConcurrentHashMap<String, MutableSet<DucklakeReadSessionControl>>()
+    constructor(jdbc: JdbcDucklakeCatalog, config: DucklakeConfig) : this(
+        jdbc = jdbc,
+        config = config,
+        maxRetainedQueries = DucklakeReadQueryRegistry.DEFAULT_MAX_RETAINED_QUERIES,
+        idleRetentionNanos = DucklakeReadQueryRegistry.defaultIdleRetentionNanos(config),
+        clock = System::nanoTime,
+    )
 
-    override fun <T> readSession(action: Supplier<T>): T = queryRead(null, action)
+    private val registry = DucklakeReadQueryRegistry(jdbc, config, maxRetainedQueries, idleRetentionNanos, clock)
 
-    override fun <T> queryRead(queryId: String?, action: Supplier<T>): T {
-        if (owned.get() != null) return jdbc.readSession(action)
-        val view = View(DucklakeReadSessionControl(config.getReadTimeoutSeconds()))
-        // Registration/removal and cleanup are atomic per query, including concurrent workers.
-        if (queryId != null) active.compute(queryId) { _, controls ->
-            (controls ?: ConcurrentHashMap.newKeySet()).apply { add(view.control) }
-        }
-        owned.set(view)
-        try {
-            return jdbc.readSession(view.control, Supplier {
-                val result = action.get()
-                view.budget.checkComplete()
-                result
-            })
-        } finally {
-            owned.remove()
-            if (queryId != null) active.computeIfPresent(queryId) { _, controls ->
-                controls.remove(view.control)
-                controls.takeIf { it.isNotEmpty() }
-            }
-        }
-    }
+    internal fun retainedQueryCount(): Int = registry.retainedQueryCount()
 
-    @Suppress("TooGenericExceptionCaught") // JDBC/runtime failures must not prevent cancellation of the other controls.
-    override fun cancelQuery(queryId: String) {
-        var controls = emptyList<DucklakeReadSessionControl>()
-        active.computeIfPresent(queryId) { _, registered ->
-            controls = registered.toList()
-            registered
-        }
-        // Snapshot atomically with registration/removal, then invoke drivers without a registry lock.
-        // A blocking driver may still delay this caller; no executor, kill or late-worker guarantee.
-        var failure: Exception? = null
-        for (control in controls) {
-            try { control.cancel() }
-            catch (e: Exception) {
-                if (failure == null) failure = e
-                else if (failure !== e) failure.addSuppressed(e)
-            }
-        }
-        failure?.let { throw it }
-    }
+    override fun beginQuery(queryId: String) = registry.beginQuery(queryId)
+
+    override fun <T> readSession(action: Supplier<T>): T = queryRead(null, null, action)
+
+    override fun <T> queryRead(queryId: String?, scope: Any?, action: Supplier<T>): T =
+        registry.queryRead(queryId, scope, action)
+
+    override fun cancelQuery(queryId: String) = registry.cancelQuery(queryId)
+
+    override fun cleanupQuery(queryId: String) = registry.cleanupQuery(queryId)
+
+    override fun cancelScope(scope: Any) = registry.cancelScope(scope)
+
+    override fun close() = registry.close()
 
     private fun paged(): Boolean {
-        val view = owned.get() ?: error("Paged planning requires an owned connector read view")
-        return view.final11 ?: (jdbc.getSpecVersion() == "1.1").also { view.final11 = it }
+        val view = registry.currentView() ?: error("Paged planning requires an owned connector read view")
+        view.budget.checkActive()
+        return view.final11 ?: view.budget.attempt { jdbc.getSpecVersion() == "1.1" }.also { view.final11 = it }
     }
 
-    private fun budget(): PlanningBudget = owned.get()?.budget ?: error("No owned planning budget")
+    private fun budget(): PlanningBudget = registry.currentView()?.budget ?: error("No owned planning budget")
 
     private fun refuse(reason: String): Nothing = budget().abort(planningFailure(reason))
+
+    private fun <T> chargePoint(fetch: () -> T): T {
+        budget().work()
+        return budget().attempt(fetch)
+    }
+
+    /**
+     * Accounts legacy/unpaged or catalog-internally-paged list reads into the shared per-query
+     * budget so views, tags, comments, and list APIs accumulate against the same page, node,
+     * work, and byte totals across callbacks.
+     */
+    private fun <R> chargeList(fetch: () -> List<R>, charge: (R) -> Unit): List<R> {
+        val pageSize = config.getReadPageSize()
+        budget().page()
+        budget().work(pageSize + 1)
+        val rows = budget().attempt(fetch)
+        rows.forEachIndexed { index, row ->
+            if (index > 0 && index % pageSize == 0) {
+                budget().page()
+                budget().work(pageSize + 1)
+            }
+            budget().node()
+            charge(row)
+        }
+        return rows
+    }
 
     /** Empty terminal fetch is charged too. Never infer completion from a short/non-live page. */
     private fun <C, R> drain(fetch: (C?, Int) -> List<R>, cursor: (R) -> C, charge: (R) -> Unit): List<R> {
@@ -130,6 +143,64 @@ internal class PagedDucklakeCatalog(
             after = next
         }
     }
+
+    override fun getSpecVersion(): String? {
+        val view = registry.currentView() ?: return jdbc.getSpecVersion()
+        view.budget.checkActive()
+        val version = view.budget.attempt { jdbc.getSpecVersion() }
+        if (view.final11 == null) view.final11 = version == "1.1"
+        return version
+    }
+
+    override val currentSnapshotId: Long
+        get() = if (!paged()) jdbc.currentSnapshotId else chargePoint { jdbc.currentSnapshotId }
+
+    override fun getSnapshot(snapshotId: Long): DucklakeSnapshot? =
+        if (!paged()) jdbc.getSnapshot(snapshotId) else chargePoint { jdbc.getSnapshot(snapshotId) }?.also { budget().node() }
+
+    override fun getSnapshotAtOrBefore(timestamp: Instant): DucklakeSnapshot? =
+        if (!paged()) jdbc.getSnapshotAtOrBefore(timestamp)
+        else chargePoint { jdbc.getSnapshotAtOrBefore(timestamp) }?.also { budget().node() }
+
+    override fun getDataPath(): String? =
+        if (!paged()) jdbc.getDataPath() else chargePoint { jdbc.getDataPath() }?.also { budget().path(it) }
+
+    override fun getTableDataFileFormat(tableId: Long): String? =
+        if (!paged()) jdbc.getTableDataFileFormat(tableId)
+        else chargePoint { jdbc.getTableDataFileFormat(tableId) }?.also { budget().text(it) }
+
+    override fun getLatestDataFileFormat(tableId: Long, snapshotId: Long): String? =
+        if (!paged()) jdbc.getLatestDataFileFormat(tableId, snapshotId)
+        else chargePoint { jdbc.getLatestDataFileFormat(tableId, snapshotId) }?.also { budget().text(it) }
+
+    override fun resolveSchemaVersionSnapshot(tableId: Long, schemaVersion: Long, snapshotId: Long): Long? =
+        if (!paged()) jdbc.resolveSchemaVersionSnapshot(tableId, schemaVersion, snapshotId)
+        else chargePoint { jdbc.resolveSchemaVersionSnapshot(tableId, schemaVersion, snapshotId) }
+
+    override fun hasPartialDeleteFilesRequiringSnapshotFilter(tableId: Long, snapshotId: Long): Boolean =
+        if (!paged()) jdbc.hasPartialDeleteFilesRequiringSnapshotFilter(tableId, snapshotId)
+        else chargePoint { jdbc.hasPartialDeleteFilesRequiringSnapshotFilter(tableId, snapshotId) }
+
+    override fun hasInlinedRows(tableId: Long, schemaVersion: Long, snapshotId: Long): Boolean =
+        if (!paged()) jdbc.hasInlinedRows(tableId, schemaVersion, snapshotId)
+        else chargePoint { jdbc.hasInlinedRows(tableId, schemaVersion, snapshotId) }
+
+    override fun countInlinedRows(tableId: Long, schemaVersion: Long, snapshotId: Long): Long =
+        if (!paged()) jdbc.countInlinedRows(tableId, schemaVersion, snapshotId)
+        else chargePoint { jdbc.countInlinedRows(tableId, schemaVersion, snapshotId) }
+
+    override fun hasInlinedDeletes(tableId: Long, snapshotId: Long): Boolean =
+        if (!paged()) jdbc.hasInlinedDeletes(tableId, snapshotId)
+        else chargePoint { jdbc.hasInlinedDeletes(tableId, snapshotId) }
+
+    override fun isEncrypted(): Boolean =
+        if (!paged()) jdbc.isEncrypted() else chargePoint { jdbc.isEncrypted() }
+
+    override fun getTableStats(tableId: Long): DucklakeTableStats? =
+        if (!paged()) jdbc.getTableStats(tableId) else chargePoint { jdbc.getTableStats(tableId) }?.also { budget().node() }
+
+    override fun getLiveRowCount(tableId: Long, snapshotId: Long): Long =
+        if (!paged()) jdbc.getLiveRowCount(tableId, snapshotId) else chargePoint { jdbc.getLiveRowCount(tableId, snapshotId) }
 
     override fun listSchemas(snapshotId: Long): List<DucklakeSchema> = if (!paged()) jdbc.listSchemas(snapshotId) else
         drain<Long, DucklakeSchema>({ after, limit -> jdbc.readPlanningMetadata().listSchemasPage(snapshotId, after, limit) },
@@ -152,6 +223,113 @@ internal class PagedDucklakeCatalog(
         if (!paged()) return jdbc.getTableById(tableId, snapshotId)
         return listSchemas(snapshotId).flatMap { listTables(it.schemaId, snapshotId) }.filter { it.tableId == tableId }.unique("table ID")
     }
+
+    override fun listViews(schemaId: Long, snapshotId: Long): List<DucklakeView> =
+        if (!paged()) jdbc.listViews(schemaId, snapshotId)
+        else chargeList({ jdbc.listViews(schemaId, snapshotId) }) { chargeView(it) }
+
+    override fun getView(schemaName: String, viewName: String, snapshotId: Long): DucklakeView? {
+        if (!paged()) return jdbc.getView(schemaName, viewName, snapshotId)
+        budget().page()
+        budget().work(config.getReadPageSize() + 1)
+        return budget().attempt { jdbc.getView(schemaName, viewName, snapshotId) }?.also { view ->
+            budget().node()
+            chargeView(view)
+        }
+    }
+
+    private fun chargeView(view: DucklakeView) {
+        budget().text(view.viewUuid, view.viewName, view.sql, view.dialect, view.malformedColumnAliases)
+        for (alias in view.columnAliases) {
+            budget().node()
+            budget().text(alias)
+        }
+        for ((key, value) in view.tags) {
+            budget().node()
+            budget().text(key, value)
+        }
+    }
+
+    override fun getTableComment(tableId: Long, snapshotId: Long): String? {
+        if (!paged()) return jdbc.getTableComment(tableId, snapshotId)
+        budget().page()
+        budget().work(2)
+        return budget().attempt { jdbc.getTableComment(tableId, snapshotId) }?.also { comment ->
+            budget().node()
+            budget().text(comment)
+        }
+    }
+
+    override fun getColumnComments(tableId: Long, snapshotId: Long): Map<Long, String> {
+        if (!paged()) return jdbc.getColumnComments(tableId, snapshotId)
+        val pageSize = config.getReadPageSize()
+        budget().page()
+        budget().work(pageSize + 1)
+        val comments = budget().attempt { jdbc.getColumnComments(tableId, snapshotId) }
+        var seen = 0
+        for ((_, comment) in comments) {
+            if (seen > 0 && seen % pageSize == 0) {
+                budget().page()
+                budget().work(pageSize + 1)
+            }
+            budget().node()
+            budget().text(comment)
+            seen++
+        }
+        return comments
+    }
+
+    override fun getSortKeys(tableId: Long, snapshotId: Long): List<DucklakeSortKey> =
+        if (!paged()) jdbc.getSortKeys(tableId, snapshotId)
+        else chargeList({ jdbc.getSortKeys(tableId, snapshotId) }) { budget().text(it.expression, it.dialect) }
+
+    override fun findDataFileIdsInRange(tableId: Long, snapshotId: Long, predicate: ColumnRangePredicate): List<Long> =
+        if (!paged()) jdbc.findDataFileIdsInRange(tableId, snapshotId, predicate)
+        else chargeList({ jdbc.findDataFileIdsInRange(tableId, snapshotId, predicate) }) { budget().file(config.getReadMaxFiles()) }
+
+    override fun getColumnStats(tableId: Long, snapshotId: Long): List<DucklakeColumnStats> =
+        if (!paged()) jdbc.getColumnStats(tableId, snapshotId)
+        else chargeList({ jdbc.getColumnStats(tableId, snapshotId) }) { budget().text(it.minValue, it.maxValue) }
+
+    override fun getCurrentColumnBounds(tableId: Long): List<DucklakeColumnBounds> =
+        if (!paged()) jdbc.getCurrentColumnBounds(tableId)
+        else chargeList({ jdbc.getCurrentColumnBounds(tableId) }) { budget().text(it.minValue, it.maxValue) }
+
+    override fun readInlinedData(
+        tableId: Long,
+        schemaVersion: Long,
+        snapshotId: Long,
+        columns: List<DucklakeColumn>,
+    ): List<List<Any?>> =
+        if (!paged()) jdbc.readInlinedData(tableId, schemaVersion, snapshotId, columns)
+        else chargeList({ jdbc.readInlinedData(tableId, schemaVersion, snapshotId, columns) }) { row ->
+            budget().logicalRow(config.getReadMaxRows())
+            budget().value(row)
+        }
+
+    override fun getInlinedChangesBetween(
+        tableId: Long,
+        schemaVersion: Long,
+        startSnapshot: Long,
+        endSnapshot: Long,
+        columnIds: List<Long>,
+    ): List<DucklakeInlinedChangeRow> =
+        if (!paged()) jdbc.getInlinedChangesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
+        else chargeList({ jdbc.getInlinedChangesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds) }) { row ->
+            chargeInline(row, true)
+        }
+
+    override fun readInlinedBeginSnapshots(tableId: Long, schemaVersion: Long, snapshotId: Long): List<Long> =
+        if (!paged()) jdbc.readInlinedBeginSnapshots(tableId, schemaVersion, snapshotId)
+        else chargeList({ jdbc.readInlinedBeginSnapshots(tableId, schemaVersion, snapshotId) }) {
+            budget().logicalRow(config.getReadMaxRows())
+        }
+
+    override fun readInlinedRowIds(tableId: Long, schemaVersion: Long, snapshotId: Long): List<Long> =
+        if (!paged()) jdbc.readInlinedRowIds(tableId, schemaVersion, snapshotId)
+        else chargeList({ jdbc.readInlinedRowIds(tableId, schemaVersion, snapshotId) }) {
+            budget().logicalRow(config.getReadMaxRows())
+        }
 
     private fun <T> List<T>.unique(identity: String): T? {
         if (size > 1) refuse("duplicate $identity")
@@ -284,6 +462,18 @@ internal class PagedDucklakeCatalog(
         }
     }
 
+    override fun chargePhysicalRows(rows: Long) {
+        if (paged()) {
+            budget().physical(rows, config.getReadMaxRows())
+        }
+    }
+
+    override fun chargeCdcEvents(events: Long) {
+        if (paged()) {
+            budget().events(events, config.getReadMaxCdcEvents())
+        }
+    }
+
     override fun refusePlanning(reason: String) {
         if (paged()) {
             refuse(reason)
@@ -346,11 +536,43 @@ internal class PagedDucklakeCatalog(
         }
     }
 
+    override fun getPartitionSpecsByIds(tableId: Long, partitionIds: Collection<Long>): List<DucklakePartitionSpec> {
+        if (!paged()) return jdbc.getPartitionSpecsByIds(tableId, partitionIds)
+        if (partitionIds.isEmpty()) return emptyList()
+        if (partitionIds.size > config.getReadMaxFiles()) refuse("partition spec lookup input budget")
+        val fields = partitionIds.toSet().chunked(config.getReadPageSize()).flatMap { ids ->
+            drain<DucklakePartitionFieldCursor, DucklakePartitionFieldPageEntry>(
+                { after, limit -> jdbc.readPlanningMetadata().getPartitionFieldsByIdsPage(tableId, ids, after, limit) },
+                { it.cursor },
+                { budget().work() },
+            )
+        }
+        return fields.groupBy { it.cursor.partitionId }.map { (id, entries) ->
+            DucklakePartitionSpec(id, tableId, entries.map { it.field })
+        }
+    }
+
     override fun getFilePartitionValues(tableId: Long, snapshotId: Long): Map<Long, List<DucklakeFilePartitionValue>> =
         if (!paged()) jdbc.getFilePartitionValues(tableId, snapshotId) else drain<DucklakeFilePartitionCursor, DucklakeFilePartitionValue>(
             { after, limit -> jdbc.readPlanningMetadata().getFilePartitionValuesPage(tableId, snapshotId, after, limit) },
             { DucklakeFilePartitionCursor(it.dataFileId, it.partitionKeyIndex) }, { budget().text(it.partitionValue) }
         ).groupBy { it.dataFileId }
+
+    override fun getFilePartitionValuesByFileIds(
+        tableId: Long,
+        dataFileIds: Collection<Long>,
+    ): Map<Long, List<DucklakeFilePartitionValue>> {
+        if (!paged()) return jdbc.getFilePartitionValuesByFileIds(tableId, dataFileIds)
+        if (dataFileIds.isEmpty()) return emptyMap()
+        if (dataFileIds.size > config.getReadMaxFiles()) refuse("file partition lookup input budget")
+        return dataFileIds.toSet().chunked(config.getReadPageSize()).flatMap { ids ->
+            drain<DucklakeFilePartitionCursor, DucklakeFilePartitionValue>(
+                { after, limit -> jdbc.readPlanningMetadata().getFilePartitionValuesByFileIdsPage(tableId, ids, after, limit) },
+                { DucklakeFilePartitionCursor(it.dataFileId, it.partitionKeyIndex) },
+                { budget().text(it.partitionValue) },
+            )
+        }.groupBy { it.dataFileId }
+    }
 
     override fun getInlinedDataInfos(tableId: Long, snapshotId: Long): List<DucklakeInlinedDataInfo> =
         if (!paged()) jdbc.getInlinedDataInfos(tableId, snapshotId) else drain<Long, DucklakeInlinedDataInfo>(
@@ -385,94 +607,3 @@ internal class PagedDucklakeCatalog(
     override fun getPartitionNameMaps(mappingIds: Set<Long>): Map<Long, Map<Long, String>> =
         if (!paged()) jdbc.getPartitionNameMaps(mappingIds) else names(mappingIds, true)
 }
-
-/** Shared totals across ALL paged scopes in an outer view, not per-list post-fetch checks. */
-private class PlanningBudget {
-    private var failure: RuntimeException? = null
-    private var pages = 0
-    private var nodes = 0
-    private var paths = 0
-    private var bytes = 0L
-    private var work = 0
-    private var files = 0
-    private var rows = 0L
-    private var events = 0L
-    private val rowFiles = mutableSetOf<Pair<Long, Long>>()
-    fun checkComplete() { failure?.let { throw it } }
-    fun abort(exception: RuntimeException): Nothing {
-        if (failure == null) failure = exception
-        throw exception
-    }
-    // A failed page cannot be swallowed into a successful incomplete drain, regardless of
-    // which supported driver/library exception type supplied the original diagnostic.
-    @Suppress("TooGenericExceptionCaught")
-    fun <T> attempt(action: () -> T): T {
-        checkComplete()
-        return try { action() } catch (e: RuntimeException) { abort(e) }
-    }
-    private fun refuse(reason: String): Nothing {
-        val exception = planningFailure(reason)
-        failure = exception
-        throw exception
-    }
-    fun rows(file: DucklakeDataFile, maximum: Long) {
-        if (file.recordCount < 0) refuse("negative file row count")
-        if (rowFiles.add(file.tableId to file.dataFileId)) {
-            physical(file.recordCount, maximum)
-        }
-    }
-    fun page() {
-        checkComplete()
-        if (++pages > 1024) refuse("total planning page budget")
-        work()
-    }
-    fun node() {
-        if (++nodes > 16384) refuse("total planning node budget")
-        work()
-    }
-    fun work(amount: Int = 1) {
-        checkComplete()
-        if (amount < 0 || amount > 131072 - work) refuse("total planning work budget")
-        work += amount
-    }
-    fun physical(amount: Long, maximum: Long) {
-        if (amount < 0 || amount > maximum - rows) refuse("total physical rows budget")
-        rows += amount
-    }
-    fun logicalRow(maximum: Long) = physical(1, maximum)
-    fun events(amount: Long, maximum: Long) {
-        if (amount < 0 || amount > maximum - events) refuse("total CDC events budget")
-        events += amount
-    }
-    fun value(value: Any?, depth: Int = 0) {
-        if (depth > 64) refuse("decoded value depth budget")
-        node()
-        when (value) {
-            is String -> text(value)
-            is ByteArray -> byteCount(value.size.toLong())
-            is List<*> -> value.forEach { value(it, depth + 1) }
-            is Map<*, *> -> value.forEach { (key, item) -> value(key, depth + 1); value(item, depth + 1) }
-            else -> byteCount(32)
-        }
-    }
-    private fun byteCount(amount: Long) {
-        bytes += amount
-        if (bytes > 16L * 1024 * 1024) refuse("total planning byte budget")
-    }
-    fun file(maximum: Int) { if (++files > maximum) refuse("total file descriptor budget") }
-    fun path(vararg values: String?) {
-        values.filterNotNull().forEach {
-            if (++paths > 20000) refuse("total planning path budget")
-            text(it)
-        }
-    }
-    fun text(vararg values: String?) {
-        values.filterNotNull().forEach {
-            // UTF-8 upper bound, checked before allocating a second encoded copy.
-            byteCount(it.length.toLong() * 3)
-        }
-    }
-}
-
-private fun planningFailure(reason: String) =
-    TrinoException(NOT_SUPPORTED, "DuckLake read budget exceeded or metadata invalid: $reason; incomplete plan")

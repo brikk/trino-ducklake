@@ -69,8 +69,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
   :54, :114, :141, :172, :232`; `partitioning/bucket_pruning_promoted_column.test:68, :74, :79,
   :84, :90` (`SELECT c, k FROM d` after DATE -> TIMESTAMP, oracle `2020-01-05 00:00:00 1`).
   Add reader coercions for DuckDB's allowed promotions, as for RV-18j.
-- [ ] RV-18k: `TIMESTAMP -> TIMESTAMPTZ` ALTER accepts any precision; `TIMESTAMP(9)` is truncated
-  to microseconds. Allow only lossless precisions.
 - [ ] RV-19a: unsigned range checks cover top-level columns only; `STRUCT(u UTINYINT)` exposed as
   `ROW(u SMALLINT)` accepts 300. Recurse into ROW/ARRAY/MAP.
 - [ ] RV-19b: `add_files` type compatibility compares widened Trino types, losing the unsigned

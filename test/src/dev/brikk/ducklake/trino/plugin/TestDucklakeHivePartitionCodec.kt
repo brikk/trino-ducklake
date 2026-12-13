@@ -191,4 +191,79 @@ internal class TestDucklakeHivePartitionCodec {
             ),
         ).isEmpty()
     }
+
+    @Test
+    fun parsePathSkipsMalformedMultiEqualsSegmentsBeforePrecedenceAndClaims() {
+        // Malformed outer p=a=b is ignored; valid inner p=inner wins.
+        val malformedOuter = DucklakeHivePartitionCodec.parsePath("/root/p=a=b/p=inner/f.parquet")
+        assertThat(malformedOuter.entries).containsExactly(
+            DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "inner", "inner"),
+        )
+        assertThat(malformedOuter.lookup("p")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "inner", "inner"),
+            ),
+        )
+
+        // Valid outer wins and malformed inner is skipped.
+        val malformedInner = DucklakeHivePartitionCodec.parsePath("/root/p=outer/p=a=b/f.parquet")
+        assertThat(malformedInner.entries).containsExactly(
+            DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "outer", "outer"),
+        )
+
+        // Only malformed segments yields empty path (no entry, no claim).
+        assertThat(DucklakeHivePartitionCodec.parsePath("/root/p=a=b/p==/p=a=/==/=val/p%3D1=a=b/f.parquet").entries).isEmpty()
+
+        // Percent-encoded '=' in value or key remains valid.
+        val encodedValue = DucklakeHivePartitionCodec.parsePath("/root/p=a=b/p=a%3Db/p=inner/f.parquet")
+        assertThat(encodedValue.lookup("p")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "a%3Db", "a=b"),
+            ),
+        )
+        val encodedKey = DucklakeHivePartitionCodec.parsePath("/root/p%3D1=x/f.parquet")
+        assertThat(encodedKey.lookup("p=1")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("p%3D1", "p=1", "x", "x"),
+            ),
+        )
+
+        // Malformed outer before NULL sentinel or empty value does not mask inner valid segment.
+        val malformedBeforeNull = DucklakeHivePartitionCodec.parsePath("/root/p=a=b/p=__HIVE_DEFAULT_PARTITION__/f.parquet")
+        assertThat(malformedBeforeNull.lookup("p")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "__HIVE_DEFAULT_PARTITION__", null),
+            ),
+        )
+        val malformedBeforeEmpty = DucklakeHivePartitionCodec.parsePath("/root/p=a=b/p=/f.parquet")
+        assertThat(malformedBeforeEmpty.lookup("p")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "", ""),
+            ),
+        )
+
+        // Malformed p=a=b must NOT claim raw key "p" before decoded fallback, while a valid
+        // colliding raw key "%70" still claims itself exclusively when both columns are mapped.
+        val malformedDoesNotClaim = DucklakeHivePartitionCodec.parsePath("/root/p=a=b/%70=decoded/f.parquet")
+        assertThat(malformedDoesNotClaim.claimedRawKeys(listOf("p"))).isEmpty()
+        assertThat(malformedDoesNotClaim.lookup("p", malformedDoesNotClaim.claimedRawKeys(listOf("p")))).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("%70", "p", "decoded", "decoded"),
+            ),
+        )
+        assertThat(
+            DucklakeSplitManager.parseHivePartitionColumnValues(
+                "/root/p=a=b/%70=decoded/f.parquet",
+                mapOf(1L to "p", 2L to "%70"),
+            ),
+        ).containsExactlyEntriesOf(mapOf(2L to "decoded"))
+
+        // Malformed outer followed by multiple valid duplicates selects the outermost VALID segment.
+        val malformedThenTwoValid = DucklakeHivePartitionCodec.parsePath("/root/p=a=b/p=first_valid/p=second_valid/f.parquet")
+        assertThat(malformedThenTwoValid.lookup("p")).isEqualTo(
+            DucklakeHivePartitionCodec.LookupResult.Matched(
+                DucklakeHivePartitionCodec.HivePartitionEntry("p", "p", "first_valid", "first_valid"),
+            ),
+        )
+    }
 }

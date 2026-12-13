@@ -169,4 +169,69 @@ class TestDucklakePartitionValueParser {
             assertThat(java.lang.Float.intBitsToFloat(bits.toInt())).isNaN()
         }
     }
+
+    @Test
+    fun realAndDoubleMatchDuckdbUnderscoreAndNanPayloadGrammar() {
+        val validUnderscoreDecimals = listOf(
+            "1_000" to 1000.0,
+            "1_000.0" to 1000.0,
+            "1_000.0_1" to 1000.01,
+            "1_000_000" to 1_000_000.0,
+            "+1_0" to 10.0,
+            "-1_0" to -10.0,
+            ".5_0" to 0.5,
+            "5_0." to 50.0,
+            "1e1_2" to 1.0e12,
+            "1e+1_2" to 1.0e12,
+            "1e-1_2" to 1.0e-12,
+            "1.e1_2" to 1.0e12,
+            "1_2.3_4e-2" to 0.1234,
+            "0_0.0_0e+0_0" to 0.0,
+            " 1_000.0 " to 1000.0,
+        )
+        for ((text, expected) in validUnderscoreDecimals) {
+            assertThat(DucklakePartitionValueParser.parseIdentity(DOUBLE, text))
+                .`as`("DOUBLE must accept %s", text)
+                .isEqualTo(expected)
+            val realBits = DucklakePartitionValueParser.parseIdentity(REAL, text) as Long
+            assertThat(java.lang.Float.intBitsToFloat(realBits.toInt()))
+                .`as`("REAL must accept %s", text)
+                .isEqualTo(expected.toFloat())
+        }
+
+        val validNanPayloads = listOf(
+            "nan()", "+nan()", "-nan()",
+            "nan(foo)", "+nan(foo)", "-nan(foo)", "NAN(FOO)",
+            "nan(123)", "nan(foo_bar_09)", "nan(_)", "nan(__)",
+            " nan(foo) ",
+            "nan(" + "a".repeat(256) + ")",
+        )
+        for (nan in validNanPayloads) {
+            assertThat(DucklakePartitionValueParser.parseIdentity(DOUBLE, nan) as Double)
+                .`as`("DOUBLE must accept %s", nan)
+                .isNaN()
+            val bits = DucklakePartitionValueParser.parseIdentity(REAL, nan) as Long
+            assertThat(java.lang.Float.intBitsToFloat(bits.toInt()))
+                .`as`("REAL must accept %s", nan)
+                .isNaN()
+        }
+
+        val invalidUnderscoreAndPayloads = listOf(
+            "1__000", "_1", "1_", "+_1", "-_1",
+            "1_.0", "1._0", "._5", "5._", "1.5_", "1.5__0",
+            "1e_2", "1e2_", "1e+_2", "1e-_2", "1_e2", "1.0_e2", "1e1__2",
+            "in_f", "inf_", "_inf",
+            "nan(a-b)", "nan(a+b)", "nan(a.b)", "nan(a b)", "nan(a)b",
+            "nan(", "nan)", "nan(())", "nan(/)", "nan(é)", "nan (foo)",
+            "inf(foo)", "infinity(foo)", "inf()", "infinity()",
+        )
+        for (bad in invalidUnderscoreAndPayloads) {
+            assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(DOUBLE, bad) }
+                .`as`("DOUBLE must reject %s", bad)
+                .isInstanceOf(NumberFormatException::class.java)
+            assertThatThrownBy { DucklakePartitionValueParser.parseIdentity(REAL, bad) }
+                .`as`("REAL must reject %s", bad)
+                .isInstanceOf(NumberFormatException::class.java)
+        }
+    }
 }

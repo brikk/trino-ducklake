@@ -74,10 +74,17 @@ object DucklakePartitionValueParser
             else -> throw IllegalArgumentException("Unsupported partition value type: $type")
         }
 
-    // DuckDB-compatible decimal/exponent floating literal grammar; rejects Java-only forms
-    // such as trailing 'd'/'f' type suffixes and hexadecimal '0x...p...' floats.
-    private val DECIMAL_FLOAT_PATTERN =
-        Regex("^[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+    // DuckDB-compatible decimal/exponent floating literal grammar: supports single underscores
+    // strictly between ASCII digits in integer, fractional, and exponent parts (e.g. 1_000.0,
+    // 1e1_2), while rejecting Java-only trailing 'd'/'f' suffixes, hex '0x...p...' floats, and
+    // leading/trailing/consecutive/adjacent underscores.
+    private val DECIMAL_FLOAT_PATTERN = Regex(
+        "^[+-]?(?:[0-9](?:_?[0-9])*(?:\\.(?:[0-9](?:_?[0-9])*)?)?|\\.[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?$",
+    )
+
+    // DuckDB / C99 NaN literal grammar including optional `[0-9A-Za-z_]*` payload (e.g. `nan(foo)`,
+    // `nan()`). Infinity does not accept a parenthesized payload.
+    private val NAN_LITERAL_PATTERN = Regex("^[+-]?[nN][aA][nN](?:\\([0-9A-Za-z_]*\\))?$")
 
     private fun parseDouble(value: String): Double {
         val trimmed = trimAsciiSpace(value)
@@ -85,7 +92,7 @@ object DucklakePartitionValueParser
         if (!DECIMAL_FLOAT_PATTERN.matches(trimmed)) {
             throw NumberFormatException("Invalid DOUBLE partition value: $value")
         }
-        return java.lang.Double.parseDouble(trimmed)
+        return java.lang.Double.parseDouble(stripDigitUnderscores(trimmed))
     }
 
     private fun parseReal(value: String): Long {
@@ -94,16 +101,23 @@ object DucklakePartitionValueParser
             if (!DECIMAL_FLOAT_PATTERN.matches(trimmed)) {
                 throw NumberFormatException("Invalid REAL partition value: $value")
             }
-            java.lang.Float.parseFloat(trimmed)
+            java.lang.Float.parseFloat(stripDigitUnderscores(trimmed))
         }
         return java.lang.Float.floatToIntBits(parsed).toLong()
     }
 
-    private fun parseNonFiniteDouble(trimmed: String): Double? = when (trimmed.lowercase(Locale.ROOT)) {
-        "inf", "+inf", "infinity", "+infinity" -> Double.POSITIVE_INFINITY
-        "-inf", "-infinity" -> Double.NEGATIVE_INFINITY
-        "nan", "+nan", "-nan" -> Double.NaN
-        else -> null
+    private fun stripDigitUnderscores(trimmed: String): String =
+        if ('_' in trimmed) trimmed.replace("_", "") else trimmed
+
+    private fun parseNonFiniteDouble(trimmed: String): Double? {
+        if (NAN_LITERAL_PATTERN.matches(trimmed)) {
+            return Double.NaN
+        }
+        return when (trimmed.lowercase(Locale.ROOT)) {
+            "inf", "+inf", "infinity", "+infinity" -> Double.POSITIVE_INFINITY
+            "-inf", "-infinity" -> Double.NEGATIVE_INFINITY
+            else -> null
+        }
     }
 
     private fun trimAsciiSpace(value: String): String =

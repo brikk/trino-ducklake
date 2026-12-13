@@ -175,10 +175,13 @@ internal object DucklakeHivePartitionCodec {
 
     /**
      * Parse Hive-style `key=value/` directory segments from [path] in path order (outermost to
-     * innermost), stripping the basename so a stray `=` in the filename is ignored. Preserves all
-     * raw segments without collapsing distinct raw keys that decode to the same logical name.
-     * [HIVE_DEFAULT_PARTITION] decodes to SQL `null`, and empty `key=` segments are preserved as
-     * `""`.
+     * innermost), stripping the basename so a stray `=` in the filename is ignored. Malformed
+     * segments containing multiple unescaped `=` characters (e.g. `p=a=b`, `p==`) or empty keys
+     * (`=val`) are skipped before precedence and raw-key claiming (matching DuckDB's
+     * `HivePartitioning::Parse`), while percent-encoded `=` (`p=a%3Db`, `p%3D1=x`) remains valid.
+     * Preserves all valid raw segments without collapsing distinct raw keys that decode to the
+     * same logical name. [HIVE_DEFAULT_PARTITION] decodes to SQL `null`, and empty `key=` segments
+     * are preserved as `""`.
      */
     fun parsePath(path: String): ParsedHivePath {
         val normalized = path.replace('\\', '/')
@@ -187,7 +190,7 @@ internal object DucklakeHivePartitionCodec {
         val out: MutableList<HivePartitionEntry> = mutableListOf()
         for (segment in dirs.split('/')) {
             val eq = segment.indexOf('=')
-            if (eq > 0) {
+            if (eq > 0 && segment.indexOf('=', eq + 1) < 0) {
                 val rawKey = segment.substring(0, eq)
                 val key = decode(rawKey)
                 if (key.isNotEmpty()) {

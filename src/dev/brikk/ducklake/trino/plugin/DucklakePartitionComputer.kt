@@ -397,35 +397,20 @@ object DucklakePartitionComputer {
 
     /**
      * Shared DuckLake unsigned integer catalog validation & canonicalization:
-     *  - `uint8`/`uint16`/`uint32`/`uint64`: DuckDB-compatible signed integer literal parsing with
-     *    optional leading `+`/`-` (`+1` -> `"1"`, `-0`/`-000` -> `"0"`, leading zeros canonicalized;
-     *    negative nonzero, overflow, and non-digits return `null`).
+     *  - `uint8`/`uint16`/`uint32`/`uint64`: DuckDB 2.0.1 `TrySimpleIntegerCast<uintN_t, false>`
+     *    semantics via [DucklakeDuckdbNumericParser.tryParseUnsignedCanonical] (decimal/exponent
+     *    rounding, underscores, `+`/`-0`, `0x`/`0b`, full unsigned range, returning canonical
+     *    base-10 text).
      *  - `uint128`: strict ASCII digits only in `0..2^128-1` (no leading sign), preserving the
      *    connector's strict `uint128` bucket/registration contract.
      */
     internal fun tryCanonicalizeUnsigned(catalogColumnType: String?, raw: String): String? {
         val normalized = catalogColumnType?.trim()?.lowercase(Locale.ROOT) ?: return null
         return when (normalized) {
-            "uint8" -> tryCanonicalizeSignedNonNegativeDecimal(raw, UINT8_MAX_LITERAL)
-            "uint16" -> tryCanonicalizeSignedNonNegativeDecimal(raw, UINT16_MAX_LITERAL)
-            "uint32" -> tryCanonicalizeSignedNonNegativeDecimal(raw, UINT32_MAX_LITERAL)
-            "uint64" -> tryCanonicalizeSignedNonNegativeDecimal(raw, UINT64_MAX_LITERAL)
+            "uint8", "uint16", "uint32", "uint64" ->
+                DucklakeDuckdbNumericParser.tryParseUnsignedCanonical(normalized, raw)
             "uint128" -> tryCanonicalizeUint128(raw)
             else -> null
-        }
-    }
-
-    private fun tryCanonicalizeSignedNonNegativeDecimal(raw: String, maxLiteral: String): String? {
-        if (raw.isEmpty()) {
-            return null
-        }
-        return when (raw[0]) {
-            '-' -> {
-                val digits = raw.substring(1)
-                if (digits.isNotEmpty() && digits.all { it == '0' }) "0" else null
-            }
-            '+' -> tryCanonicalizeUnsignedDecimal(raw.substring(1), maxLiteral)
-            else -> tryCanonicalizeUnsignedDecimal(raw, maxLiteral)
         }
     }
 

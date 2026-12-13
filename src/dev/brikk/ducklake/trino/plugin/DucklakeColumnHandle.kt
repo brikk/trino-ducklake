@@ -22,6 +22,7 @@ import io.airlift.slice.SizeOf.estimatedSizeOf
 import io.airlift.slice.SizeOf.instanceSize
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.VarcharType.VARCHAR
+import java.util.Locale
 
 /**
  * Handle for a Ducklake column.
@@ -94,8 +95,13 @@ data class DucklakeColumnHandle @JsonCreator constructor(
             return DucklakeColumnHandle(ROW_ID_COLUMN_ID, ROW_ID_COLUMN_NAME, DucklakeMergeRowId.TYPE, false)
         }
 
-        fun catalogTypeMetadata(catalogColumnType: String?): String? =
-            if (DucklakeHivePartitionCodec.isCatalogInt128Type(catalogColumnType)) "int128" else null
+        fun catalogTypeMetadata(catalogColumnType: String?): String? {
+            val normalized = catalogColumnType?.trim()?.lowercase(Locale.ROOT) ?: return null
+            return when (normalized) {
+                "int128", "uint8", "uint16", "uint32", "uint64" -> normalized
+                else -> null
+            }
+        }
     }
 }
 

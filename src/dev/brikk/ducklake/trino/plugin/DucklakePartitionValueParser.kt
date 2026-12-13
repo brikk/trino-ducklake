@@ -48,6 +48,9 @@ object DucklakePartitionValueParser
 {
     fun parseIdentity(type: Type, value: String, catalogColumnType: String? = null): Any
     {
+        if (catalogColumnType != null && isNarrowUnsignedCatalogType(catalogColumnType)) {
+            return DucklakeDuckdbNumericParser.parseUnsignedAsTrinoValue(catalogColumnType, value)
+        }
         return when {
             type == VARCHAR || type is VarcharType -> Slices.utf8Slice(value)
             type == BIGINT -> DucklakeDuckdbNumericParser.parseSignedInteger(
@@ -65,6 +68,12 @@ object DucklakePartitionValueParser
             else -> parseWideType(type, value, catalogColumnType)
         }
     }
+
+    private fun isNarrowUnsignedCatalogType(catalogColumnType: String): Boolean =
+        when (catalogColumnType.trim().lowercase(Locale.ROOT)) {
+            "uint8", "uint16", "uint32", "uint64" -> true
+            else -> false
+        }
 
     private fun parseWideType(type: Type, value: String, catalogColumnType: String?): Any =
         when (type) {

@@ -17,6 +17,7 @@ import io.trino.spi.type.DecimalType
 import io.trino.spi.type.Decimals
 import io.trino.spi.type.Int128
 import java.math.BigInteger
+import java.util.Locale
 
 /**
  * DuckDB 2.0.1-compatible ASCII string-to-integer and string-to-decimal conversions shared across
@@ -32,6 +33,10 @@ internal object DucklakeDuckdbNumericParser {
 
     private const val MAX_INT_DECIMAL_DIGITS = 32768L // -NumericLimits<int16_t>::Minimum()
     private const val INT64_DIGITS = 19L // NumericLimits<int64_t>::Digits()
+    private const val UINT64_DIGITS = 20L // NumericLimits<uint64_t>::Digits()
+    private const val UINT8_MAX = 255L
+    private const val UINT16_MAX = 65_535L
+    private const val UINT32_MAX = 4_294_967_295L
 
     private val POWERS_OF_TEN_LONG: LongArray = LongArray(19).apply {
         this[0] = 1L
@@ -54,14 +59,70 @@ internal object DucklakeDuckdbNumericParser {
 
     fun parseSignedInteger(value: String, minValue: Long, maxValue: Long, typeName: String): Long {
         val simple = SimpleIntegerOps(minValue, maxValue)
-        if (tryIntegerCast(value, allowExponent = false, ops = simple)) {
+        if (tryIntegerCast(value, isSigned = true, allowExponent = false, ops = simple)) {
             return simple.result
         }
         val decimal = IntegerDecimalOps(minValue, maxValue)
-        if (tryIntegerCast(value, allowExponent = true, ops = decimal)) {
+        if (tryIntegerCast(value, isSigned = true, allowExponent = true, ops = decimal)) {
             return decimal.result
         }
         throw NumberFormatException("Invalid $typeName partition value: $value")
+    }
+
+    /**
+     * Parses a DuckDB unsigned integer (`uint8`/`uint16`/`uint32`/`uint64`) using DuckDB 2.0.1's
+     * `TrySimpleIntegerCast<uintN_t, false>(strict = false)` and returns canonical base-10 text,
+     * or `null` if invalid or out of range. Does NOT handle `uint128` (kept strictly digits-only
+     * in [DucklakePartitionComputer.tryCanonicalizeUint128]).
+     */
+    fun tryParseUnsignedCanonical(catalogColumnType: String?, value: String): String? =
+        when (catalogColumnType?.trim()?.lowercase(Locale.ROOT)) {
+            "uint8" -> tryParseUnsignedNarrow(value, UINT8_MAX)?.toString()
+            "uint16" -> tryParseUnsignedNarrow(value, UINT16_MAX)?.toString()
+            "uint32" -> tryParseUnsignedNarrow(value, UINT32_MAX)?.toString()
+            "uint64" -> tryParseUInt64(value)?.toString()
+            else -> null
+        }
+
+    /**
+     * Parses a DuckLake unsigned integer (`uint8`/`uint16`/`uint32`/`uint64`) using DuckDB 2.0.1's
+     * `TrySimpleIntegerCast<uintN_t, false>` and returns Trino's native representation (`Long` for
+     * `SMALLINT`/`INTEGER`/`BIGINT`, `Int128` for `DECIMAL(20, 0)`).
+     */
+    fun parseUnsignedAsTrinoValue(catalogColumnType: String, value: String): Any {
+        val normalized = catalogColumnType.trim().lowercase(Locale.ROOT)
+        val parsed: Any? = when (normalized) {
+            "uint8" -> tryParseUnsignedNarrow(value, UINT8_MAX)
+            "uint16" -> tryParseUnsignedNarrow(value, UINT16_MAX)
+            "uint32" -> tryParseUnsignedNarrow(value, UINT32_MAX)
+            "uint64" -> tryParseUInt64(value)?.let { Int128.valueOf(0L, it.toLong()) }
+            else -> null
+        }
+        return parsed ?: throw NumberFormatException("Invalid $normalized partition value: $value")
+    }
+
+    private fun tryParseUnsignedNarrow(value: String, maxUnsigned: Long): Long? {
+        val simple = SimpleIntegerOps(0L, maxUnsigned)
+        if (tryIntegerCast(value, isSigned = false, allowExponent = false, ops = simple)) {
+            return simple.result
+        }
+        val decimal = IntegerDecimalOps(0L, maxUnsigned)
+        if (tryIntegerCast(value, isSigned = false, allowExponent = true, ops = decimal)) {
+            return decimal.result
+        }
+        return null
+    }
+
+    private fun tryParseUInt64(value: String): ULong? {
+        val simple = SimpleUnsignedLongOps()
+        if (tryIntegerCast(value, isSigned = false, allowExponent = false, ops = simple)) {
+            return simple.result
+        }
+        val decimal = UnsignedLongDecimalOps()
+        if (tryIntegerCast(value, isSigned = false, allowExponent = true, ops = decimal)) {
+            return decimal.result
+        }
+        return null
     }
 
     /**
@@ -132,7 +193,12 @@ internal object DucklakeDuckdbNumericParser {
         fun finalize(negative: Boolean): Boolean
     }
 
-    private fun tryIntegerCast(input: String, allowExponent: Boolean, ops: NumericCastOps): Boolean {
+    private fun tryIntegerCast(
+        input: String,
+        isSigned: Boolean = true,
+        allowExponent: Boolean,
+        ops: NumericCastOps,
+    ): Boolean {
         var start = 0
         val len = input.length
         while (start < len && isAsciiSpace(input[start])) {
@@ -142,6 +208,9 @@ internal object DucklakeDuckdbNumericParser {
             return false
         }
         if (input[start] == '-') {
+            if (!isSigned && !allZeroChars(input, start + 1, len)) {
+                return false
+            }
             return integerCastLoop(input, start, len, negative = true, allowExponent = allowExponent, ops = ops)
         }
         if (len - start > 1 && input[start] == '0') {
@@ -154,6 +223,17 @@ internal object DucklakeDuckdbNumericParser {
             }
         }
         return integerCastLoop(input, start, len, negative = false, allowExponent = allowExponent, ops = ops)
+    }
+
+    private fun allZeroChars(input: String, from: Int, len: Int): Boolean {
+        var pos = from
+        while (pos < len) {
+            if (input[pos] != '0') {
+                return false
+            }
+            pos++
+        }
+        return true
     }
 
     private fun integerCastLoop(
@@ -993,6 +1073,131 @@ internal object DucklakeDuckdbNumericParser {
                 return false
             }
             return true
+        }
+    }
+
+    private open class SimpleUnsignedLongOps : NumericCastOps {
+        var result: ULong = 0UL
+
+        override fun handleDigit(negative: Boolean, digit: Int): Boolean {
+            if (negative) {
+                return digit == 0 && result == 0UL
+            }
+            val d = digit.toULong()
+            if (result > (ULong.MAX_VALUE - d) / 10UL) {
+                return false
+            }
+            result = result * 10UL + d
+            return true
+        }
+
+        override fun handleHexDigit(digit: Int): Boolean {
+            val d = digit.toULong()
+            if (result > (ULong.MAX_VALUE - d) / 16UL) {
+                return false
+            }
+            result = result * 16UL + d
+            return true
+        }
+
+        override fun handleBinaryDigit(digit: Int): Boolean {
+            val d = digit.toULong()
+            if (result > (ULong.MAX_VALUE - d) / 2UL) {
+                return false
+            }
+            result = result * 2UL + d
+            return true
+        }
+
+        override fun handleDecimal(negative: Boolean, digit: Int): Boolean = false
+        override fun handleExponent(negative: Boolean, exponent: Int): Boolean = false
+        override fun finalize(negative: Boolean): Boolean = true
+    }
+
+    /** Exact port of DuckDB 2.0.1's `IntegerDecimalCastData<uint64_t>` + `IntegerDecimalCastOperation`. */
+    private class UnsignedLongDecimalOps : SimpleUnsignedLongOps() {
+        private var decimal: ULong = 0UL
+        private var decimalDigits: Long = 0L
+
+        override fun handleDecimal(negative: Boolean, digit: Int): Boolean {
+            val d = digit.toULong()
+            if (decimalDigits == MAX_INT_DECIMAL_DIGITS || decimal > (ULong.MAX_VALUE - d) / 10UL) {
+                return true
+            }
+            decimalDigits++
+            decimal = decimal * 10UL + d
+            return true
+        }
+
+        override fun handleExponent(negative: Boolean, exponent: Int): Boolean {
+            var e = exponent
+            if (e < 0) {
+                while (e++ < 0) {
+                    decimal = result % 10UL
+                    result /= 10UL
+                    if (result == 0UL && decimal == 0UL) {
+                        break
+                    }
+                }
+                decimalDigits = 1L
+                return finalize(negative)
+            }
+            while (result != 0UL && e-- > 0) {
+                if (result > ULong.MAX_VALUE / 10UL) {
+                    return false
+                }
+                result *= 10UL
+            }
+            if (decimal == 0UL) {
+                return finalize(negative)
+            }
+            val remainder = shiftDecimalByExponent(exponent) ?: return false
+            decimalDigits -= exponent.toLong()
+            if (result > ULong.MAX_VALUE - decimal) {
+                return false
+            }
+            result += decimal
+            decimal = remainder
+            return finalize(negative)
+        }
+
+        override fun finalize(negative: Boolean): Boolean {
+            while (decimal > 10UL) {
+                decimal /= 10UL
+                decimalDigits--
+            }
+            if (decimalDigits == 1L && decimal >= 5UL) {
+                if (result == ULong.MAX_VALUE) {
+                    return false
+                }
+                result += 1UL
+            }
+            return true
+        }
+
+        private fun shiftDecimalByExponent(exponent: Int): ULong? {
+            var shift = exponent.toLong() - decimalDigits
+            if (shift < 0L) {
+                if (-shift < UINT64_DIGITS) {
+                    var power = 1UL
+                    while (shift++ < 0L) {
+                        power *= 10UL
+                    }
+                    val rem = decimal % power
+                    decimal /= power
+                    return rem
+                }
+                val rem = decimal
+                decimal = 0UL
+                return rem
+            }
+            while (shift-- > 0L) {
+                if (decimal > ULong.MAX_VALUE / 10UL) {
+                    return null
+                }
+                decimal *= 10UL
+            }
+            return 0UL
         }
     }
 }

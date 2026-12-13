@@ -428,6 +428,15 @@ class TestDucklakePartitionValueParser {
             "0.1${"0".repeat(38)}", "0.2${"0".repeat(38)}", "0.${"9".repeat(39)}",
             "1e37", "1e38", "2e38", "1e39", "1e-38", "1e-39",
             "0x7fffffffffffffffffffffffffffffff", "0x80000000000000000000000000000000",
+            "-000", " -0", "-0 ", "-0.0", "-0.4", "-0.5", "-0e0", "-0_0",
+            "255", "255.4", "255.5", "256", "0xff", "0x100",
+            "65535", "65535.4", "65535.5", "65536", "0xffff", "0x10000",
+            "4294967295", "4294967295.4", "4294967295.5", "4294967296", "0xffffffff", "0x100000000",
+            "9223372036854775808", "1e19", "2e19",
+            "18446744073709551615", "18446744073709551615.4", "18446744073709551615.5", "18446744073709551616",
+            "1.8446744073709551615e19", "1.8446744073709551616e19",
+            "1.84467440737095516154e19", "1.84467440737095516155e19",
+            "0.00000000000000000001e20", "0xffffffffffffffff", "0x10000000000000000",
             "0e32767", "0e32768", "1e-32768", "-1e-32768", "1e-32769", "1e32767",
             "0x10", "0x1_0", " 0x10", "0x10 ", "0b1010", "0b10_10", " 0b1010", "0b1010 ", "-0x10", "+0x10",
             "４２", "٤٢", "٤٢.٥", "４２.٥", "1__0", "_1", "1_", "1_.0", "1._0", "1e_2", "1e2_",
@@ -455,6 +464,39 @@ class TestDucklakePartitionValueParser {
                 verifyDifferentialType(conn, trinoType, duckType, inputs)
             }
             verifyDifferentialHugeint(conn, inputs)
+            verifyDifferentialUnsigned(conn, inputs)
+        }
+    }
+
+    private fun verifyDifferentialUnsigned(conn: java.sql.Connection, inputs: List<String>) {
+        val unsignedSpecs = listOf(
+            Triple(SMALLINT, "uint8", "UTINYINT"),
+            Triple(INTEGER, "uint16", "USMALLINT"),
+            Triple(BIGINT, "uint32", "UINTEGER"),
+            Triple(DecimalType.createDecimalType(20, 0), "uint64", "UBIGINT"),
+        )
+        for ((trinoType, catalogType, duckType) in unsignedSpecs) {
+            conn.prepareStatement("SELECT TRY_CAST(? AS $duckType)").use { ps ->
+                for (raw in inputs) {
+                    ps.setString(1, raw)
+                    val duckResult = ps.executeQuery().use { rs ->
+                        rs.next()
+                        rs.getString(1)
+                    }
+                    val canonical = DucklakePartitionComputer.tryCanonicalizeUnsigned(catalogType, raw)
+                    assertThat(canonical)
+                        .`as`("DuckDB vs Trino canonical %s mismatch on '%s'", duckType, raw)
+                        .isEqualTo(duckResult)
+                    val parsed = try {
+                        formatTrinoParsed(trinoType, DucklakePartitionValueParser.parseIdentity(trinoType, raw, catalogType))
+                    } catch (_: RuntimeException) {
+                        null
+                    }
+                    assertThat(parsed)
+                        .`as`("DuckDB vs Trino parseIdentity %s mismatch on '%s'", duckType, raw)
+                        .isEqualTo(duckResult)
+                }
+            }
         }
     }
 

@@ -25,9 +25,13 @@ import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.PartialMergedFile
 import dev.brikk.ducklake.trino.plugin.DucklakeRewritePartitionMetadataResolver.CoarsePartitionGroup
 import dev.brikk.ducklake.trino.plugin.DucklakeRewritePartitionMetadataResolver.PartitionGroup
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.authorizedSystemProcedure
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableRewrite
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableUpdateColumns
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.normalizeTableTarget
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireArg
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireDistinctNormalizedColumnNames
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveTable
-import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.systemProcedure
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingCatalogExceptions
 import io.airlift.log.Logger
 import io.airlift.slice.Slices.utf8Slice
@@ -42,6 +46,7 @@ import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ColumnHandle
+import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorPageSource
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.connector.ConnectorSplit
@@ -116,7 +121,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         }
 
     override fun get(): Procedure =
-        systemProcedure(
+        authorizedSystemProcedure(
                 "rewrite_data_files",
                 listOf(
                         Procedure.Argument("SCHEMA_NAME", VARCHAR),
@@ -140,6 +145,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
     @Suppress("unused") // invoked via MethodHandle
     fun rewriteDataFiles(
             session: ConnectorSession,
+            accessControl: ConnectorAccessControl,
             schemaName: String?,
             tableName: String?,
             fileSizeThreshold: String?,
@@ -148,6 +154,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             maxCompactedFiles: Long) {
         val schemaArg = requireArg(schemaName, "schema_name")
         val tableArg = requireArg(tableName, "table_name")
+        val targetRef = normalizeTableTarget(schemaArg, tableArg)
+        checkTableRewrite(accessControl, targetRef)
         val threshold: Long = parseDataSize(fileSizeThreshold, "file_size_threshold", "100MB")
         val targetSize: Long = parseDataSize(targetFileSize, "target_file_size", "512MB")
 
@@ -156,6 +164,17 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             val snapshotId = catalog.currentSnapshotId
             val (schema, table) = resolveTable(catalog, schemaArg, tableArg, snapshotId)
             val tableId = table.tableId
+
+            // Authorize every current top-level column before querying data files, deletes, splits,
+            // or converting column types, while keeping a single column-tree read for planning.
+            val rawAllColumns: List<DucklakeColumn> = catalog.getAllColumnsWithParentage(tableId, snapshotId)
+            val rawTopLevelColumns: List<DucklakeColumn> = rawAllColumns.filter { it.parentColumn == null }
+            requireDistinctNormalizedColumnNames(rawTopLevelColumns, targetRef)
+            checkTableUpdateColumns(
+                    accessControl,
+                    targetRef,
+                    rawTopLevelColumns.mapTo(mutableSetOf()) { it.columnName })
+
             val tableDataPath: String = pathResolver.resolveTableDataPath(schema, table)
 
             // Upstream merge_adjacent refuses partial/back-dated rewrites of sources carrying any
@@ -181,7 +200,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 pathResolver.resolveFilePath(file.path, file.pathIsRelative, tableDataPath)
             }
 
-            val (topLevelColumns, allCatalogColumns) = DucklakeTableColumns.load(catalog, tableId, snapshotId)
+            val (topLevelColumns, allCatalogColumns) = DucklakeTableColumns.fromAllColumns(
+                    rawAllColumns, catalog::chargePlanningText)
             val columnHandles: List<DucklakeColumnHandle> = topLevelColumns.map { col ->
                 DucklakeColumnHandle(
                         col.columnId,

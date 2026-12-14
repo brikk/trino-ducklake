@@ -21,6 +21,7 @@ import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeDeletionPageEntry
 import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
+import dev.brikk.ducklake.catalog.DucklakeInlinedDataTableRegistration
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeSnapshot
@@ -39,6 +40,7 @@ import io.trino.filesystem.memory.MemoryFileSystem
 import io.trino.parquet.writer.ParquetWriter
 import io.trino.parquet.writer.ParquetWriterOptions
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.NodeVersion
 import io.trino.spi.Page
@@ -455,7 +457,7 @@ class TestDucklakeCatalogReadGrouping {
                 FileFormatDataSourceStats(),
                 ParquetReaderConfig())
 
-        procedure.addFiles(session, "main", "t", listOf(filePath), false, false, false, "parquet")
+        procedure.addFiles(session, AllowAllAccessControl(), "main", "t", listOf(filePath), false, false, false, "parquet")
 
         assertThat(harness.getTableColumnsCalls).isZero()
         assertThat(harness.getAllColumnsCalls).isEqualTo(1)
@@ -499,7 +501,7 @@ class TestDucklakeCatalogReadGrouping {
                 providerFactory,
                 NodeVersion("test"))
 
-        procedure.rewriteDataFiles(session, "main", "t", "100MB", "512MB", false, 0L)
+        procedure.rewriteDataFiles(session, AllowAllAccessControl(), "main", "t", "100MB", "512MB", false, 0L)
 
         assertThat(harness.getTableColumnsCalls).isZero()
         // Initial planning reads columns once; worker page sources may also load column tree via DucklakeColumnTreeCache.
@@ -528,7 +530,7 @@ class TestDucklakeCatalogReadGrouping {
                 NodeVersion("test"),
                 config)
 
-        procedure.flushInlinedData(session, "main", "t")
+        procedure.flushInlinedData(session, AllowAllAccessControl(), "main", "t")
 
         assertThat(harness.getTableColumnsCalls).isZero()
         assertThat(harness.getAllColumnsCalls).isEqualTo(1)
@@ -913,7 +915,10 @@ class TestDucklakeCatalogReadGrouping {
 
         val catalog: DucklakeCatalog = Proxy.newProxyInstance(
                 DucklakeCatalog::class.java.classLoader,
-                arrayOf(DucklakeCatalog::class.java, DucklakeVersionHistoryReader::class.java)) { _, method, args ->
+                arrayOf(
+                        DucklakeCatalog::class.java,
+                        DucklakeVersionHistoryReader::class.java,
+                        DucklakeInlineRegistrationSource::class.java)) { _, method, args ->
             when (method.name) {
                 "readSession" -> {
                     if (sessionDepth == 0) {
@@ -1044,6 +1049,15 @@ class TestDucklakeCatalogReadGrouping {
                 "getInlinedDataInfos" -> {
                     recordRead(method.name)
                     inlinedInfos
+                }
+                "listInlinedDataTableRegistrationsPage" -> {
+                    recordRead(method.name)
+                    val after = args[2] as Long?
+                    val limit = args[3] as Int
+                    inlinedInfos
+                            .map { DucklakeInlinedDataTableRegistration(it.tableId, it.tableName, it.schemaVersion) }
+                            .filter { after == null || it.schemaVersion > after }
+                            .take(limit)
                 }
                 "countInlinedRows" -> {
                     recordRead(method.name)

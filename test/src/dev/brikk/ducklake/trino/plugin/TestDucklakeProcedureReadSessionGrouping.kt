@@ -21,6 +21,7 @@ import dev.brikk.ducklake.catalog.DucklakeDeleteFragment
 import dev.brikk.ducklake.catalog.DucklakeFilePartitionValue
 import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
+import dev.brikk.ducklake.catalog.DucklakeInlinedDataTableRegistration
 import dev.brikk.ducklake.catalog.DucklakeInlinedFileDelete
 import dev.brikk.ducklake.catalog.DucklakePartitionField
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
@@ -36,6 +37,7 @@ import io.trino.filesystem.memory.MemoryFileSystem
 import io.trino.parquet.writer.ParquetWriter
 import io.trino.parquet.writer.ParquetWriterOptions
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.NodeVersion
 import io.trino.spi.Page
@@ -111,7 +113,7 @@ class TestDucklakeProcedureReadSessionGrouping {
                 providerFactory,
                 NodeVersion("test"))
 
-        procedure.rewriteDataFiles(session, "main", "t", "100MB", "512MB", false, 0L)
+        procedure.rewriteDataFiles(session, AllowAllAccessControl(), "main", "t", "100MB", "512MB", false, 0L)
 
         assertThat(harness.historicalSpecCalls).isEqualTo(1)
         assertThat(harness.historicalTableColumnCalls).isEqualTo(1)
@@ -165,7 +167,7 @@ class TestDucklakeProcedureReadSessionGrouping {
                 NodeVersion("test"),
                 config)
 
-        procedure.flushInlinedData(session, "main", "t")
+        procedure.flushInlinedData(session, AllowAllAccessControl(), "main", "t")
 
         assertThat(harness.getDataFilesCalls).isEqualTo(1)
         assertThat(harness.getDeletionsBetweenCalls).isEqualTo(1)
@@ -197,7 +199,7 @@ class TestDucklakeProcedureReadSessionGrouping {
                 NodeVersion("test"),
                 config)
 
-        assertThatThrownBy { procedure1.flushInlinedData(session, "main", "t") }
+        assertThatThrownBy { procedure1.flushInlinedData(session, AllowAllAccessControl(), "main", "t") }
                 .isInstanceOf(TrinoException::class.java)
                 .hasMessageContaining("inactive data_file_id 999")
         assertThat(harnessMissingDataFile.outputFilesOpened)
@@ -223,7 +225,7 @@ class TestDucklakeProcedureReadSessionGrouping {
                 NodeVersion("test"),
                 config)
 
-        assertThatThrownBy { procedure2.flushInlinedData(session, "main", "t") }
+        assertThatThrownBy { procedure2.flushInlinedData(session, AllowAllAccessControl(), "main", "t") }
                 .isInstanceOf(IllegalStateException::class.java)
                 .hasMessageContaining("simulated catalog failure")
         assertThat(harnessQueryFailure.outputFilesOpened)
@@ -340,7 +342,7 @@ class TestDucklakeProcedureReadSessionGrouping {
 
         val catalog: DucklakeCatalog = Proxy.newProxyInstance(
                 DucklakeCatalog::class.java.classLoader,
-                arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
+                arrayOf(DucklakeCatalog::class.java, DucklakeInlineRegistrationSource::class.java)) { _, method, args ->
             when (method.name) {
                 "readSession" -> {
                     if (sessionDepth == 0 && !sawFileIo) {
@@ -422,6 +424,15 @@ class TestDucklakeProcedureReadSessionGrouping {
                 "getInlinedDataInfos" -> {
                     recordRead(method.name)
                     inlinedInfos
+                }
+                "listInlinedDataTableRegistrationsPage" -> {
+                    recordRead(method.name)
+                    val after = args[2] as Long?
+                    val limit = args[3] as Int
+                    inlinedInfos
+                            .map { DucklakeInlinedDataTableRegistration(it.tableId, it.tableName, it.schemaVersion) }
+                            .filter { after == null || it.schemaVersion > after }
+                            .take(limit)
                 }
                 "countInlinedRows" -> {
                     recordRead(method.name)

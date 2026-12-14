@@ -26,6 +26,7 @@ import io.trino.parquet.writer.ParquetSchemaConverter
 import io.trino.parquet.writer.ParquetWriter
 import io.trino.parquet.writer.ParquetWriterOptions
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.NodeVersion
 import io.trino.spi.Page
@@ -567,14 +568,14 @@ class TestDucklakeColumnTreeCache {
                 .isEmpty()
 
         // No-op invocation (< 2 candidate files) should not allocate a PageSourceProvider either.
-        procedure.rewriteDataFiles(SESSION, "main", "t", "100MB", "512MB", false, 0L)
+        procedure.rewriteDataFiles(SESSION, AllowAllAccessControl(), "main", "t", "100MB", "512MB", false, 0L)
         assertThat(createdProviders).isEmpty()
         assertThat(commits.get()).isZero()
 
         // First real rewrite invocation: creates one provider and reuses its cache across both splits.
         activeFiles.set(listOf(file1, file2))
         columnTreeLoads.set(0)
-        procedure.rewriteDataFiles(SESSION, "main", "t", "100MB", "512MB", false, 0L)
+        procedure.rewriteDataFiles(SESSION, AllowAllAccessControl(), "main", "t", "100MB", "512MB", false, 0L)
         assertThat(commits.get()).isEqualTo(1)
         assertThat(createdProviders).hasSize(1)
         // 1 direct procedure lookup at snapshot 2 + 1 cached lookup for snapshot 2 + 1 cached lookup for era 1
@@ -583,7 +584,7 @@ class TestDucklakeColumnTreeCache {
 
         // Second rewrite invocation on the same singleton procedure allocates a fresh provider.
         columnTreeLoads.set(0)
-        procedure.rewriteDataFiles(SESSION, "main", "t", "100MB", "512MB", false, 0L)
+        procedure.rewriteDataFiles(SESSION, AllowAllAccessControl(), "main", "t", "100MB", "512MB", false, 0L)
         assertThat(commits.get()).isEqualTo(2)
         assertThat(createdProviders).hasSize(2)
         assertThat(createdProviders[0]).isNotSameAs(createdProviders[1])

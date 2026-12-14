@@ -14,23 +14,31 @@
 package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeException
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeTable
 import io.airlift.units.Duration
 import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.SCHEMA_NOT_FOUND
 import io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSession
+import io.trino.spi.connector.SchemaTableName
 import io.trino.spi.procedure.Procedure
+import io.trino.spi.security.AccessDeniedException
 import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
+import java.util.Locale
+import java.util.Optional
 
-/** Argument parsing, catalog lookups and registration shared by the `system.*` procedures. */
+/** Argument parsing, table-scoped authorization, catalog lookups and registration shared by `system.*` procedures. */
 internal object DucklakeProcedureSupport {
     const val DEFAULT_RETENTION: String = "7d"
+    const val SYSTEM_SCHEMA: String = "system"
 
     private val REQUIRE_WRITABLE_SESSION: MethodHandle = MethodHandles.lookup().findStatic(
             DucklakeProcedureSupport::class.java,
@@ -45,7 +53,11 @@ internal object DucklakeProcedureSupport {
             "translateCatalogException",
             MethodType.methodType(Void.TYPE, DucklakeException::class.java))
 
-    /** A `system.<name>` procedure bound to the public method [methodName] of [target]. */
+    /**
+     * A `system.<name>` procedure bound to the public method [methodName] of [target] taking
+     * `(ConnectorSession, *parameterTypes)`. Catalog-wide and orphan maintenance procedures remain
+     * on this registration until the catalog-wide maintenance authorization policy is decided.
+     */
     fun systemProcedure(
             name: String,
             arguments: List<Procedure.Argument>,
@@ -59,24 +71,67 @@ internal object DucklakeProcedureSupport {
                 handle.bindTo(target),
                 DucklakeException::class.java,
                 TRANSLATE_CATALOG_EXCEPTION)
-        return Procedure("system", name, arguments, translated, true)
+        return Procedure(SYSTEM_SCHEMA, name, arguments, translated, true)
+    }
+
+    /**
+     * A `system.<name>` procedure bound to the public method [methodName] of [target] taking
+     * `(ConnectorSession, ConnectorAccessControl, *parameterTypes)`.
+     *
+     * Trino's `CallTask` injects `ConnectorSession` and `InjectedConnectorAccessControl` (bound to
+     * the procedure's catalog) by type regardless of parameter position, but checks primitive
+     * nullability using the raw SQL argument index against `MethodType.parameterType(i)`. Placing
+     * the injected parameters at the end of the exposed [MethodHandle] keeps `parameterType(i)`
+     * aligned 1:1 with `arguments[i]`.
+     */
+    fun authorizedSystemProcedure(
+            name: String,
+            arguments: List<Procedure.Argument>,
+            target: Any,
+            methodName: String,
+            vararg parameterTypes: Class<*>,
+    ): Procedure {
+        val targetType = MethodType.methodType(
+                Void.TYPE,
+                listOf(ConnectorSession::class.java, ConnectorAccessControl::class.java, *parameterTypes))
+        val bound: MethodHandle = MethodHandles.publicLookup()
+                .findVirtual(target.javaClass, methodName, targetType)
+                .bindTo(target)
+        val translated: MethodHandle = MethodHandles.catchException(
+                bound,
+                DucklakeException::class.java,
+                TRANSLATE_CATALOG_EXCEPTION)
+        val argCount = parameterTypes.size
+        val exposedType = MethodType.methodType(
+                Void.TYPE,
+                listOf(*parameterTypes, ConnectorSession::class.java, ConnectorAccessControl::class.java))
+        val reorder = IntArray(argCount + 2) { index ->
+            when (index) {
+                0 -> argCount
+                1 -> argCount + 1
+                else -> index - 2
+            }
+        }
+        val handle = MethodHandles.permuteArguments(translated, exposedType, *reorder)
+        return Procedure(SYSTEM_SCHEMA, name, arguments, handle, true)
     }
 
     /**
      * Wraps [procedure] so every invocation enforces [DucklakeSnapshotResolver.requireWritable] on
-     * its leading [ConnectorSession] argument before entering the procedure body.
+     * its [ConnectorSession] parameter before entering the procedure body.
      */
     fun guardWritable(procedure: Procedure, snapshotResolver: DucklakeSnapshotResolver): Procedure {
         val handle = procedure.methodHandle
-        require(handle.type().parameterCount() > 0 && handle.type().parameterType(0) == ConnectorSession::class.java) {
-            "Expected leading ConnectorSession parameter on procedure ${procedure.schema}.${procedure.name}"
+        val sessionIndex = handle.type().parameterList().indexOf(ConnectorSession::class.java)
+        require(sessionIndex >= 0) {
+            "Expected ConnectorSession parameter on procedure ${procedure.schema}.${procedure.name}"
         }
         val guard = REQUIRE_WRITABLE_SESSION.bindTo(snapshotResolver)
         return Procedure(
                 procedure.schema,
                 procedure.name,
                 procedure.arguments,
-                MethodHandles.filterArguments(handle, 0, guard),
+                MethodHandles.filterArguments(handle, sessionIndex, guard),
                 procedure.requiresNamedArguments())
     }
 
@@ -110,6 +165,93 @@ internal object DucklakeProcedureSupport {
         }
     }
 
+    /** Canonical Trino identifier casing (`Locale.ENGLISH` lowercase). */
+    fun normalizeIdentifier(name: String): String = name.lowercase(Locale.ENGLISH)
+
+    /** Canonical Trino [SchemaTableName] (`Locale.ENGLISH` lowercase schema and table names). */
+    fun normalizeTableTarget(schemaName: String, tableName: String): SchemaTableName =
+        SchemaTableName(schemaName, tableName)
+
+    /**
+     * Target-table INSERT check via Trino's injected [ConnectorAccessControl] (bound to the
+     * procedure's catalog and requiring a `null` `ConnectorSecurityContext`).
+     */
+    fun checkTableInsert(accessControl: ConnectorAccessControl, target: SchemaTableName) {
+        accessControl.checkCanInsertIntoTable(null, target, Optional.empty())
+    }
+
+    /**
+     * Target-table maintenance-write check (INSERT + table-level UPDATE) run before catalog
+     * metadata, data reads, or filesystem work for table-scoped rewrite/flush procedures.
+     */
+    fun checkTableRewrite(accessControl: ConnectorAccessControl, target: SchemaTableName) {
+        accessControl.checkCanInsertIntoTable(null, target, Optional.empty())
+        accessControl.checkCanUpdateTableColumns(null, target, Optional.empty(), emptySet())
+    }
+
+    /**
+     * Column-level UPDATE check once target table columns are resolved. Canonicalizes column
+     * names with [Locale.ENGLISH] lowercase to match Trino's SQL UPDATE column targets.
+     */
+    fun checkTableUpdateColumns(
+            accessControl: ConnectorAccessControl,
+            target: SchemaTableName,
+            columnNames: Set<String>,
+    ) {
+        val canonicalColumns = columnNames.mapTo(mutableSetOf()) { normalizeIdentifier(it) }
+        accessControl.checkCanUpdateTableColumns(null, target, Optional.empty(), canonicalColumns)
+    }
+
+    fun canRewriteTable(accessControl: ConnectorAccessControl, target: SchemaTableName): Boolean =
+        try {
+            checkTableRewrite(accessControl, target)
+            true
+        }
+        catch (_: AccessDeniedException) {
+            false
+        }
+
+    fun canUpdateTableColumns(
+            accessControl: ConnectorAccessControl,
+            target: SchemaTableName,
+            columnNames: Set<String>,
+    ): Boolean =
+        try {
+            checkTableUpdateColumns(accessControl, target, columnNames)
+            true
+        }
+        catch (_: AccessDeniedException) {
+            false
+        }
+
+    /**
+     * Returns the first pair of distinct physical column names that fold to the same Trino
+     * `Locale.ENGLISH` lowercase identifier, or `null` if all normalized names are distinct.
+     */
+    fun findNormalizedColumnNameCollision(topLevelColumns: Collection<DucklakeColumn>): Triple<String, String, String>? {
+        val seenByNormalized = HashMap<String, String>(topLevelColumns.size)
+        for (column in topLevelColumns) {
+            val normalized = normalizeIdentifier(column.columnName)
+            val previous = seenByNormalized.putIfAbsent(normalized, column.columnName)
+            if (previous != null) {
+                return Triple(previous, column.columnName, normalized)
+            }
+        }
+        return null
+    }
+
+    fun requireDistinctNormalizedColumnNames(
+            topLevelColumns: Collection<DucklakeColumn>,
+            target: SchemaTableName,
+    ) {
+        val collision = findNormalizedColumnNameCollision(topLevelColumns) ?: return
+        val (first, second, normalized) = collision
+        throw TrinoException(
+                NOT_SUPPORTED,
+                "Cannot safely authorize table '${target.schemaName}.${target.tableName}': " +
+                        "physical columns '$first' and '$second' normalize to the same Trino column name '$normalized'")
+    }
+
     /**
      * Parses `retention_threshold` (blank means [DEFAULT_RETENTION]) and rejects values below
      * [minimum], naming [floorProperty] and why the floor exists ([refusal]).
@@ -129,10 +271,90 @@ internal object DucklakeProcedureSupport {
         return retention
     }
 
+    /**
+     * Verifies that Trino's `Locale.ENGLISH` normalized schema name resolves in [catalog] at
+     * [snapshotId] to the exact same `schema_id` as [schema]. Guards against Unicode case-folding
+     * collisions where DuckLake stores distinct schemas (e.g. `s_ä` and `s_Ä`) that fold to one
+     * Trino authorization target.
+     */
+    fun matchesAuthorizedSchemaIdentity(
+            catalog: DucklakeCatalog,
+            schema: DucklakeSchema,
+            snapshotId: Long,
+    ): Boolean {
+        val authorizedSchemaName = normalizeIdentifier(schema.schemaName)
+        if (authorizedSchemaName == schema.schemaName) {
+            return true
+        }
+        val authorizedSchema = catalog.getSchema(authorizedSchemaName, snapshotId) ?: return false
+        return authorizedSchema.schemaId == schema.schemaId
+    }
+
+    fun requireAuthorizedSchemaIdentity(
+            catalog: DucklakeCatalog,
+            requestedSchemaName: String,
+            schema: DucklakeSchema,
+            snapshotId: Long,
+    ) {
+        val normalizedRequested = normalizeIdentifier(requestedSchemaName)
+        val normalizedStored = normalizeIdentifier(schema.schemaName)
+        if (normalizedRequested != normalizedStored || !matchesAuthorizedSchemaIdentity(catalog, schema, snapshotId)) {
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    "Cannot safely authorize schema '${schema.schemaName}': Trino normalized name " +
+                            "'$normalizedRequested' does not resolve to the same catalog schema")
+        }
+    }
+
+    /**
+     * Verifies that Trino's `Locale.ENGLISH` normalized [SchemaTableName] resolves in [catalog] at
+     * [snapshotId] to the exact same `(schema_id, table_id)` as [schema] and [table]. Guards
+     * against Unicode case-folding collisions where DuckLake stores distinct tables (e.g. `ä` and
+     * `Ä`) that fold to one Trino authorization target.
+     */
+    fun matchesAuthorizedTableIdentity(
+            catalog: DucklakeCatalog,
+            schema: DucklakeSchema,
+            table: DucklakeTable,
+            snapshotId: Long,
+    ): Boolean {
+        val authorized = normalizeTableTarget(schema.schemaName, table.tableName)
+        if (authorized.schemaName == schema.schemaName && authorized.tableName == table.tableName) {
+            return true
+        }
+        val authorizedSchema = catalog.getSchema(authorized.schemaName, snapshotId) ?: return false
+        if (authorizedSchema.schemaId != schema.schemaId) {
+            return false
+        }
+        val authorizedTable = catalog.getTable(authorized.schemaName, authorized.tableName, snapshotId) ?: return false
+        return authorizedTable.tableId == table.tableId
+    }
+
+    fun requireAuthorizedTableIdentity(
+            catalog: DucklakeCatalog,
+            requestedSchemaName: String,
+            requestedTableName: String,
+            schema: DucklakeSchema,
+            table: DucklakeTable,
+            snapshotId: Long,
+    ) {
+        val requested = normalizeTableTarget(requestedSchemaName, requestedTableName)
+        val resolved = normalizeTableTarget(schema.schemaName, table.tableName)
+        if (requested != resolved || !matchesAuthorizedTableIdentity(catalog, schema, table, snapshotId)) {
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    "Cannot safely authorize table '${schema.schemaName}.${table.tableName}': " +
+                            "Trino normalized name '${requested.schemaName}.${requested.tableName}' " +
+                            "does not resolve to the same catalog table")
+        }
+    }
+
     fun resolveSchema(catalog: DucklakeCatalog, schemaName: String, snapshotId: Long): DucklakeSchema =
         translatingCatalogExceptions {
-            catalog.getSchema(schemaName, snapshotId)
+            val schema = catalog.getSchema(schemaName, snapshotId)
                     ?: throw TrinoException(SCHEMA_NOT_FOUND, "Schema not found: $schemaName")
+            requireAuthorizedSchemaIdentity(catalog, schemaName, schema, snapshotId)
+            schema
         }
 
     fun resolveTable(
@@ -143,8 +365,10 @@ internal object DucklakeProcedureSupport {
     ): Pair<DucklakeSchema, DucklakeTable> {
         val schema = resolveSchema(catalog, schemaName, snapshotId)
         val table = translatingCatalogExceptions {
-            catalog.getTable(schemaName, tableName, snapshotId)
+            val resolved = catalog.getTable(schemaName, tableName, snapshotId)
                     ?: throw TrinoException(TABLE_NOT_FOUND, "Table not found: $schemaName.$tableName")
+            requireAuthorizedTableIdentity(catalog, schemaName, tableName, schema, resolved, snapshotId)
+            resolved
         }
         return schema to table
     }

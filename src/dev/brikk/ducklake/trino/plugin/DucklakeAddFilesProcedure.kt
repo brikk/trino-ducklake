@@ -20,9 +20,11 @@ import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeFileColumnStats
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakePartitionTransform
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.authorizedSystemProcedure
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableInsert
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.normalizeTableTarget
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireArg
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveTable
-import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.systemProcedure
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingCatalogExceptions
 import io.airlift.slice.Slices.utf8Slice
 import io.trino.filesystem.Location
@@ -41,6 +43,7 @@ import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.procedure.Procedure
 import io.trino.spi.type.ArrayType
@@ -83,7 +86,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
     internal var newMemoryContext: () -> AggregatedMemoryContext = ::newSimpleAggregatedMemoryContext
 
     override fun get(): Procedure =
-        systemProcedure(
+        authorizedSystemProcedure(
                 "add_files",
                 listOf(
                         Procedure.Argument("SCHEMA_NAME", VARCHAR),
@@ -106,6 +109,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
     @Suppress("unused") // invoked via MethodHandle
     fun addFiles(
             session: ConnectorSession,
+            accessControl: ConnectorAccessControl,
             schemaName: String?,
             tableName: String?,
             fileList: List<*>?,
@@ -116,11 +120,14 @@ class DucklakeAddFilesProcedure @Inject constructor(
     ) {
         val schemaArg = requireArg(schemaName, "schema_name")
         val tableArg = requireArg(tableName, "table_name")
+        val targetRef = normalizeTableTarget(schemaArg, tableArg)
+        checkTableInsert(accessControl, targetRef)
         val filePaths = extractStringArray(requireFiles(fileList, fileFormat))
         val target = catalog.queryReadSession(session.queryId) {
             DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
             val snapshotId = catalog.currentSnapshotId
-            val tableId = resolveTable(catalog, schemaArg, tableArg, snapshotId).second.tableId
+            val (schema, table) = resolveTable(catalog, schemaArg, tableArg, snapshotId)
+            val tableId = table.tableId
 
             // Single column-tree read: topLevel has composite types resolved ("struct<...>") for
             // callers expecting resolved signatures, while all keeps the unmodified parent/child
@@ -130,7 +137,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
             val partitionSpecs: List<DucklakePartitionSpec> = catalog.getPartitionSpecs(tableId, snapshotId)
             val activePartitionSpec: Optional<DucklakePartitionSpec> = activePartitionSpecOf(partitionSpecs)
 
-            activePartitionSpec.ifPresent { spec -> requireIdentityTransforms(spec, schemaArg, tableArg) }
+            activePartitionSpec.ifPresent { spec -> requireIdentityTransforms(spec, schema.schemaName, table.tableName) }
             AddFilesTarget(tableId, columns.all, columns.topLevel, activePartitionSpec)
         }
 

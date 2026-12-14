@@ -25,6 +25,7 @@ import dev.brikk.ducklake.catalog.DucklakeException
 import dev.brikk.ducklake.catalog.DucklakeExpiryCleanupIncompleteException
 import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
+import dev.brikk.ducklake.catalog.DucklakeInlinedDataTableRegistration
 import dev.brikk.ducklake.catalog.DucklakeInvalidOperationException
 import dev.brikk.ducklake.catalog.DucklakePostCommitException
 import dev.brikk.ducklake.catalog.DucklakeSchema
@@ -41,6 +42,7 @@ import io.trino.parquet.writer.ParquetSchemaConverter
 import io.trino.parquet.writer.ParquetWriter
 import io.trino.parquet.writer.ParquetWriterOptions
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.NodeVersion
 import io.trino.spi.Page
@@ -91,13 +93,13 @@ class TestDucklakeProcedureResourceAndErrorHandling {
         }
 
         // 1. Success path closes AggregatedMemoryContext.
-        procedure.addFiles(SESSION, "main", "t", listOf(validPath), false, false, false, "parquet")
+        procedure.addFiles(SESSION, AllowAllAccessControl(), "main", "t", listOf(validPath), false, false, false, "parquet")
         assertThat(opened.get()).isEqualTo(1)
         assertThat(closed.get()).isEqualTo(1)
 
         // 2. Schema-mapping TrinoException closes AggregatedMemoryContext.
         assertThatThrownBy {
-            procedure.addFiles(SESSION, "main", "t", listOf(mismatchPath), false, false, false, "parquet")
+            procedure.addFiles(SESSION, AllowAllAccessControl(), "main", "t", listOf(mismatchPath), false, false, false, "parquet")
         }.isInstanceOfSatisfying(TrinoException::class.java) {
             assertThat(it.errorCode).isEqualTo(INVALID_PROCEDURE_ARGUMENT.toErrorCode())
         }
@@ -107,7 +109,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
         // 3. Footer read IOException closes AggregatedMemoryContext.
         fs.readFailure = IOException("storage read failed")
         assertThatThrownBy {
-            procedure.addFiles(SESSION, "main", "t", listOf(validPath), false, false, false, "parquet")
+            procedure.addFiles(SESSION, AllowAllAccessControl(), "main", "t", listOf(validPath), false, false, false, "parquet")
         }.isInstanceOfSatisfying(TrinoException::class.java) {
             assertThat(it.errorCode).isEqualTo(INVALID_PROCEDURE_ARGUMENT.toErrorCode())
             assertThat(it.cause).isInstanceOf(IOException::class.java)
@@ -120,7 +122,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
         val closeBoom = IllegalStateException("input close boom")
         fs.inputCloseFailure = closeBoom
         assertThatThrownBy {
-            procedure.addFiles(SESSION, "main", "t", listOf(validPath), false, false, false, "parquet")
+            procedure.addFiles(SESSION, AllowAllAccessControl(), "main", "t", listOf(validPath), false, false, false, "parquet")
         }.isSameAs(closeBoom)
         assertThat(opened.get()).isEqualTo(4)
         assertThat(closed.get()).isEqualTo(4)
@@ -145,7 +147,8 @@ class TestDucklakeProcedureResourceAndErrorHandling {
                 parquetWriterFactory = { _, _, _ -> throw ctorFailure }
             }
 
-            assertThatThrownBy { procedure.flushInlinedData(SESSION, "main", "t") }.isSameAs(ctorFailure)
+            assertThatThrownBy { procedure.flushInlinedData(SESSION, AllowAllAccessControl(), "main", "t") }
+                    .isSameAs(ctorFailure)
             assertThat(fs.openedOutputs).hasSize(1)
             assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
             assertThat(fs.deleted).containsAll(fs.openedOutputs)
@@ -209,7 +212,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
                 }
 
             assertThatThrownBy {
-                procedure.rewriteDataFiles(SESSION, "main", "t", "100MB", "512MB", false, 0L)
+                procedure.rewriteDataFiles(SESSION, AllowAllAccessControl(), "main", "t", "100MB", "512MB", false, 0L)
             }.isSameAs(ctorFailure)
             assertThat(fs.openedOutputs).hasSize(1)
             assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
@@ -253,7 +256,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
         }
 
         assertThatThrownBy {
-            procedure.rewriteDataFiles(SESSION, "main", "t", "100MB", "512MB", false, 0L)
+            procedure.rewriteDataFiles(SESSION, AllowAllAccessControl(), "main", "t", "100MB", "512MB", false, 0L)
         }.isSameAs(originalFailure)
         assertThat(fs.openedOutputs).hasSize(1)
         assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
@@ -398,6 +401,8 @@ class TestDucklakeProcedureResourceAndErrorHandling {
                 "getSchema" -> schema
                 "getTable" -> table
                 "getInlinedDataInfos" -> listOf(DucklakeInlinedDataInfo(10L, "ducklake_inlined_data_10_1", 1L, true))
+                "listInlinedDataTableRegistrationsPage" -> listOf(
+                        DucklakeInlinedDataTableRegistration(10L, "ducklake_inlined_data_10_1", 1L))
                 "countInlinedRows" -> changes.size.toLong()
                 "resolveSchemaVersionSnapshot" -> 1L
                 "getTableColumns" -> listOf(idColumn)
@@ -492,7 +497,9 @@ class TestDucklakeProcedureResourceAndErrorHandling {
     }
 
     private fun proxyCatalog(handler: (String, Array<out Any?>?) -> Any?): DucklakeCatalog =
-        Proxy.newProxyInstance(DucklakeCatalog::class.java.classLoader, arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
+        Proxy.newProxyInstance(
+                DucklakeCatalog::class.java.classLoader,
+                arrayOf(DucklakeCatalog::class.java, DucklakeInlineRegistrationSource::class.java)) { _, method, args ->
             if (method.name == "readSession") {
                 return@newProxyInstance (args!![0] as java.util.function.Supplier<*>).get()
             }

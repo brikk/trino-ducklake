@@ -15,6 +15,7 @@ package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.NodeVersion
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
@@ -421,7 +422,9 @@ class TestDucklakeFlushInlinedData : AbstractDucklakeCrossEngineTest() {
                 val procedure = DucklakeFlushInlinedDataProcedure(catalog, noStorage,
                         DucklakeTypeConverter(TESTING_TYPE_MANAGER), DucklakePathResolver(catalog, config),
                         ParquetReaderConfig(), FileFormatDataSourceStats(), NodeVersion("test"), config)
-                assertTrinoExceptionThrownBy { procedure.flushInlinedData(SESSION, "test_schema", bare) }
+                assertTrinoExceptionThrownBy {
+                    procedure.flushInlinedData(SESSION, AllowAllAccessControl(), "test_schema", bare)
+                }
                         .hasErrorCode(GENERIC_USER_ERROR)
                         .hasMessageContaining("3 live inlined rows")
             }

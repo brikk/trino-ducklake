@@ -18,19 +18,30 @@ import dev.brikk.ducklake.trino.plugin.DucklakeReadSupport.toLocation
 import com.google.inject.Inject
 import com.google.inject.Provider
 import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.catalog.DucklakeCleanupLimits
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeDeleteFragment
 import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
-import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
+import dev.brikk.ducklake.catalog.DucklakeInlinedDataTableRegistration
 import dev.brikk.ducklake.catalog.DucklakeInlinedFileDelete
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeTable
 import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.FlushedInlinedFile
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.authorizedSystemProcedure
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.canRewriteTable
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.canUpdateTableColumns
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableRewrite
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableUpdateColumns
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.findNormalizedColumnNameCollision
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.matchesAuthorizedSchemaIdentity
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.matchesAuthorizedTableIdentity
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.normalizeIdentifier
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.normalizeTableTarget
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireDistinctNormalizedColumnNames
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireSchemaForTable
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveSchema
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveTable
-import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.systemProcedure
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingCatalogExceptions
 import io.airlift.log.Logger
 import io.trino.filesystem.Location
@@ -45,7 +56,9 @@ import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSession
+import io.trino.spi.connector.SchemaTableName
 import io.trino.spi.procedure.Procedure
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.Type
@@ -83,6 +96,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         config: DucklakeConfig,
 ) : Provider<Procedure> {
     private val maxLiveRows: Long = config.getReadMaxRows()
+    private val registrationPageSize: Int = config.getCleanupBatchSize().coerceIn(1, DucklakeCleanupLimits.MAX_BATCH_SIZE)
     private val trinoVersion: String = nodeVersion.toString()
     private val writerOptions: ParquetWriterOptions = ParquetWriterOptions.builder().build()
     private val parquetReaderOptions: ParquetReaderOptions = parquetReaderConfig.toParquetReaderOptions()
@@ -100,7 +114,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         }
 
     override fun get(): Procedure =
-        systemProcedure(
+        authorizedSystemProcedure(
                 "flush_inlined_data",
                 listOf(
                         // Optional: both → one table; schema only → the schema; neither → every
@@ -113,9 +127,19 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                 String::class.java)
 
     @Suppress("unused") // invoked via MethodHandle
-    fun flushInlinedData(session: ConnectorSession, schemaName: String?, tableName: String?) {
+    fun flushInlinedData(
+            session: ConnectorSession,
+            accessControl: ConnectorAccessControl,
+            schemaName: String?,
+            tableName: String?,
+    ) {
         requireSchemaForTable(schemaName, tableName)
         val explicitSingle = !schemaName.isNullOrEmpty() && !tableName.isNullOrEmpty()
+        when {
+            explicitSingle -> checkTableRewrite(accessControl, normalizeTableTarget(schemaName, tableName))
+            !schemaName.isNullOrEmpty() -> accessControl.checkCanShowTables(null, normalizeIdentifier(schemaName))
+            else -> accessControl.checkCanShowSchemas(null)
+        }
         val (snapshotId, targets) = catalog.queryReadSession(session.queryId) {
             DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
             val resolvedSnapshot = catalog.currentSnapshotId
@@ -123,10 +147,17 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                 explicitSingle -> listOf(resolveTable(catalog, schemaName, tableName, resolvedSnapshot))
                 !schemaName.isNullOrEmpty() -> {
                     val schema = resolveSchema(catalog, schemaName, resolvedSnapshot)
-                    catalog.listTables(schema.schemaId, resolvedSnapshot).map { schema to it }
+                    authorizedTablesInSchema(accessControl, schema, resolvedSnapshot)
                 }
-                else -> catalog.listSchemas(resolvedSnapshot).flatMap { schema ->
-                    catalog.listTables(schema.schemaId, resolvedSnapshot).map { schema to it }
+                else -> {
+                    val allSchemas = catalog.listSchemas(resolvedSnapshot)
+                    val visibleSchemas = accessControl.filterSchemas(
+                            null,
+                            allSchemas.mapTo(mutableSetOf()) { normalizeIdentifier(it.schemaName) })
+                    allSchemas
+                            .filter { normalizeIdentifier(it.schemaName) in visibleSchemas }
+                            .filter { matchesAuthorizedSchemaIdentity(catalog, it, resolvedSnapshot) }
+                            .flatMap { schema -> authorizedTablesInSchema(accessControl, schema, resolvedSnapshot) }
                 }
             }
             resolvedSnapshot to resolvedTargets
@@ -134,13 +165,29 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
 
         var flushed = 0
         for ((schema, table) in targets) {
-            if (flushOneTable(session, schema, table, snapshotId, failOnPartitioned = explicitSingle)) {
+            if (flushOneTable(session, accessControl, schema, table, snapshotId, failOnPartitioned = explicitSingle)) {
                 flushed++
             }
         }
         if (!explicitSingle) {
             log.info("flush_inlined_data: flushed %d table(s) with inlined rows", flushed)
         }
+    }
+
+    private fun authorizedTablesInSchema(
+            accessControl: ConnectorAccessControl,
+            schema: DucklakeSchema,
+            snapshotId: Long,
+    ): List<Pair<DucklakeSchema, DucklakeTable>> {
+        val tables = catalog.listTables(schema.schemaId, snapshotId)
+        val visible = accessControl.filterTables(
+                null,
+                tables.mapTo(mutableSetOf()) { normalizeTableTarget(schema.schemaName, it.tableName) })
+        return tables
+                .filter { normalizeTableTarget(schema.schemaName, it.tableName) in visible }
+                .filter { matchesAuthorizedTableIdentity(catalog, schema, it, snapshotId) }
+                .filter { canRewriteTable(accessControl, normalizeTableTarget(schema.schemaName, it.tableName)) }
+                .map { schema to it }
     }
 
     private data class LoadedTableFlush(
@@ -167,16 +214,43 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
      */
     private fun flushOneTable(
             session: ConnectorSession,
+            accessControl: ConnectorAccessControl,
             schema: DucklakeSchema,
             table: DucklakeTable,
             snapshotId: Long,
             failOnPartitioned: Boolean,
     ): Boolean {
         val tableId = table.tableId
+        val targetRef = normalizeTableTarget(schema.schemaName, table.tableName)
         val loaded = catalog.queryReadSession(session.queryId) {
-            val infos = catalog.getInlinedDataInfos(tableId, snapshotId)
-            checkLiveRowBudget(schema, table, infos, snapshotId)
-            val versions = infos.mapNotNull { loadVersionRows(tableId, snapshotId, it) }
+            // Authorize current and registered historical top-level column names purely from catalog
+            // metadata (ducklake_column + bounded ducklake_inlined_data_tables registry pages) BEFORE
+            // any physical ducklake_inlined_data_* SQL probe, Trino type conversion, or row count/load.
+            val allColumnsBySnapshot = HashMap<Long, List<DucklakeColumn>>()
+            val currentAllColumns = catalog.getAllColumnsWithParentage(tableId, snapshotId)
+            allColumnsBySnapshot[snapshotId] = currentAllColumns
+            val currentTopLevel = currentAllColumns.filter { it.parentColumn == null }
+            if (!validateColumnNames(currentTopLevel, targetRef, failOnDenied = failOnPartitioned)) {
+                return@queryReadSession null
+            }
+            val currentColumnNames = currentTopLevel.mapTo(mutableSetOf()) { normalizeIdentifier(it.columnName) }
+            if (!authorizeColumnUpdate(accessControl, targetRef, currentColumnNames, failOnDenied = failOnPartitioned)) {
+                return@queryReadSession null
+            }
+
+            val versionMetadata = loadAuthorizedVersionMetadata(
+                    accessControl,
+                    schema,
+                    table,
+                    targetRef,
+                    snapshotId,
+                    currentColumnNames,
+                    allColumnsBySnapshot,
+                    failOnDenied = failOnPartitioned)
+                    ?: return@queryReadSession null
+
+            checkLiveRowBudget(schema, table, versionMetadata, snapshotId)
+            val versions = versionMetadata.mapNotNull { loadVersionRows(tableId, snapshotId, it) }
             val inlinedFileDeletes = catalog.getInlinedFileDeletesBetween(tableId, 0L, snapshotId)
             if (versions.isEmpty() && inlinedFileDeletes.isEmpty()) {
                 return@queryReadSession null
@@ -209,6 +283,89 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
     }
 
     /**
+     * Pages through `ducklake_inlined_data_tables` registrations for [table] (keyed by invariant
+     * `table_id`, covering pre-rename and expired schema versions) without probing physical inline
+     * data tables or converting column types, authorizing every newly seen historical column name
+     * before returning. Returns `null` when a bulk sweep skips an unauthorized or ambiguous table.
+     */
+    @Suppress("LongParameterList")
+    private fun loadAuthorizedVersionMetadata(
+            accessControl: ConnectorAccessControl,
+            schema: DucklakeSchema,
+            table: DucklakeTable,
+            targetRef: SchemaTableName,
+            snapshotId: Long,
+            currentColumnNames: Set<String>,
+            allColumnsBySnapshot: MutableMap<Long, List<DucklakeColumn>>,
+            failOnDenied: Boolean,
+    ): List<VersionMetadata>? {
+        val tableId = table.tableId
+        val versionMetadata = mutableListOf<VersionMetadata>()
+        val authorizedColumns = LinkedHashSet(currentColumnNames)
+        var afterSchemaVersion: Long? = null
+        while (true) {
+            val remaining = MAX_INLINE_SCHEMA_VERSIONS - versionMetadata.size
+            val limit = minOf(registrationPageSize, remaining + 1)
+            val page = catalog.listInlinedDataTableRegistrationsPage(tableId, snapshotId, afterSchemaVersion, limit)
+            if (page.size > remaining) {
+                throw TrinoException(
+                        GENERIC_USER_ERROR,
+                        "flush_inlined_data: ${schema.schemaName}.${table.tableName} has more than " +
+                                "$MAX_INLINE_SCHEMA_VERSIONS registered inline schema versions; nothing was written")
+            }
+            for (registration in page) {
+                val metadata = loadVersionMetadata(tableId, snapshotId, registration, allColumnsBySnapshot)
+                if (!validateColumnNames(metadata.rawTopLevelColumns, targetRef, failOnDenied)) {
+                    return null
+                }
+                val newColumns = metadata.rawTopLevelColumns
+                        .map { normalizeIdentifier(it.columnName) }
+                        .filter { it !in authorizedColumns }
+                if (newColumns.isNotEmpty()) {
+                    val allColumns = authorizedColumns + newColumns
+                    if (!authorizeColumnUpdate(accessControl, targetRef, allColumns, failOnDenied)) {
+                        return null
+                    }
+                    authorizedColumns.addAll(newColumns)
+                }
+                versionMetadata += metadata
+            }
+            if (page.size < limit) {
+                return versionMetadata
+            }
+            afterSchemaVersion = page.last().schemaVersion
+        }
+    }
+
+    private fun validateColumnNames(
+            topLevelColumns: List<DucklakeColumn>,
+            targetRef: SchemaTableName,
+            failOnDenied: Boolean,
+    ): Boolean {
+        if (failOnDenied) {
+            requireDistinctNormalizedColumnNames(topLevelColumns, targetRef)
+            return true
+        }
+        return findNormalizedColumnNameCollision(topLevelColumns) == null
+    }
+
+    private fun authorizeColumnUpdate(
+            accessControl: ConnectorAccessControl,
+            targetRef: SchemaTableName,
+            columnNames: Set<String>,
+            failOnDenied: Boolean,
+    ): Boolean {
+        if (columnNames.isEmpty()) {
+            return true
+        }
+        if (failOnDenied) {
+            checkTableUpdateColumns(accessControl, targetRef, columnNames)
+            return true
+        }
+        return canUpdateTableColumns(accessControl, targetRef, columnNames)
+    }
+
+    /**
      * The catalog returns a version's inlined rows as one list (it has no paged read), so refuse
      * before loading when the live rows exceed `ducklake.read.max-physical-rows`. Deleted rows that
      * were never flushed are loaded too but cannot be counted up front; see CRUTCHES-AND-SHORTCUTS.
@@ -216,10 +373,10 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
     private fun checkLiveRowBudget(
             schema: DucklakeSchema,
             table: DucklakeTable,
-            infos: List<DucklakeInlinedDataInfo>,
+            versions: List<VersionMetadata>,
             snapshotId: Long) {
-        val liveRows = infos.filter { it.hasLiveRows }.fold(0L) { total, info ->
-            Math.addExact(total, catalog.countInlinedRows(table.tableId, info.schemaVersion, snapshotId))
+        val liveRows = versions.fold(0L) { total, version ->
+            Math.addExact(total, catalog.countInlinedRows(table.tableId, version.registration.schemaVersion, snapshotId))
         }
         if (liveRows > maxLiveRows) {
             throw TrinoException(GENERIC_USER_ERROR,
@@ -228,20 +385,48 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         }
     }
 
+    private data class VersionMetadata(
+            val registration: DucklakeInlinedDataTableRegistration,
+            val allColumns: List<DucklakeColumn>,
+            val rawTopLevelColumns: List<DucklakeColumn>)
+
     private data class VersionRows(
             val columns: List<DucklakeColumnHandle>,
             val allColumns: List<DucklakeColumn>,
             val changes: List<DucklakeInlinedChangeRow>)
 
-    /** One physical inlined schema version -> one Parquet file with that historical schema. */
+    /** Resolve one historical schema version's raw columns without type conversion or inline row probes. */
+    private fun loadVersionMetadata(
+            tableId: Long,
+            readSnapshotId: Long,
+            registration: DucklakeInlinedDataTableRegistration,
+            allColumnsBySnapshot: MutableMap<Long, List<DucklakeColumn>>): VersionMetadata {
+        val schemaSnapshot = catalog.resolveSchemaVersionSnapshot(tableId, registration.schemaVersion, readSnapshotId)
+            ?: throw TrinoException(GENERIC_INTERNAL_ERROR,
+                    "Cannot resolve schema version ${registration.schemaVersion} for inlined table $tableId")
+        val allColumns = allColumnsBySnapshot.getOrPut(schemaSnapshot) {
+            catalog.getAllColumnsWithParentage(tableId, schemaSnapshot)
+        }
+        val rawTopLevel = allColumns.filter { it.parentColumn == null }
+        return VersionMetadata(registration, allColumns, rawTopLevel)
+    }
+
+    /** Convert types and load one physical inlined schema version's rows after column authorization and row-budget checks. */
     private fun loadVersionRows(
             tableId: Long,
             readSnapshotId: Long,
-            info: DucklakeInlinedDataInfo): VersionRows? {
-        val schemaSnapshot = catalog.resolveSchemaVersionSnapshot(tableId, info.schemaVersion, readSnapshotId)
-            ?: throw TrinoException(GENERIC_INTERNAL_ERROR,
-                    "Cannot resolve schema version ${info.schemaVersion} for inlined table $tableId")
-        val (sourceColumns, allColumns) = DucklakeTableColumns.load(catalog, tableId, schemaSnapshot)
+            metadata: VersionMetadata): VersionRows? {
+        val changes = catalog.getInlinedChangesBetween(
+                tableId,
+                metadata.registration.schemaVersion,
+                0L,
+                readSnapshotId,
+                metadata.rawTopLevelColumns.map { it.columnId })
+        if (changes.isEmpty()) {
+            return null
+        }
+        val (sourceColumns, allColumns) = DucklakeTableColumns.fromAllColumns(
+                metadata.allColumns, catalog::chargePlanningText)
         val handles = sourceColumns.map { column ->
             DucklakeColumnHandle(
                     column.columnId,
@@ -249,15 +434,6 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                     typeConverter.toTrinoType(column, allColumns),
                     column.nullsAllowed,
                     catalogColumnType = DucklakeColumnHandle.catalogTypeMetadata(column.columnType))
-        }
-        val changes = catalog.getInlinedChangesBetween(
-                tableId,
-                info.schemaVersion,
-                0L,
-                readSnapshotId,
-                sourceColumns.map { it.columnId })
-        if (changes.isEmpty()) {
-            return null
         }
         return VersionRows(handles, allColumns, changes)
     }
@@ -463,5 +639,6 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
 
     companion object {
         private val log: Logger = Logger.get(DucklakeFlushInlinedDataProcedure::class.java)
+        internal const val MAX_INLINE_SCHEMA_VERSIONS: Int = 10_000
     }
 }

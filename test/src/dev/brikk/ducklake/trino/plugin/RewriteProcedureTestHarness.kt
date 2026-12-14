@@ -25,6 +25,7 @@ import io.trino.filesystem.cache.NoopSplitAffinityProvider
 import io.trino.filesystem.local.LocalFileSystemFactory
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.spi.NodeVersion
 import io.trino.spi.security.ConnectorIdentity
 import io.trino.testing.connector.TestingConnectorSession.SESSION
@@ -55,7 +56,7 @@ internal class RewriteProcedureHarness(
     fun invoke(tableName: String, partial: Boolean, maxCompactedFiles: Long): RewriteCallStats {
         resetCounters()
         setReadSnapshot(catalog.currentSnapshotId)
-        procedure.rewriteDataFiles(SESSION, "test_schema", tableName, "100MB", "512MB", partial, maxCompactedFiles)
+        procedure.rewriteDataFiles(SESSION, AllowAllAccessControl(), "test_schema", tableName, "100MB", "512MB", partial, maxCompactedFiles)
         return snapshotStats()
     }
 
@@ -67,7 +68,7 @@ internal class RewriteProcedureHarness(
     fun invokeUnrelated(tableName: String, partial: Boolean, maxCompactedFiles: Long) {
         try {
             java.util.concurrent.CompletableFuture.runAsync {
-                procedure.rewriteDataFiles(SESSION, "test_schema", tableName, "100MB", "512MB", partial, maxCompactedFiles)
+                procedure.rewriteDataFiles(SESSION, AllowAllAccessControl(), "test_schema", tableName, "100MB", "512MB", partial, maxCompactedFiles)
             }.get()
         }
         catch (e: java.util.concurrent.ExecutionException) {

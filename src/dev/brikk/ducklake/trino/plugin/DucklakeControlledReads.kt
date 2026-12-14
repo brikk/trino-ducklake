@@ -16,6 +16,7 @@ import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeColumnVersionCursor
 import dev.brikk.ducklake.catalog.DucklakeDeletionPageEntry
 import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
+import dev.brikk.ducklake.catalog.DucklakeInlinedDataTableRegistration
 import dev.brikk.ducklake.catalog.DucklakeInvalidOperationException
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeTable
@@ -157,6 +158,32 @@ internal fun DucklakeCatalog.jdbcCatalog(): JdbcDucklakeCatalog = when (this) {
     is DucklakeControlledReads -> jdbc
     is JdbcDucklakeCatalog -> this
     else -> error("Decoded file defaults require JdbcDucklakeCatalog")
+}
+
+internal interface DucklakeInlineRegistrationSource {
+    fun listInlinedDataTableRegistrationsPage(
+            tableId: Long,
+            snapshotId: Long,
+            afterSchemaVersion: Long?,
+            limit: Int,
+    ): List<DucklakeInlinedDataTableRegistration>
+}
+
+internal fun DucklakeCatalog.listInlinedDataTableRegistrationsPage(
+        tableId: Long,
+        snapshotId: Long,
+        afterSchemaVersion: Long?,
+        limit: Int,
+): List<DucklakeInlinedDataTableRegistration> = when (this) {
+    is DucklakeInlineRegistrationSource ->
+        listInlinedDataTableRegistrationsPage(tableId, snapshotId, afterSchemaVersion, limit)
+    is DucklakeControlledReads ->
+        jdbc.listInlinedDataTableRegistrationsPage(tableId, snapshotId, afterSchemaVersion, limit)
+    is JdbcDucklakeCatalog ->
+        listInlinedDataTableRegistrationsPage(tableId, snapshotId, afterSchemaVersion, limit)
+    else -> throw TrinoException(
+            NOT_SUPPORTED,
+            "Bounded inline schema registration listing requires JdbcDucklakeCatalog")
 }
 
 internal fun DucklakeCatalog.listTableVersionsBounded(

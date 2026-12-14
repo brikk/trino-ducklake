@@ -23,6 +23,7 @@ import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.cache.NoopSplitAffinityProvider
 import io.trino.filesystem.local.LocalFileSystemFactory
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.NodeVersion
 import io.trino.spi.security.ConnectorIdentity
@@ -339,7 +340,7 @@ class TestDucklakeRewriteSafetyAndBounds : AbstractDucklakeCrossEngineTest() {
             val procedure = DucklakeRewriteDataFilesProcedure(
                     countingCatalog, fsFactory, typeConverter, pathResolver,
                     splitManager, pageSourceProviderFactory, NodeVersion.UNKNOWN)
-            procedure.rewriteDataFiles(SESSION, "test_schema", tableName, "100MB", "512MB", false, maxCompactedFiles)
+            procedure.rewriteDataFiles(SESSION, AllowAllAccessControl(), "test_schema", tableName, "100MB", "512MB", false, maxCompactedFiles)
         }
         return RewriteCallStats(
                 historicalColumnQueries.get(),

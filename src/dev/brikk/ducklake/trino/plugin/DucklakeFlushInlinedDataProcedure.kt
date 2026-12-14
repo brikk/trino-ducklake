@@ -118,6 +118,18 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                     Optional.empty(),
                     Optional.empty())
         }
+    internal var deleteParquetWriterFactory: (java.io.OutputStream, org.apache.parquet.schema.MessageType, Map<List<String>, Type>) -> ParquetWriter =
+        { outputStream, messageType, primitiveTypes ->
+            ParquetWriter(
+                    outputStream,
+                    messageType,
+                    primitiveTypes,
+                    writerOptions,
+                    CompressionCodec.ZSTD,
+                    trinoVersion,
+                    Optional.empty(),
+                    Optional.empty())
+        }
 
     override fun get(): Procedure =
         authorizedSystemProcedure(
@@ -291,8 +303,18 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         } ?: return false
 
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
-        val deleteWriter = DucklakeFlushDeleteFileWriter(fileSystem, writerOptions, trinoVersion)
-        val files = loaded.versions.map { version -> materializeVersion(fileSystem, deleteWriter, loaded.tableDataPath, version) }
+        val deleteWriter = DucklakeFlushDeleteFileWriter(
+                fileSystem,
+                writerOptions,
+                trinoVersion,
+                deleteParquetWriterFactory)
+        // Unfinished active streams are aborted via AbortableOutputStream (TrinoOutputStream.abort()
+        // on Trino 484; stream close fail-closed on Trino 483). Already-closed/finished outputs
+        // across versions/deletes or on commit rejection are NOT deleted (RV-24a OPEN; left for
+        // remove_orphan_files).
+        val files = loaded.versions.map { version ->
+            materializeVersion(fileSystem, deleteWriter, loaded.tableDataPath, version)
+        }
         val existingFileDeletes = materializeExistingFileDeletes(
                 fileSystem, deleteWriter, loaded.tableDataPath, loaded.existingFileDeletes)
 
@@ -630,6 +652,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
      * holding each row's original [rowIds] / [beginSnapshots]. Both follow data columns, keeping
      * catalog-derived leaf-stat indices valid and excluding internal columns from stats.
      */
+    @Suppress("LongParameterList")
     private fun writeParquetFile(
             fileSystem: TrinoFileSystem,
             tableDataPath: String,
@@ -662,14 +685,14 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
 
         val fileName = "ducklake-${UUID.randomUUID()}.parquet"
         val filePath: Location = Location.of(tableDataPath).appendPath(fileName)
-        var outputStream: java.io.OutputStream? = null
+        var trackedStream: AbortableOutputStream? = null
         var parquetWriter: ParquetWriter? = null
         var fileWriter: ParquetFileWriter? = null
         var fragment: DucklakeWriteFragment? = null
         try {
             fun openWriter(): ParquetFileWriter {
-                val stream = fileSystem.newOutputFile(filePath).create()
-                outputStream = stream
+                val stream = AbortableOutputStream(fileSystem.newOutputFile(filePath).create())
+                trackedStream = stream
                 val rawWriter = parquetWriterFactory(stream, messageType, writeSchema.primitiveTypes)
                 parquetWriter = rawWriter
                 return ParquetFileWriter(rawWriter, stream, fileSystem, filePath, fileName,
@@ -679,7 +702,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             }
 
             // Validate unsigned ranges before opening the output stream on the first page; any
-            // failure on a later page closes and deletes the partial file in finally.
+            // failure on a later page aborts the unfinished stream in finally.
             DucklakePageSourceDrains.drain(DucklakeNativeRowsPageSource(writeTypes, rowsWithLineage)) { sourcePage ->
                 unsignedRangeChecker.validate(sourcePage.page)
                 val writer = fileWriter ?: openWriter()
@@ -689,7 +712,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         }
         finally {
             if (fragment == null) {
-                abortUnfinishedParquetOutput(parquetWriter, outputStream, fileSystem, filePath, log)
+                abortUnfinishedParquetOutput(parquetWriter, trackedStream, filePath, log)
             }
         }
         return fragment

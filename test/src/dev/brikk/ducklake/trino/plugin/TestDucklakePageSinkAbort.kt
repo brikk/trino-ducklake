@@ -47,13 +47,23 @@ class TestDucklakePageSinkAbort {
         val block = BIGINT.createBlockBuilder(null, 2).also { BIGINT.writeLong(it, 1); BIGINT.writeLong(it, 2) }.build()
         sink.appendPage(Page(block))
         assertThat(fs.openedOutputs).hasSize(2)
-        fs.outputCloseFailure = object : RuntimeException("unexpected storage close failure") {}
+        val failingOutput = fs.openedOutputs[0]
+        val healthyOutput = fs.openedOutputs[1]
+        fs.outputCloseFailureFor = { loc ->
+            if (loc == failingOutput) object : RuntimeException("unexpected storage abort/close failure") {} else null
+        }
 
         assertThatCode { sink.abort() }.doesNotThrowAnyException()
 
-        assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
-        assertThat(fs.deleted).containsAll(fs.openedOutputs)
-        assertThat(fs.openedOutputs).allSatisfy { assertThat(fs.newInputFile(it).exists()).isFalse() }
+        assertThat(fs.deleted).isEmpty()
+        if (DucklakeTrinoApi.supportsOutputStreamAbort) {
+            assertThat(fs.abortedOutputs).containsAll(fs.openedOutputs)
+            assertThat(fs.closedOutputs).isEmpty()
+            assertThat(fs.newInputFile(healthyOutput).exists()).isFalse()
+        }
+        else {
+            assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
+        }
         assertThat(sink.memoryUsage).isZero()
     }
 }

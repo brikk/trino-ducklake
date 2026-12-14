@@ -65,12 +65,12 @@ internal class DucklakeFlushDeleteFileWriter(
         val schemaConverter = deleteSchemaConverter(columnTypes)
         val fileName = "ducklake-delete-${UUID.randomUUID()}.parquet"
         val location = Location.of(tableDataPath).appendPath(fileName)
-        var outputStream: java.io.OutputStream? = null
+        var trackedStream: AbortableOutputStream? = null
         var parquetWriter: ParquetWriter? = null
         var completed = false
         try {
-            val stream = fileSystem.newOutputFile(location).create()
-            outputStream = stream
+            val stream = AbortableOutputStream(fileSystem.newOutputFile(location).create())
+            trackedStream = stream
             val writer = parquetWriterFactory(
                     stream,
                     annotatedDeleteSchema(schemaConverter),
@@ -87,7 +87,7 @@ internal class DucklakeFlushDeleteFileWriter(
         }
         finally {
             if (!completed) {
-                abortUnfinishedParquetOutput(parquetWriter, outputStream, fileSystem, location, log)
+                abortUnfinishedParquetOutput(parquetWriter, trackedStream, location, log)
             }
         }
     }

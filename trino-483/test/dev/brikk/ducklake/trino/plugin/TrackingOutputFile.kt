@@ -14,7 +14,15 @@ import io.trino.filesystem.TrinoOutputFile
 import io.trino.memory.context.AggregatedMemoryContext
 import java.io.OutputStream
 
-internal fun trackingOutputFile(delegate: TrinoOutputFile, wrap: (OutputStream) -> OutputStream): TrinoOutputFile =
+internal fun trackingOutputFile(
+    delegate: TrinoOutputFile,
+    beforeCreate: () -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") onAbort: () -> Unit = {},
+    wrap: (OutputStream) -> OutputStream,
+): TrinoOutputFile =
     object : TrinoOutputFile by delegate {
-        override fun create(memoryContext: AggregatedMemoryContext): OutputStream = wrap(delegate.create(memoryContext))
+        override fun create(memoryContext: AggregatedMemoryContext): OutputStream {
+            beforeCreate()
+            return wrap(delegate.create(memoryContext))
+        }
     }

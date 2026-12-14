@@ -51,27 +51,32 @@ internal fun parquetFooterSize(fileMetaData: FileMetaData, what: String): Long =
     }
 
 /**
- * Best-effort cleanup for a procedure Parquet output whose write failed before completion,
- * covering stream-open, writer-constructor, and write/finish failure stages without masking the
- * primary failure.
+ * Best-effort abort for an unfinished Parquet output (stream-open, constructor, write, or abort
+ * before finalization).
+ *
+ * Calls `outputStream.abort()` FIRST — BEFORE `parquetWriter.close()` — so that on Trino 484
+ * `TrinoOutputStream.abort()` discards the upload / deletes the local file before `ParquetWriter`
+ * can flush a footer and call `close()`. Because [AbortableOutputStream] marks itself `terminated`,
+ * the subsequent `parquetWriter.close()` releases Parquet writer buffers cleanly without writing
+ * to or closing the delegate stream.
+ *
+ * On Trino 483 (`TrinoOutputStream.abort()` unavailable), `outputStream.abort()` closes the stream
+ * to release descriptors/memory and fails closed without deleting storage objects (left for
+ * `remove_orphan_files`).
  */
 internal fun abortUnfinishedParquetOutput(
         parquetWriter: ParquetWriter?,
-        outputStream: OutputStream?,
-        fileSystem: TrinoFileSystem,
+        outputStream: AbortableOutputStream?,
         location: Location,
         log: Logger) {
-    parquetWriter?.let { raw ->
-        runCatching { raw.close() }.onFailure { failure ->
-            log.warn(failure, "Failed to close Parquet writer for %s", location)
+    if (outputStream != null) {
+        runCatching { outputStream.abort() }.onFailure { failure ->
+            log.warn(failure, "Failed to abort Parquet output stream for %s", location)
         }
     }
-    outputStream?.let { stream ->
-        runCatching { stream.close() }.onFailure { failure ->
-            log.warn(failure, "Failed to close Parquet output stream for %s", location)
-        }
-        runCatching { fileSystem.deleteFile(location) }.onFailure { failure ->
-            log.warn(failure, "Failed to delete partial Parquet file %s", location)
+    parquetWriter?.let { raw ->
+        runCatching { raw.close() }.onFailure { failure ->
+            log.warn(failure, "Failed to release Parquet writer resources for %s", location)
         }
     }
 }
@@ -83,7 +88,7 @@ internal fun abortUnfinishedParquetOutput(
 class ParquetFileWriter(
     private val parquetWriter: ParquetWriter,
     private val outputStream: OutputStream,
-    private val fileSystem: TrinoFileSystem,
+    @Suppress("UNUSED_PARAMETER") fileSystem: TrinoFileSystem,
     private val location: Location,
     private val relativePath: String,
     partitionValues: Map<Int, String?>,
@@ -112,6 +117,9 @@ class ParquetFileWriter(
         .filter { (_, c) -> c.columnType == REAL || c.columnType == DOUBLE }
         .map { (idx, c) -> FloatChannel(idx, c.columnId, c.columnType == REAL) }
     private val nanColumnIds: MutableSet<Long> = mutableSetOf()
+    private var writerClosed: Boolean = false
+    private var streamTerminated: Boolean = false
+    private var aborted: Boolean = false
 
     private data class FloatChannel(val channel: Int, val columnId: Long, val isReal: Boolean)
 
@@ -160,7 +168,13 @@ class ParquetFileWriter(
 
     @Throws(IOException::class)
     override fun finishAndBuildFragment(): DucklakeWriteFragment {
-        parquetWriter.close()
+        try {
+            parquetWriter.close()
+        }
+        finally {
+            writerClosed = true
+            streamTerminated = true
+        }
 
         val fileMetaData: FileMetaData = parquetWriter.fileMetaData
         val recordCount = fileMetaData.num_rows
@@ -196,23 +210,31 @@ class ParquetFileWriter(
     }
 
     override fun abort() {
-        try {
-            parquetWriter.close()
+        if (aborted) {
+            return
         }
-        catch (ignored: IOException) {
-            // best-effort
+        aborted = true
+        // Abort the underlying output stream BEFORE ParquetWriter.close() so Trino 484's
+        // TrinoOutputStream.abort() discards unfinished uploads / deletes local partial files
+        // before ParquetWriter can flush a footer and close/publish the object.
+        if (!streamTerminated) {
+            streamTerminated = true
+            runCatching {
+                if (outputStream is AbortableOutputStream) {
+                    outputStream.abort()
+                }
+                else {
+                    DucklakeTrinoApi.abortOutputStream(outputStream)
+                }
+            }.onFailure { failure ->
+                log.warn(failure, "Failed to abort Parquet output stream for %s", location)
+            }
         }
-        try {
-            outputStream.close()
-        }
-        catch (ignored: IOException) {
-            // best-effort
-        }
-        try {
-            fileSystem.deleteFile(location)
-        }
-        catch (e: IOException) {
-            log.warn(e, "Failed to delete partial Parquet file %s", location)
+        if (!writerClosed) {
+            writerClosed = true
+            runCatching { parquetWriter.close() }.onFailure { failure ->
+                log.warn(failure, "Failed to release Parquet writer resources for %s", location)
+            }
         }
     }
 

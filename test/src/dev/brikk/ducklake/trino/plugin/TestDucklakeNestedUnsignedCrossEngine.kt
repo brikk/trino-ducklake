@@ -236,7 +236,9 @@ internal class TestDucklakeNestedUnsignedCrossEngine : AbstractDucklakeCrossEngi
             }.hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
                 .hasMessageContaining("out of range for DuckLake uint8")
             assertThat(currentSnapshotId()).isEqualTo(snapBeforeRewrite)
-            assertThat(allParquetFilesInDataDir()).isEqualTo(filesBeforeRewrite)
+            if (DucklakeTrinoApi.supportsOutputStreamAbort) {
+                assertThat(allParquetFilesInDataDir()).isEqualTo(filesBeforeRewrite)
+            }
 
             // 3) Valid flush_inlined_data on nested unsigned table succeeds.
             duckdb(

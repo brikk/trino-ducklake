@@ -35,6 +35,7 @@ import shaded.parquet.org.apache.thrift.protocol.TProtocolUtil
 import shaded.parquet.org.apache.thrift.transport.TIOStreamTransport
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.util.Optional
 
 /** Compile-time adapters: only the selected server's SPI is present in the plugin. */
@@ -72,6 +73,19 @@ internal object DucklakeTrinoApi {
 
     /** Parquet format 1.17.1 (Trino 483 BOM) does not expose Statistics.nan_count. */
     const val supportsParquetStatNanCount: Boolean = false
+
+    /**
+     * Trino 483 returns plain [OutputStream] with no `abort()` API. Unfinished output aborts close
+     * the stream to release descriptors/memory and fail closed without deleting storage objects
+     * (leaving partial 483 outputs to `remove_orphan_files`).
+     */
+    const val supportsOutputStreamAbort: Boolean = false
+
+    @Throws(IOException::class)
+    fun abortOutputStream(stream: OutputStream): Boolean {
+        stream.close()
+        return false
+    }
 
     @Suppress("UnusedParameter", "FunctionOnlyReturningConstant") // 484 reads Statistics.nan_count (1.18+).
     fun parquetStatNanCount(statistics: Statistics): Long? = null

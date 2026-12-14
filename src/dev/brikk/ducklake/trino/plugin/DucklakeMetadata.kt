@@ -95,7 +95,12 @@ class DucklakeMetadata(
     private val statistics = DucklakeTableStatistics(catalog)
     private val filterPushdown = DucklakeFilterPushdown(catalog)
     private val writes = DucklakeWriteMetadata(
-            catalog, typeConverter, fragmentCodec, deleteFragmentCodec, pathResolver, temporalPartitionEncoding)
+            catalog,
+            typeConverter,
+            fragmentCodec,
+            deleteFragmentCodec,
+            pathResolver,
+            temporalPartitionEncoding)
 
     internal fun resolveSnapshotId(session: ConnectorSession): Long = snapshotResolver.resolveSnapshotId(session)
 

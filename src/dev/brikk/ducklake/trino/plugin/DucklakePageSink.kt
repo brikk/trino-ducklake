@@ -35,6 +35,7 @@ import io.trino.spi.type.Type
 import org.apache.parquet.format.CompressionCodec
 import org.apache.parquet.schema.MessageType
 import java.io.IOException
+import java.io.OutputStream
 import java.io.UncheckedIOException
 import java.util.Optional
 import java.util.UUID
@@ -86,9 +87,22 @@ class DucklakePageSink(
 
     // Writers: for unpartitioned tables, only index 0 is used.
     // For partitioned tables, one writer per unique partition combination.
+    // Closed/finished rolled-over outputs are NOT deleted automatically on later failure (RV-24a
+    // finished-output cleanup remains OPEN; left for remove_orphan_files).
     private val writers: MutableList<DucklakeFileWriter?> = mutableListOf()
     private val completedFragments: MutableList<DucklakeWriteFragment> = mutableListOf()
-    private val writtenFilePaths: MutableList<Location> = mutableListOf()
+    internal var parquetWriterFactory: (OutputStream, MessageType, Map<List<String>, Type>) -> ParquetWriter =
+        { outputStream, schema, primitives ->
+            ParquetWriter(
+                    outputStream,
+                    schema,
+                    primitives,
+                    writerOptions,
+                    CompressionCodec.ZSTD,
+                    trinoVersion,
+                    Optional.empty(),
+                    Optional.empty())
+        }
 
     // Sorted writes buffer the whole INSERT without a local bound; getMemoryUsage() reports it
     // to the engine. Only unpartitioned Parquet tables with a resolvable sort spec use this path.
@@ -294,6 +308,7 @@ class DucklakePageSink(
     }
 
     override fun finish(): CompletableFuture<Collection<Slice>> {
+        var succeeded = false
         try {
             if (sortingActive && bufferedPages.isNotEmpty()) {
                 writeSortedBuffer()
@@ -303,16 +318,22 @@ class DucklakePageSink(
                     closeWriter(i)
                 }
             }
+            val fragments: List<Slice> = completedFragments.map { fragment ->
+                Slices.wrappedBuffer(*fragmentCodec.toJsonBytes(fragment))
+            }
+            succeeded = true
+            return completedFuture(fragments)
         }
         catch (e: IOException) {
             throw UncheckedIOException("Failed to close writer", e)
         }
-
-        val fragments: List<Slice> = completedFragments.map { fragment ->
-            Slices.wrappedBuffer(*fragmentCodec.toJsonBytes(fragment))
+        finally {
+            if (!succeeded) {
+                runCatching { abort() }.onFailure { failure ->
+                    log.warn(failure, "Failed to abort page sink after finish failure")
+                }
+            }
         }
-
-        return completedFuture(fragments)
     }
 
     /**
@@ -346,26 +367,21 @@ class DucklakePageSink(
     override fun abort() {
         for (writer in writers) {
             if (writer != null) {
-                try {
-                    writer.abort()
-                }
-                catch (e: RuntimeException) {
-                    // A failed writer must not prevent aborting the remaining writers or deleting their output.
-                    log.warn(e, "Failed to abort writer")
-                }
+                abortWriter(writer)
             }
         }
         writers.clear()
         bufferedPages.clear()
         bufferedRetainedBytes = 0
+    }
 
-        for (path in writtenFilePaths) {
-            try {
-                fileSystem.deleteFile(path)
-            }
-            catch (e: IOException) {
-                log.warn(e, "Failed to delete file during abort: %s", path)
-            }
+    private fun abortWriter(writer: DucklakeFileWriter) {
+        try {
+            writer.abort()
+        }
+        catch (e: RuntimeException) {
+            // A failed writer must not prevent aborting the remaining open writers.
+            log.warn(e, "Failed to abort writer")
         }
     }
 
@@ -383,25 +399,29 @@ class DucklakePageSink(
         val relativePath = buildRelativePath(partitionValues, fileName)
 
         val filePath = Location.of(handle.tableDataPath).appendPath(relativePath)
-        writtenFilePaths.add(filePath)
+        var trackedStream: AbortableOutputStream? = null
+        var parquetWriter: ParquetWriter? = null
+        var fileWriter: ParquetFileWriter? = null
+        try {
+            val outputFile = fileSystem.newOutputFile(filePath)
+            val stream = AbortableOutputStream(outputFile.create())
+            trackedStream = stream
 
-        val outputFile = fileSystem.newOutputFile(filePath)
-        val outputStream = outputFile.create()
+            val rawWriter = parquetWriterFactory(stream, messageType, primitiveTypes)
+            parquetWriter = rawWriter
 
-        val parquetWriter = ParquetWriter(
-                outputStream,
-                messageType,
-                primitiveTypes,
-                writerOptions,
-                CompressionCodec.ZSTD,
-                trinoVersion,
-                Optional.empty(),
-                Optional.empty())
-
-        val partitionId = partitioner?.getPartitionId()
-        return ParquetFileWriter(
-                parquetWriter, outputStream, fileSystem, filePath, relativePath, partitionValues, partitionId,
-                handle.columns, handle.allCatalogColumns, messageType)
+            val partitionId = partitioner?.getPartitionId()
+            val writer = ParquetFileWriter(
+                    rawWriter, stream, fileSystem, filePath, relativePath, partitionValues, partitionId,
+                    handle.columns, handle.allCatalogColumns, messageType)
+            fileWriter = writer
+            return writer
+        }
+        finally {
+            if (fileWriter == null) {
+                abortUnfinishedParquetOutput(parquetWriter, trackedStream, filePath, log)
+            }
+        }
     }
 
     private fun buildRelativePath(partitionValues: Map<Int, String?>, fileName: String): String {

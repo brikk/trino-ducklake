@@ -129,8 +129,8 @@ class TestDucklakeProcedureResourceAndErrorHandling {
     }
 
     @Test
-    fun flushInlinedDataWriterConstructorFailureClosesAndDeletesOutput() {
-        for (closeFailure in listOf<Throwable?>(null, IllegalStateException("close failed"))) {
+    fun flushInlinedDataWriterConstructorFailureAbortsOrClosesWithoutMaskingPrimaryError() {
+        for (closeFailure in listOf<Throwable?>(null, IllegalStateException("close failed"), java.nio.file.FileAlreadyExistsException("existing"))) {
             val fs = FailureTrackingFileSystem().apply { outputCloseFailure = closeFailure }
             val ctorFailure = IllegalStateException("parquet writer constructor failed")
             val catalog = flushCatalog(listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(7L))))
@@ -150,15 +150,21 @@ class TestDucklakeProcedureResourceAndErrorHandling {
             assertThatThrownBy { procedure.flushInlinedData(SESSION, AllowAllAccessControl(), "main", "t") }
                     .isSameAs(ctorFailure)
             assertThat(fs.openedOutputs).hasSize(1)
-            assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
-            assertThat(fs.deleted).containsAll(fs.openedOutputs)
-            assertThat(fs.newInputFile(fs.openedOutputs.single()).exists()).isFalse()
+            assertThat(fs.deleted).isEmpty()
+            if (DucklakeTrinoApi.supportsOutputStreamAbort) {
+                assertThat(fs.abortedOutputs).containsAll(fs.openedOutputs)
+                assertThat(fs.closedOutputs).isEmpty()
+                assertThat(fs.newInputFile(fs.openedOutputs.single()).exists()).isFalse()
+            }
+            else {
+                assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
+            }
         }
     }
 
     @Test
-    fun flushDeleteFileWriterConstructorFailureClosesAndDeletesOutput() {
-        for (closeFailure in listOf<Throwable?>(null, IllegalStateException("close failed"))) {
+    fun flushDeleteFileWriterConstructorFailureAbortsOrClosesWithoutMaskingPrimaryError() {
+        for (closeFailure in listOf<Throwable?>(null, IllegalStateException("close failed"), java.nio.file.FileAlreadyExistsException("existing"))) {
             val fs = FailureTrackingFileSystem().apply { outputCloseFailure = closeFailure }
             val ctorFailure = IllegalStateException("delete writer constructor failed")
             val writer = DucklakeFlushDeleteFileWriter(
@@ -174,15 +180,21 @@ class TestDucklakeProcedureResourceAndErrorHandling {
                         listOf(DucklakeFlushDeleteFileWriter.DeletedPosition(0L, 2L)))
             }.isSameAs(ctorFailure)
             assertThat(fs.openedOutputs).hasSize(1)
-            assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
-            assertThat(fs.deleted).containsAll(fs.openedOutputs)
-            assertThat(fs.newInputFile(fs.openedOutputs.single()).exists()).isFalse()
+            assertThat(fs.deleted).isEmpty()
+            if (DucklakeTrinoApi.supportsOutputStreamAbort) {
+                assertThat(fs.abortedOutputs).containsAll(fs.openedOutputs)
+                assertThat(fs.closedOutputs).isEmpty()
+                assertThat(fs.newInputFile(fs.openedOutputs.single()).exists()).isFalse()
+            }
+            else {
+                assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
+            }
         }
     }
 
     @Test
-    fun rewriteDataFilesWriterConstructorFailureClosesAndDeletesOutput() {
-        for (closeFailure in listOf<Throwable?>(null, IllegalStateException("close failed"))) {
+    fun rewriteDataFilesWriterConstructorFailureAbortsOrClosesWithoutMaskingPrimaryError() {
+        for (closeFailure in listOf<Throwable?>(null, IllegalStateException("close failed"), java.nio.file.FileAlreadyExistsException("existing"))) {
             val fs = FailureTrackingFileSystem()
             val file1 = "memory:///warehouse/main/t/part-1.parquet"
             val file2 = "memory:///warehouse/main/t/part-2.parquet"
@@ -190,6 +202,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
             val size2 = writeSingleColumnParquet(fs, file2, "id", 2L)
             fs.openedOutputs.clear()
             fs.closedOutputs.clear()
+            fs.abortedOutputs.clear()
             fs.deleted.clear()
             fs.outputCloseFailure = closeFailure
 
@@ -215,14 +228,20 @@ class TestDucklakeProcedureResourceAndErrorHandling {
                 procedure.rewriteDataFiles(SESSION, AllowAllAccessControl(), "main", "t", "100MB", "512MB", false, 0L)
             }.isSameAs(ctorFailure)
             assertThat(fs.openedOutputs).hasSize(1)
-            assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
-            assertThat(fs.deleted).containsAll(fs.openedOutputs)
-            assertThat(fs.newInputFile(fs.openedOutputs.single()).exists()).isFalse()
+            assertThat(fs.deleted).isEmpty()
+            if (DucklakeTrinoApi.supportsOutputStreamAbort) {
+                assertThat(fs.abortedOutputs).containsAll(fs.openedOutputs)
+                assertThat(fs.closedOutputs).isEmpty()
+                assertThat(fs.newInputFile(fs.openedOutputs.single()).exists()).isFalse()
+            }
+            else {
+                assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
+            }
         }
     }
 
     @Test
-    fun rewriteDataFilesActiveAbortDeletesOutputEvenWhenOutputCloseThrowsUnchecked() {
+    fun rewriteDataFilesActiveAbortPreservesPrimaryErrorAndAbortsStreamBeforeParquetClose() {
         val fs = FailureTrackingFileSystem()
         val file1 = "memory:///warehouse/main/t/part-1.parquet"
         val file2 = "memory:///warehouse/main/t/part-2.parquet"
@@ -230,6 +249,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
         val size2 = writeSingleColumnParquet(fs, file2, "id", 2L)
         fs.openedOutputs.clear()
         fs.closedOutputs.clear()
+        fs.abortedOutputs.clear()
         fs.deleted.clear()
 
         val originalFailure = TrinoException(GENERIC_INTERNAL_ERROR, "second split read failed")
@@ -251,7 +271,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
             defaultFactory(outputStream, messageType, primitiveTypes).also {
                 // Trigger failure on the next split read after the active writer has opened and written.
                 fs.readFailure = originalFailure
-                fs.outputCloseFailure = IllegalStateException("unchecked output close failure")
+                fs.outputCloseFailure = IllegalStateException("unchecked output abort/close failure")
             }
         }
 
@@ -259,9 +279,14 @@ class TestDucklakeProcedureResourceAndErrorHandling {
             procedure.rewriteDataFiles(SESSION, AllowAllAccessControl(), "main", "t", "100MB", "512MB", false, 0L)
         }.isSameAs(originalFailure)
         assertThat(fs.openedOutputs).hasSize(1)
-        assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
-        assertThat(fs.deleted).containsAll(fs.openedOutputs)
-        assertThat(fs.newInputFile(fs.openedOutputs.single()).exists()).isFalse()
+        assertThat(fs.deleted).isEmpty()
+        if (DucklakeTrinoApi.supportsOutputStreamAbort) {
+            assertThat(fs.abortedOutputs).containsAll(fs.openedOutputs)
+            assertThat(fs.closedOutputs).isEmpty()
+        }
+        else {
+            assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
+        }
     }
 
     @Test

@@ -23,12 +23,17 @@ import java.io.OutputStream
 internal class FailureTrackingFileSystem(private val delegate: TrinoFileSystem = MemoryFileSystem()) : TrinoFileSystem by delegate {
     var readFailure: Throwable? = null
     var inputCloseFailure: Throwable? = null
+    var outputCreateFailureFor: ((Location) -> Throwable?)? = null
     var writeFailure: Throwable? = null
+    var writeFailureFor: ((Location) -> Throwable?)? = null
     var outputCloseFailure: Throwable? = null
+    var outputCloseFailureFor: ((Location) -> Throwable?)? = null
+    var deleteFailureFor: ((Location) -> Throwable?)? = null
     val openedInputs = mutableListOf<Int>()
     val closedInputs = mutableListOf<Int>()
     val openedOutputs = mutableListOf<Location>()
     val closedOutputs = mutableListOf<Location>()
+    val abortedOutputs = mutableListOf<Location>()
     val deleted = mutableListOf<Location>()
 
     override fun newInputFile(location: Location): TrinoInputFile {
@@ -73,22 +78,29 @@ internal class FailureTrackingFileSystem(private val delegate: TrinoFileSystem =
 
     override fun newOutputFile(location: Location): TrinoOutputFile {
         val output = delegate.newOutputFile(location)
-        return trackingOutputFile(output) { stream ->
+        return trackingOutputFile(
+            output,
+            beforeCreate = { outputCreateFailureFor?.invoke(location)?.let { throw it } },
+            onAbort = {
+                abortedOutputs.add(location)
+                (outputCloseFailureFor?.invoke(location) ?: outputCloseFailure)?.let { throw it }
+            },
+        ) { stream ->
             openedOutputs.add(location)
             object : OutputStream() {
                 override fun write(value: Int) {
-                    writeFailure?.let { throw it }
+                    (writeFailureFor?.invoke(location) ?: writeFailure)?.let { throw it }
                     stream.write(value)
                 }
                 override fun write(buffer: ByteArray, offset: Int, length: Int) {
-                    writeFailure?.let { throw it }
+                    (writeFailureFor?.invoke(location) ?: writeFailure)?.let { throw it }
                     stream.write(buffer, offset, length)
                 }
                 override fun flush() = stream.flush()
                 override fun close() {
                     closedOutputs.add(location)
                     stream.close()
-                    outputCloseFailure?.let { throw it }
+                    (outputCloseFailureFor?.invoke(location) ?: outputCloseFailure)?.let { throw it }
                 }
             }
         }
@@ -96,6 +108,7 @@ internal class FailureTrackingFileSystem(private val delegate: TrinoFileSystem =
 
     override fun deleteFile(location: Location) {
         deleted.add(location)
+        deleteFailureFor?.invoke(location)?.let { throw it }
         delegate.deleteFile(location)
     }
 

@@ -177,7 +177,13 @@ class TestDucklakeMergeFailures {
             if (failure is IOException) assertion.isInstanceOf(UncheckedIOException::class.java).hasCause(failure)
             else assertion.isSameAs(failure)
             assertThat(fs.openedOutputs).hasSize(1)
-            assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
+            if (DucklakeTrinoApi.supportsOutputStreamAbort) {
+                assertThat(fs.abortedOutputs).containsAll(fs.openedOutputs)
+                assertThat(fs.closedOutputs).isEmpty()
+            }
+            else {
+                assertThat(fs.closedOutputs).containsAll(fs.openedOutputs)
+            }
         }
     }
 

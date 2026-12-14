@@ -14,6 +14,7 @@
 package dev.brikk.ducklake.trino.plugin
 
 import io.airlift.slice.Slice
+import io.trino.filesystem.TrinoOutputStream
 import io.trino.parquet.ParquetTypeUtils
 import io.trino.spi.connector.ConnectorMergeSink
 import io.trino.spi.connector.ConnectorMergeTableHandle
@@ -31,6 +32,8 @@ import io.trino.spi.statistics.ComputedStatistics
 import io.trino.spi.type.Type
 import org.apache.parquet.format.Statistics
 import org.apache.parquet.io.ColumnIO
+import java.io.IOException
+import java.io.OutputStream
 import java.util.Optional
 
 /** Compile-time adapters: no reflection, relaxed SPI checks, or cross-version jar mixing. */
@@ -73,6 +76,24 @@ internal object DucklakeTrinoApi {
 
     /** Parquet format 1.18.1 (Trino 484 BOM) exposes Statistics.nan_count. */
     const val supportsParquetStatNanCount: Boolean = true
+
+    /**
+     * Trino 484 provides [TrinoOutputStream.abort], which forwards through `TrackingOutputStream`
+     * and `CacheOutputStream` to the concrete stream (`LocalOutputStream` closes and deletes;
+     * `S3OutputStream` discards buffered/multipart uploads without PUTting or overwriting
+     * preexisting objects; `MemoryOutputStream` discards its buffer without committing).
+     */
+    const val supportsOutputStreamAbort: Boolean = true
+
+    @Throws(IOException::class)
+    fun abortOutputStream(stream: OutputStream): Boolean {
+        if (stream is TrinoOutputStream) {
+            stream.abort()
+            return true
+        }
+        stream.close()
+        return false
+    }
 
     fun parquetStatNanCount(statistics: Statistics): Long? =
         if (statistics.isSetNan_count()) statistics.nan_count else null

@@ -33,10 +33,16 @@ class TestParquetFileWriterAbort {
     private val location = Location.of("memory:///table/ducklake-partial.parquet")
 
     @Test
-    fun abortDeletesThePartialFile() {
+    fun abortDiscardsPartialOutputOn484AndFailsClosedWithoutDeleteOn483() {
         val fileSystem = MemoryFileSystem()
         writerWithOneRow(fileSystem).abort()
-        assertThat(fileSystem.newInputFile(location).exists()).isFalse()
+        if (DucklakeTrinoApi.supportsOutputStreamAbort) {
+            assertThat(fileSystem.newInputFile(location).exists()).isFalse()
+        }
+        else {
+            // Trino 483 has no TrinoOutputStream.abort(): closes stream without deleting storage.
+            assertThat(fileSystem.newInputFile(location).exists()).isTrue()
+        }
     }
 
     @Test

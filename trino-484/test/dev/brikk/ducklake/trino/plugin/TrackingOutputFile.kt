@@ -15,9 +15,15 @@ import io.trino.filesystem.TrinoOutputStream
 import io.trino.memory.context.AggregatedMemoryContext
 import java.io.OutputStream
 
-internal fun trackingOutputFile(delegate: TrinoOutputFile, wrap: (OutputStream) -> OutputStream): TrinoOutputFile =
+internal fun trackingOutputFile(
+    delegate: TrinoOutputFile,
+    beforeCreate: () -> Unit = {},
+    onAbort: () -> Unit = {},
+    wrap: (OutputStream) -> OutputStream,
+): TrinoOutputFile =
     object : TrinoOutputFile by delegate {
         override fun create(memoryContext: AggregatedMemoryContext): TrinoOutputStream {
+            beforeCreate()
             val stream = delegate.create(memoryContext)
             val tracked = wrap(stream)
             return object : TrinoOutputStream() {
@@ -25,7 +31,10 @@ internal fun trackingOutputFile(delegate: TrinoOutputFile, wrap: (OutputStream) 
                 override fun write(buffer: ByteArray, offset: Int, length: Int) = tracked.write(buffer, offset, length)
                 override fun flush() = tracked.flush()
                 override fun close() = tracked.close()
-                override fun abort() = stream.abort()
+                override fun abort() {
+                    onAbort()
+                    stream.abort()
+                }
             }
         }
     }

@@ -15,10 +15,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] RV-02: procedures check only EXECUTE. Inject `ConnectorAccessControl` and check the
   target table's write/admin permission before catalog or filesystem work
   (`DucklakeProcedureSupport.resolveTable`); test a principal with EXECUTE but no INSERT.
-- [ ] RV-X09: procedures skip the encrypted-catalog refusal that table reads have, and
-  `rewrite_data_files` reads data before the catalog's write gate. Refuse before reading data.
-- [ ] RV-14e: change-feed functions skip the same encrypted-catalog refusal
-  (`AbstractChangeFeedTableFunction.analyze`).
 
 ### Values, history and transactions
 

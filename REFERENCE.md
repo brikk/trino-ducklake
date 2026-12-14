@@ -28,6 +28,7 @@ Set these in `etc/catalog/<catalog>.properties` on the Trino nodes.
 | `ducklake.cleanup.batch-size` | `256` | Selected requests per `cleanup_old_files` call and reference page size for `cleanup_old_files` and `remove_orphan_files`; range 1–1024 |
 | `ducklake.cleanup.max-reference-files` | `1000000` | Retained-reference work budget per `cleanup_old_files` call and aggregate reference/filesystem traversal budget per `remove_orphan_files` call; range 1–10000000 |
 | `ducklake.read.max-physical-rows` | `1000000` | Most live inlined rows `flush_inlined_data` loads for one table; range 1–10000000 |
+| `ducklake.write.max-open-partition-writers` | `64` | Maximum active partition writers per page sink; range 1–1024. Evicted partitions roll into new files; completed fragment metadata remains until finish |
 | `ducklake.temporal-partition-encoding` | `calendar` | Deprecated compatibility setting; `epoch` is for legacy catalogs |
 | `ducklake.temporal-partition-encoding-read-leniency` | `true` | Deprecated legacy-encoding read compatibility |
 

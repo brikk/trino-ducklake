@@ -147,8 +147,6 @@ Unsupported capability that fails loudly, missing work bounds, or missing covera
 
 ### Bounds and performance
 
-- [ ] RV-25a: partitioned INSERT keeps one open writer per partition seen, and per-page arrays
-  grow with historical partition count (`DucklakePageSink`). Cap active writers.
 - [ ] RV-25b: sorted INSERT buffers the whole input and sorts at finish without spill.
 - [ ] RV-25c: MERGE keeps positions as boxed lists, full lineage arrays, a `TreeSet` union and
   one delete page per file (`DucklakeMergeSink`). Use bitmaps and chunked output.

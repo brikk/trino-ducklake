@@ -58,6 +58,8 @@ class TestDucklakeRemoveOrphanFiles : AbstractTestQueryFramework() {
         val config = DucklakeTestCatalogEnvironment.createPostgresCatalog(dbName, dataDir.toUri().toString())
         dev.brikk.ducklake.catalog.JdbcDucklakeCatalog(config.toCatalogConfig()).use { it.createSchema("test_schema") }
         return DucklakeQueryRunner.builder().useCatalog(config)
+            .addConnectorProperty("fs.local.enabled", "true")
+            .addConnectorProperty("local.location", "/")
             .addConnectorProperty("ducklake.maintenance.admin-users", "user")
             .addConnectorProperty("ducklake.remove-orphan-files.storage-root-ownership", "dedicated")
             .build()

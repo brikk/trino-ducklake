@@ -15,6 +15,7 @@ package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.trino.plugin.DucklakeStorageRootRegistry.RegisteredCatalogRoot
+import dev.brikk.ducklake.trino.plugin.DucklakeStorageRootRegistry.StorageRootContext
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.local.LocalFileSystemFactory
 import io.trino.filesystem.manager.FileSystemConfig
@@ -89,6 +90,54 @@ class TestDucklakeCatalogMaintenanceStorageRoutes {
                     "node-1", "self_cat", UUID.randomUUID(), qualifiedRoot, bareRoot,
                     { throw AssertionError("An unqualified scan root has no proven filesystem context") })
         }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("unqualified storage root", "scan root")
+    }
+
+    @Test
+    fun fileSweepCannotTraverseLinkIntoSiblingRetainedData() {
+        val warehouse = Files.createDirectory(tempDir.resolve("warehouse"))
+        val sibling = Files.createDirectory(tempDir.resolve("sibling"))
+        val retained = Files.writeString(sibling.resolve("ducklake-retained.parquet"), "sibling data")
+        val orphan = Files.writeString(warehouse.resolve("ducklake-orphan.parquet"), "orphan")
+        Files.setLastModifiedTime(retained, FileTime.from(Instant.EPOCH))
+        Files.setLastModifiedTime(orphan, FileTime.from(Instant.EPOCH))
+        val alias = Files.createSymbolicLink(warehouse.resolve("alias"), sibling)
+
+        val nativeConfig = FileSystemConfig().setLocalEnabled(true)
+        val registry = DucklakeStorageRootRegistry()
+        registry.register(RegisteredCatalogRoot(
+                nodeId = "node-1",
+                catalogName = "sibling_cat",
+                registrationId = UUID.randomUUID(),
+                visitRoots = { _, visit ->
+                    visit("file:///sibling/")
+                    visit("file:///sibling/ducklake-retained.parquet")
+                },
+                contextSupplier = { StorageRootContext(nativeConfig, localRootPath = tempDir) }))
+        val hadoopRoot = warehouse.toUri().toString()
+        val failOnCreate = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem =
+                throw AssertionError("A Hadoop-backed file sweep must not create a filesystem")
+        }
+        val hadoopProcedure = procedure(hadoopRoot, hadoopRoot, registry,
+                FileSystemConfig().setHadoopEnabled(true), failOnCreate)
+        for (dryRun in listOf(false, true)) {
+            assertTrinoExceptionThrownBy { sweep(hadoopProcedure, dryRun) }
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("requires a verified native local filesystem")
+        }
+
+        val nativeRoot = "file:///warehouse/"
+        val nativeProcedure = procedure(nativeRoot, nativeRoot, registry, nativeConfig,
+                DefaultDucklakeFileSystemFactory(LocalFileSystemFactory(tempDir)))
+        assertTrinoExceptionThrownBy { sweep(nativeProcedure, dryRun = false) }
+                .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("cannot safely traverse symbolic links")
+        assertThat(retained).exists()
+        assertThat(orphan).exists()
+
+        Files.delete(alias)
+        sweep(nativeProcedure, dryRun = false)
+        assertThat(retained).exists()
+        assertThat(orphan).doesNotExist()
     }
 
     @Test

@@ -413,15 +413,14 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         checkNotCancelled()
         val scanLocation = Location.of(plan.scanRoot)
         val scheme = scanLocation.scheme().orElse("")
-        val isNativeLocal = fileSystemConfig.isLocalEnabled && (scheme == "local" || scheme == "file")
-        if (!isNativeLocal) {
+        if (!scheme.equals("local", ignoreCase = true) && !scheme.equals("file", ignoreCase = true)) {
             return enumerateViaFileIterator(fileSystem, scanLocation, plan, cutoff)
         }
         val nativeLocal = resolveVerifiedNativeLocal(session, fileSystem, scheme)
         if (nativeLocal != null) {
             return enumerateLocalDirectoryBounded(fileSystem, localRootFrom(nativeLocal), scanLocation, plan, cutoff)
         }
-        if (options.allowCustomLocalIterator) {
+        if (options.allowCustomLocalIterator && fileSystemConfig.isLocalEnabled) {
             return enumerateViaFileIterator(fileSystem, scanLocation, plan, cutoff)
         }
         throw TrinoException(NOT_SUPPORTED,

@@ -34,6 +34,8 @@ class TestDucklakeEncryptedCatalogGuard : AbstractDucklakeCrossEngineTest() {
     override fun createQueryRunner(): QueryRunner =
         DucklakeQueryRunner.builder()
                 .useIsolatedCatalog(isolatedCatalogName(), qualifyDataPath = true)
+                .addConnectorProperty("fs.local.enabled", "true")
+                .addConnectorProperty("local.location", "/")
                 .addConnectorProperty("ducklake.maintenance.admin-users", "user")
                 .addConnectorProperty("ducklake.remove-orphan-files.storage-root-ownership", "dedicated")
                 .build()

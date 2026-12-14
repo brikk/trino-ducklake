@@ -169,7 +169,7 @@ class DucklakeStorageRootRegistry {
                         configuredLocal.toAbsolutePath().normalize() != verifiedLocalRoot.toAbsolutePath().normalize())
                 return StorageRootContext(
                         fileSystemConfig = fileSystemConfig,
-                        localRootPath = verifiedLocalRoot ?: configuredLocal,
+                        localRootPath = verifiedLocalRoot,
                         localRootConflict = conflict)
             }
         }
@@ -193,8 +193,7 @@ class DucklakeStorageRootRegistry {
             val scheme = rootScheme(location)
             return when (scheme) {
                 "s3", "s3a", "s3n" -> canonicalizeS3(location, label)
-                "local" -> canonicalizeNativeLocal(location, context(), label)
-                "file" -> canonicalizeFile(location, context(), label)
+                "local", "file" -> canonicalizeNativeLocal(location, context(), label)
                 "" -> unsupportedUnqualifiedRoot(label)
                 "gs" -> canonicalizeGcs(location, label)
                 "abfs", "abfss", "wasb", "wasbs" -> canonicalizeAzure(location, label)
@@ -240,30 +239,17 @@ class DucklakeStorageRootRegistry {
                 context: StorageRootContext,
                 label: String,
         ): CanonicalRoot {
+            val scheme = location.scheme().orElseThrow()
+            if (scheme != "local" && scheme != "file") {
+                failIsolation("local/file storage root for $label requires a lowercase scheme for verified routing")
+            }
             if (!context.fileSystemConfig.isLocalEnabled) {
-                failIsolation("local scheme requires fs.local.enabled=true for $label")
+                failIsolation("local/file storage root for $label requires a verified native local filesystem")
             }
             requireNoLocalAuthority(location, label)
             val baseRoot = requireVerifiedLocalBaseRoot(context, label)
             val cleanPath = cleanCanonicalRelativePath(location.path(), label)
             return canonicalHostLocal(baseRoot, cleanPath, label)
-        }
-
-        private fun canonicalizeFile(
-                location: Location,
-                context: StorageRootContext,
-                label: String,
-        ): CanonicalRoot {
-            requireNoLocalAuthority(location, label)
-            val cleanPath = cleanCanonicalRelativePath(location.path(), label)
-            if (context.fileSystemConfig.isLocalEnabled) {
-                val baseRoot = requireVerifiedLocalBaseRoot(context, label)
-                return canonicalHostLocal(baseRoot, cleanPath, label)
-            }
-            if (!context.fileSystemConfig.isHadoopEnabled) {
-                failIsolation("file scheme has no verified local or Hadoop filesystem for $label")
-            }
-            return canonicalHostLocal(Path.of("/"), cleanPath, label)
         }
 
         // Native Trino local filesystems require an explicit scheme. Bare paths use Hadoop's
@@ -470,10 +456,11 @@ class DucklakeCatalogStorageRootHandle internal constructor(
             return null
         }
         val factory = fileSystemFactory as? DefaultDucklakeFileSystemFactory ?: return null
-        val localFs = factory.verifiedNativeLocalFileSystem(identity, "local")
-                ?: factory.verifiedNativeLocalFileSystem(identity, "file")
-                ?: return null
-        return localFs.toFilePath(Location.of("local:///__ducklake_root_probe__")).parent
+        val localFs = factory.verifiedNativeLocalFileSystem(identity, "local") ?: return null
+        val fileFs = factory.verifiedNativeLocalFileSystem(identity, "file") ?: return null
+        val localRoot = localFs.toFilePath(Location.of("local:///__ducklake_root_probe__")).parent
+        val fileRoot = fileFs.toFilePath(Location.of("file:///__ducklake_root_probe__")).parent
+        return localRoot.takeIf { it == fileRoot }
     }
 
     companion object {

@@ -519,7 +519,7 @@ class TestDucklakeCatalogMaintenanceAccessControl : AbstractTestQueryFramework()
                 .setDataPath(configuredDataPath)
         JdbcDucklakeCatalog(config.toCatalogConfig()).use { it.createSchema(SCHEMA) }
         val props = DucklakeTestCatalogEnvironment.connectorProperties(config) +
-                mapOf("fs.hadoop.enabled" to "true") +
+                mapOf("fs.local.enabled" to "true", "local.location" to "/") +
                 extraProperties
         runner.createCatalog(catalogName, "ducklake", props)
         return CatalogFixture(catalogName, config, dataDir)

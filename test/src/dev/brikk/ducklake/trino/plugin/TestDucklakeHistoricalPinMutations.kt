@@ -57,7 +57,8 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
     override fun createQueryRunner(): QueryRunner {
         isolatedConfig = createIsolatedCatalogConfig("historical-pin-mutations")
         baseConnectorProperties = DucklakeTestCatalogEnvironment.connectorProperties(isolatedConfig) +
-                mapOf("fs.hadoop.enabled" to "true", "ducklake.maintenance.admin-users" to "user")
+                mapOf("fs.hadoop.enabled" to "true", "fs.local.enabled" to "true", "local.location" to "/",
+                        "ducklake.maintenance.admin-users" to "user")
 
         val defaultSession = testSessionBuilder()
                 .setCatalog(UNPINNED_CATALOG)
@@ -458,7 +459,8 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
 
             // Dedicated non-overlapping catalog control for remove_orphan_files.
             val dedicatedProps = DucklakeTestCatalogEnvironment.connectorProperties(createIsolatedCatalogConfig("historical-pin-dedicated-orphan")) +
-                    mapOf("fs.hadoop.enabled" to "true", "ducklake.maintenance.admin-users" to "user",
+                    mapOf("fs.hadoop.enabled" to "true", "fs.local.enabled" to "true", "local.location" to "/",
+                            "ducklake.maintenance.admin-users" to "user",
                             "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated")
             val dedicated = "ducklake_unpinned_orphan_ctrl"
             queryRunner.createCatalog(dedicated, "ducklake", dedicatedProps)

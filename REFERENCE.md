@@ -301,7 +301,9 @@ outcomes rather than returning structured result tables.
   Sibling metadata checks support direct PostgreSQL, MySQL, and file-backed DuckDB catalogs.
   Use qualified storage URIs for orphan sweeping. Unqualified paths, including absolute paths,
   are refused because Hadoop's effective default filesystem can come from the classpath.
-  Native local storage uses `local:///` (or `file:///` when routed to the configured native local filesystem).
+  Local orphan sweeps accept `local:///` and `file:///` only through Trino's verified native
+  local filesystem, which the sweep traverses without following symlinks. Hadoop-backed
+  `file:///` paths are refused before listing.
   `remove_orphan_files` refuses any HDFS location found during isolation checks, including
   configured warehouse roots and sibling locations. Supporting HDFS requires an API that
   verifies namespace and inode identity across endpoint aliases and reserved paths.

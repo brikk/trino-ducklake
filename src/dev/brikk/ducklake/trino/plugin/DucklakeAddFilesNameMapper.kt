@@ -318,14 +318,21 @@ internal class DucklakeAddFilesNameMapper(
                 ))
             }
             val primitive = parquetField.asPrimitiveType()
-            val source: Type = parquetPrimitiveToTrino(primitive, parquetName)
-            val requiredUnsignedDigits = DucklakeParquetPromotedCoercion.unsignedDecimalMinIntegerDigits(primitive)
-            if (targetType is DecimalType && requiredUnsignedDigits != null) {
-                DucklakeAddFilesTypeChecker.checkUnsignedDecimalCompatible(
-                        targetType, requiredUnsignedDigits, parquetName, fileName, tableName)
+            val isParquetInterval = DucklakeParquetPromotedCoercion.isIntervalLeaf(primitive)
+            val isTargetInterval = target.columnType.equals("interval", ignoreCase = true)
+            if (isParquetInterval || isTargetInterval) {
+                checkIntervalCompatible(primitive, isParquetInterval, isTargetInterval, target, targetType, parquetName)
             }
             else {
-                DucklakeAddFilesTypeChecker.checkCompatible(targetType, source, parquetName, fileName, tableName)
+                val source: Type = parquetPrimitiveToTrino(primitive, parquetName)
+                val requiredUnsignedDigits = DucklakeParquetPromotedCoercion.unsignedDecimalMinIntegerDigits(primitive)
+                if (targetType is DecimalType && requiredUnsignedDigits != null) {
+                    DucklakeAddFilesTypeChecker.checkUnsignedDecimalCompatible(
+                            targetType, requiredUnsignedDigits, parquetName, fileName, tableName)
+                }
+                else {
+                    DucklakeAddFilesTypeChecker.checkCompatible(targetType, source, parquetName, fileName, tableName)
+                }
             }
             // Record one leaf stats target per matched parquet primitive. Upstream's
             // MapColumnStats keys these by the catalog field_id (target.columnId()),
@@ -349,6 +356,30 @@ internal class DucklakeAddFilesNameMapper(
                     "Column \"%s\" in file \"%s\" is a group but table column has primitive type %s",
                     parquetName, fileName, targetType.displayName
             ))
+        }
+    }
+
+    private fun checkIntervalCompatible(
+            primitive: PrimitiveType,
+            isParquetInterval: Boolean,
+            isTargetInterval: Boolean,
+            target: DucklakeColumn,
+            targetType: Type,
+            parquetName: String) {
+        val reason = when {
+            !isParquetInterval ->
+                "expected interval, found ${parquetPrimitiveToTrino(primitive, parquetName).displayName}"
+            !isTargetInterval || targetType !is VarcharType || !targetType.isUnbounded ->
+                "expected ${target.columnType}, found interval"
+            primitive.primitiveTypeName != PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY ||
+                    primitive.typeLength != DucklakeParquetPromotedCoercion.INTERVAL_BYTE_LENGTH ->
+                "invalid Parquet INTERVAL physical type $primitive " +
+                        "(expected FIXED_LEN_BYTE_ARRAY(${DucklakeParquetPromotedCoercion.INTERVAL_BYTE_LENGTH}))"
+            else -> null
+        }
+        if (reason != null) {
+            throw DucklakeAddFilesException(
+                    "Failed to map column \"$parquetName\" from file \"$fileName\" to table \"$tableName\": $reason")
         }
     }
 

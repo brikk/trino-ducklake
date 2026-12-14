@@ -13,6 +13,9 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.airlift.slice.Slice
+import io.airlift.slice.Slices
+import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.spi.TrinoException
@@ -41,17 +44,22 @@ import io.trino.spi.type.TinyintType.TINYINT
 import io.trino.spi.type.Type
 import io.trino.spi.type.TypeUtils.readNativeValue
 import io.trino.spi.type.TypeUtils.writeNativeValue
+import io.trino.spi.type.VarbinaryType.VARBINARY
+import io.trino.spi.type.VarcharType
+import io.trino.spi.type.VarcharType.VARCHAR
 import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.IntervalLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation
 import org.apache.parquet.schema.PrimitiveType
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import java.math.BigInteger
+import java.util.Locale
 
 /**
- * Coerces a Parquet-decoded [Block] from a physical pre-promotion or unsigned [readType] that
- * `trino-parquet` decodes natively into the catalog's [targetType].
+ * Coerces a Parquet-decoded [Block] from a physical pre-promotion, unsigned, or interval [readType]
+ * that `trino-parquet` decodes natively into the catalog's [targetType].
  *
  * Used for conversions that `trino-parquet`'s `ColumnReaderFactory` does not perform accurately:
  *  - unsigned `INT32` (`INTEGER(8/16/32, false)`) -> `BIGINT` (avoiding signed sign-extension)
@@ -60,6 +68,8 @@ import java.math.BigInteger
  *  - signed/unsigned `INT32` / `INT64` -> `REAL` / `DOUBLE`
  *  - `INT32 (DATE)` -> `TIMESTAMP(p)` (all short and long precisions)
  *  - `INT64 (TIMESTAMP(MILLIS))` -> long `TIMESTAMP(p) WITH TIME ZONE` (e.g. DuckLake `timestamptz`)
+ *  - `FIXED_LEN_BYTE_ARRAY(12) (INTERVAL)` -> `VARCHAR` (decoded into DuckDB interval text rather
+ *    than leaking raw 12-byte binary payloads)
  *
  * Nested containers (`ROW`, `ARRAY`, `MAP`) wrap child coercions so coerced fields inside structs,
  * lists, and maps decode identically while preserving NULLs at every level.
@@ -88,6 +98,15 @@ internal object DucklakeParquetPromotedCoercion {
     private const val UINT16_MAX_DIGITS = 5
     private const val UINT32_MAX_DIGITS = 10
     private const val UINT64_MAX_DIGITS = 20
+    internal const val INTERVAL_BYTE_LENGTH = 12
+    private const val MONTHS_PER_YEAR = 12
+    private const val MICROS_PER_MILLI = 1_000L
+    private const val MICROS_PER_SECOND = 1_000_000L
+    private const val SECONDS_PER_HOUR = 3_600L
+    private const val SECONDS_PER_MINUTE = 60L
+
+    internal fun isIntervalLeaf(physicalType: PrimitiveType?): Boolean =
+        physicalType?.logicalTypeAnnotation is IntervalLogicalTypeAnnotation
 
     /**
      * Minimum decimal integer digits (`precision - scale`) required to represent every value of an
@@ -123,6 +142,9 @@ internal object DucklakeParquetPromotedCoercion {
     fun primitiveCoercion(targetType: Type, physicalType: PrimitiveType): DucklakeBlockCoercion? {
         val primitiveName = physicalType.primitiveTypeName
         val annotation = physicalType.logicalTypeAnnotation
+        if (annotation is IntervalLogicalTypeAnnotation) {
+            return intervalCoercion(targetType, physicalType)
+        }
         return when (targetType) {
             TINYINT, SMALLINT, INTEGER, BIGINT -> integerTargetCoercion(targetType, physicalType)
             is DecimalType -> unsignedIntToDecimalCoercion(targetType, physicalType)
@@ -130,6 +152,7 @@ internal object DucklakeParquetPromotedCoercion {
             DOUBLE -> integerToFloatingCoercion(DOUBLE, primitiveName, annotation)
             is TimestampType -> dateToTimestampCoercion(targetType, primitiveName, annotation)
             is TimestampWithTimeZoneType -> timestampMillisToLongTimestampTzCoercion(targetType, primitiveName, annotation)
+            is VarcharType -> varcharTargetCoercion(targetType, physicalType)
             else -> null
         }
     }
@@ -252,6 +275,98 @@ internal object DucklakeParquetPromotedCoercion {
         }
         return TimestampMillisToLongTimestampTz(targetType)
     }
+
+    private fun intervalCoercion(targetType: Type, physicalType: PrimitiveType): DucklakeBlockCoercion {
+        if (physicalType.primitiveTypeName != PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY ||
+                physicalType.typeLength != INTERVAL_BYTE_LENGTH) {
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    "Cannot read Parquet INTERVAL column '${physicalType.name}' ($physicalType) as $targetType: " +
+                            "expected FIXED_LEN_BYTE_ARRAY($INTERVAL_BYTE_LENGTH)")
+        }
+        if (targetType !is VarcharType || !targetType.isUnbounded) {
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    "Cannot read Parquet INTERVAL column '${physicalType.name}' ($physicalType) as $targetType")
+        }
+        return ParquetIntervalToVarchar
+    }
+
+    private fun varcharTargetCoercion(targetType: VarcharType, physicalType: PrimitiveType): DucklakeBlockCoercion? {
+        if (physicalType.primitiveTypeName == PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY) {
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    "Cannot read Parquet FIXED_LEN_BYTE_ARRAY column '${physicalType.name}' ($physicalType) as $targetType")
+        }
+        return null
+    }
+
+    /**
+     * Decodes a 12-byte little-endian Parquet `INTERVAL` (`FIXED_LEN_BYTE_ARRAY(12)`) payload into
+     * DuckDB's `Interval::ToString` text representation.
+     *
+     * Matches DuckDB's `ParquetIntervalToInterval`: bytes 0..3 and 4..7 are loaded as 32-bit
+     * little-endian signed months and days, while bytes 8..11 are loaded as an unsigned 32-bit
+     * millisecond count widened to signed 64-bit microseconds (`uint32 * 1000`).
+     */
+    internal fun decodeParquetIntervalToText(slice: Slice): String {
+        if (slice.length() != INTERVAL_BYTE_LENGTH) {
+            throw TrinoException(
+                    GENERIC_INTERNAL_ERROR,
+                    "Corrupt Parquet INTERVAL payload: expected $INTERVAL_BYTE_LENGTH bytes, got ${slice.length()}")
+        }
+        val months = readLittleEndianInt(slice, 0)
+        val days = readLittleEndianInt(slice, 4)
+        val millis = Integer.toUnsignedLong(readLittleEndianInt(slice, 8))
+        return formatDuckdbInterval(months, days, millis * MICROS_PER_MILLI)
+    }
+
+    /**
+     * Formats `(months, days, micros)` using DuckDB's `Interval::ToString` grammar, handling mixed
+     * signs, fractional-second trailing-zero trimming, and `Int.MIN_VALUE` / `Long.MIN_VALUE`
+     * without signed-negation overflow.
+     */
+    internal fun formatDuckdbInterval(months: Int, days: Int, micros: Long): String {
+        val years = months / MONTHS_PER_YEAR
+        val remMonths = months % MONTHS_PER_YEAR
+        val parts = ArrayList<String>(4)
+        if (years != 0) {
+            parts += if (years == 1 || years == -1) "$years year" else "$years years"
+        }
+        if (remMonths != 0) {
+            parts += if (remMonths == 1 || remMonths == -1) "$remMonths month" else "$remMonths months"
+        }
+        if (days != 0) {
+            parts += if (days == 1 || days == -1) "$days day" else "$days days"
+        }
+        if (micros != 0L || parts.isEmpty()) {
+            parts += formatIntervalMicros(micros)
+        }
+        return parts.joinToString(" ")
+    }
+
+    private fun formatIntervalMicros(micros: Long): String {
+        val negative = micros < 0L
+        // Unsigned 64-bit magnitude handles Long.MIN_VALUE (-2^63 -> unsigned 2^63) without overflow.
+        val absMicros = if (negative) -micros else micros
+        val totalSeconds = java.lang.Long.divideUnsigned(absMicros, MICROS_PER_SECOND)
+        val fracMicros = java.lang.Long.remainderUnsigned(absMicros, MICROS_PER_SECOND)
+        val hours = java.lang.Long.divideUnsigned(totalSeconds, SECONDS_PER_HOUR)
+        val remSeconds = java.lang.Long.remainderUnsigned(totalSeconds, SECONDS_PER_HOUR)
+        val minutes = remSeconds / SECONDS_PER_MINUTE
+        val seconds = remSeconds % SECONDS_PER_MINUTE
+        val base = String.format(Locale.ROOT, "%s%02d:%02d:%02d", if (negative) "-" else "", hours, minutes, seconds)
+        if (fracMicros == 0L) {
+            return base
+        }
+        return "$base.${fracMicros.toString().padStart(6, '0').trimEnd('0')}"
+    }
+
+    private fun readLittleEndianInt(slice: Slice, offset: Int): Int =
+        (slice.getByte(offset).toInt() and UNSIGNED_BYTE_MASK) or
+                ((slice.getByte(offset + 1).toInt() and UNSIGNED_BYTE_MASK) shl 8) or
+                ((slice.getByte(offset + 2).toInt() and UNSIGNED_BYTE_MASK) shl 16) or
+                ((slice.getByte(offset + 3).toInt() and UNSIGNED_BYTE_MASK) shl 24)
 
     internal fun unsignedIntToLong(raw: Int, bitWidth: Int): Long = when (bitWidth) {
         8 -> (raw and UNSIGNED_BYTE_MASK).toLong()
@@ -460,6 +575,20 @@ internal object DucklakeParquetPromotedCoercion {
             else targetType.writeObject(
                     builder,
                     LongTimestampWithTimeZone.fromEpochMillisAndFraction(BIGINT.getLong(source, position), 0, UTC_KEY))
+        }
+    }
+
+    private object ParquetIntervalToVarchar : DucklakeBlockCoercion {
+        override val readType: Type = VARBINARY
+        override val targetType: Type = VARCHAR
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+            }
+            else {
+                VARCHAR.writeSlice(builder, Slices.utf8Slice(decodeParquetIntervalToText(VARBINARY.getSlice(source, position))))
+            }
         }
     }
 

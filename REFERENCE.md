@@ -305,8 +305,9 @@ outcomes rather than returning structured result tables.
   local filesystem, which the sweep traverses without following symlinks. Hadoop-backed
   `file:///` paths are refused before listing. Native local ownership and listing checks use
   filesystem file keys as well as real paths. A missing reference uses the identity of its
-  nearest existing parent directory and the remaining relative path. The sweep refuses
-  native paths whose filesystem identity cannot be verified.
+  nearest existing parent directory and the remaining relative path. The final sibling check
+  compares the bounded set of candidate file and ancestor directory keys, including the scan
+  root, with sibling ownership. The sweep refuses native paths whose identity cannot be verified.
   On the same Trino server, `add_files` holds shared storage access from file validation
   through commit; orphan deletion holds exclusive access across the final isolation check.
   `remove_orphan_files` refuses any HDFS location found during isolation checks, including

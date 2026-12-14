@@ -21,7 +21,11 @@ import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 
 /** Resolves comparison keys on the host without changing catalog or filesystem operation paths. */
-internal object DucklakeLocalPathIdentity {
+internal class DucklakeLocalPathIdentity(
+        private val readAttributes: (Path) -> BasicFileAttributes = {
+            Files.readAttributes(it, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        },
+) {
     sealed interface Identity
 
     data class Existing(val fileKey: Any, val directory: Boolean) : Identity
@@ -45,8 +49,7 @@ internal object DucklakeLocalPathIdentity {
         if (existing.isEmpty() && missing.isEmpty()) return false
         var parent = path.parent
         while (parent != null) {
-            val directory = readIdentity(parent)
-            if (!directory.directory) throw IOException("Native local ancestor is not a directory: $parent")
+            val directory = readDirectoryIdentity(parent)
             if (directory in existing ||
                     (missing.isNotEmpty() && Missing(directory.fileKey, parent.relativize(path).toString()) in missing)) {
                 return true
@@ -54,6 +57,25 @@ internal object DucklakeLocalPathIdentity {
             parent = parent.parent
         }
         return false
+    }
+
+    /** Read each candidate ancestor once, including the scan root and the host filesystem root. */
+    fun candidateDirectoryKeys(parents: Set<Path>, beforeRead: (Path) -> Unit): Set<Existing> {
+        val verifiedPaths = mutableSetOf<Path>()
+        val identities = mutableSetOf<Existing>()
+        for (start in parents) {
+            var ancestor: Path? = start
+            while (ancestor != null && ancestor !in verifiedPaths) {
+                if (verifiedPaths.size >= MAX_CANDIDATE_ANCESTORS) {
+                    throw IOException("Native local candidate ancestor limit ($MAX_CANDIDATE_ANCESTORS) exceeded")
+                }
+                beforeRead(ancestor)
+                identities.add(readDirectoryIdentity(ancestor))
+                verifiedPaths.add(ancestor)
+                ancestor = ancestor.parent
+            }
+        }
+        return identities
     }
 
     private fun resolveThroughExistingParent(target: Path): Resolved {
@@ -82,11 +104,16 @@ internal object DucklakeLocalPathIdentity {
     }
 
     private fun readIdentity(path: Path): Existing {
-        val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        val attributes = readAttributes(path)
         val key = attributes.fileKey()
         if (attributes.isSymbolicLink || key == null) throw IOException("No stable native local file key for $path")
         return Existing(key, attributes.isDirectory)
     }
+
+    private fun readDirectoryIdentity(path: Path): Existing =
+        readIdentity(path).also {
+            if (!it.directory) throw IOException("Native local ancestor is not a directory: $path")
+        }
 
     private fun realPathIfPresent(path: Path): Path? =
         try {
@@ -102,4 +129,9 @@ internal object DucklakeLocalPathIdentity {
                 null
             }
         }
+
+    companion object {
+        val NATIVE = DucklakeLocalPathIdentity()
+        private const val MAX_CANDIDATE_ANCESTORS = 100_000
+    }
 }

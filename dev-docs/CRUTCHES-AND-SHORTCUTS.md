@@ -51,6 +51,8 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   `add_files` takes shared access before testing file existence and holds it through commit.
   Native local ownership and listing checks use filesystem file keys in addition to real paths.
   Missing references use the nearest existing parent's file key and the unresolved suffix.
+  Final sibling isolation checks a bounded set of candidate file keys and ancestor directory
+  keys so a directory alias cannot hide a retained dataset's ownership.
   An unpublished connector remains tracked
   until shutdown. The procedure refuses unqualified paths because Trino routes them through
   Hadoop's default filesystem, which can come from classpath resources. `local:///` and `file:///`

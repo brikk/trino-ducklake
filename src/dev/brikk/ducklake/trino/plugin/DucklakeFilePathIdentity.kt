@@ -25,7 +25,13 @@ import java.io.IOException
 import java.nio.file.Path
 
 /** Comparison keys only: never rewrite a catalog path or a filesystem deletion target. */
-class DucklakeFilePathIdentity @Inject constructor(private val config: FileSystemConfig) {
+class DucklakeFilePathIdentity internal constructor(
+        private val config: FileSystemConfig,
+        private val localIdentity: DucklakeLocalPathIdentity,
+) {
+    @Inject
+    constructor(config: FileSystemConfig) : this(config, DucklakeLocalPathIdentity.NATIVE)
+
     data class Key(val namespace: String, val path: String) {
         fun directoryPrefix(): Key = copy(path = if (path.isEmpty() || path.endsWith('/')) path else "$path/")
 
@@ -67,12 +73,15 @@ class DucklakeFilePathIdentity @Inject constructor(private val config: FileSyste
         val key = key(path)
         if (key.namespace != "local") return OrphanKey(key)
         val root = localRoot.value ?: unsupported("native local paths without a verified filesystem root")
-        val canonical = verifyLocalIdentity(path) { DucklakeLocalPathIdentity.resolve(root, key.path) }
+        val canonical = verifyLocalIdentity(path) { localIdentity.resolve(root, key.path) }
         return OrphanKey(key.copy(path = canonical.path), canonical)
     }
 
     internal fun hasOwnedLocalAncestor(local: Resolved, directories: Set<Existing>, missing: Set<Missing>): Boolean =
-        verifyLocalIdentity(local.path) { DucklakeLocalPathIdentity.hasOwnedAncestor(local.realPath, directories, missing) }
+        verifyLocalIdentity(local.path) { localIdentity.hasOwnedAncestor(local.realPath, directories, missing) }
+
+    internal fun candidateDirectoryKeys(parents: Set<Path>, beforeRead: (Path) -> Unit): Set<Existing> =
+        verifyLocalIdentity("candidate ancestor directories") { localIdentity.candidateDirectoryKeys(parents, beforeRead) }
 
     private inline fun <T> verifyLocalIdentity(path: String, resolve: () -> T): T =
         try {

@@ -37,8 +37,11 @@ import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
 import java.sql.DriverManager
 import java.time.Instant
@@ -114,6 +117,62 @@ class TestDucklakeCatalogMaintenanceImports {
             assertThat(scheduledAlias).exists()
             assertThat(orphan).doesNotExist()
         }
+    }
+
+    @Test
+    fun nativeSweepRefusesAliasOfRetainedSiblingLanceDirectory() {
+        val warehouse = Files.createDirectory(tempDir.resolve("warehouse")).toRealPath()
+        val alias = Files.createDirectories(warehouse.resolve("ducklake-alias.lance")).toRealPath()
+        val member = agedParquet(Files.createDirectory(alias.resolve("data")).resolve("part-0.lance"))
+        val orphan = agedParquet(warehouse.resolve("ducklake-unrelated.parquet"))
+        val siblingConfig = catalogConfig("sibling")
+        JdbcDucklakeCatalog(siblingConfig.toCatalogConfig()).use { sibling ->
+            val tableId = createTable(sibling)
+            val dataset = Files.createDirectories(tempDir.resolve("sibling/ducklake-retained.lance")).toRealPath()
+            val retained = agedParquet(Files.createDirectory(dataset.resolve("data")).resolve("part-0.lance"))
+            sibling.commitInsert(tableId, listOf(DucklakeWriteFragment("local:///sibling/ducklake-retained.lance",
+                    false, "lance", Files.size(retained), 0L, 1L, emptyList(), emptyMap(), null, null)))
+            val handle = handle("sibling_cat", sibling, siblingConfig)
+            handle.register()
+            try {
+                assertThat(alias).isNotEqualTo(dataset)
+                val visited = mutableSetOf<Path>()
+                val simulatedBindMount = DucklakeLocalPathIdentity { path ->
+                    visited.add(path)
+                    // A directory bind mount preserves the file key but has its own real path.
+                    Files.readAttributes(if (path == alias) dataset else path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                }
+                assertTrinoExceptionThrownBy { sweepWarehouse(DucklakeFilePathIdentity(fsConfig, simulatedBindMount)) }
+                        .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("overlaps DuckLake catalog 'sibling_cat'")
+                assertThat(visited).contains(alias, warehouse, tempDir.toRealPath(), warehouse.root)
+                assertThat(member).exists()
+                assertThat(orphan).exists()
+
+                val unknownAncestor = DucklakeLocalPathIdentity { path ->
+                    if (path == alias) throw IOException("ancestor identity unavailable")
+                    Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                }
+                assertTrinoExceptionThrownBy { sweepWarehouse(DucklakeFilePathIdentity(fsConfig, unknownAncestor)) }
+                        .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("candidate ancestor directories")
+                assertThat(member).exists()
+                assertThat(orphan).exists()
+
+                // Without the simulated alias the two datasets have different directory keys.
+                sweepWarehouse(DucklakeFilePathIdentity(fsConfig))
+                assertThat(member).doesNotExist()
+                assertThat(orphan).doesNotExist()
+                assertThat(retained).exists()
+            }
+            finally {
+                handle.unregister()
+            }
+        }
+    }
+
+    private fun sweepWarehouse(pathIdentity: DucklakeFilePathIdentity) {
+        val root = "local:///warehouse/"
+        sweepProcedure("self_cat", stubOrphanSweepCatalog(root), sweepConfig().setDataPath(root), pathIdentity)
+                .removeOrphanFiles(session, accessControl, null, null, "7d", false)
     }
 
     @Test
@@ -257,9 +316,14 @@ class TestDucklakeCatalogMaintenanceImports {
     private fun handle(name: String, catalog: DucklakeCatalog, config: DucklakeConfig) =
         DucklakeCatalogStorageRootHandle(registry, "node-1", name, catalog, config, emptyMap(), fsConfig, factory)
 
-    private fun sweepProcedure(name: String, catalog: DucklakeCatalog, config: DucklakeConfig) =
+    private fun sweepProcedure(
+            name: String,
+            catalog: DucklakeCatalog,
+            config: DucklakeConfig,
+            pathIdentity: DucklakeFilePathIdentity = DucklakeFilePathIdentity(fsConfig),
+    ) =
         DucklakeRemoveOrphanFilesProcedure(
-                catalog, factory, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle(name, catalog, config))
+                catalog, factory, config, pathIdentity, fsConfig, handle(name, catalog, config))
 
     private fun sweepConfig() = DucklakeConfig()
             .setMaintenanceAdminUsers("maint_user").setRemoveOrphanFilesStorageRootOwnership("dedicated")

@@ -89,7 +89,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    ([DucklakeCatalog.listScheduledFileReferencePage]).
  *  - Checks registered sibling connectors' warehouse, retained ownership and scheduled file paths
  *    before enumeration and again afterward under a registration lock held through deletion.
- *    Sibling location checks have their own bounded page, item, and path-size budgets.
+ *    The final check also compares the file keys of native local candidates and their ancestors
+ *    to protect sibling-owned files and directories reached through aliases. Ancestor checks are
+ *    bounded, and sibling location checks have their own page, item, and path-size budgets.
  *  - Aggregate traversal across retained data/delete references, scheduled references, and listed
  *    filesystem entries is bounded by `ducklake.cleanup.max-reference-files` (paged in chunks of
  *    `ducklake.cleanup.batch-size`), and resolved path lengths and aggregate resolved path sizes
@@ -224,9 +226,13 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         val batch = findOrphans(session, fileSystem, plan, cutoff)
         storageRootHandle.withExclusiveStorageAccess {
             checkNotCancelled()
+            val directoryKeys = pathIdentity.candidateDirectoryKeys(batch.localParents) {
+                checkNotCancelled()
+                plan.budget.chargePath(requireBoundedPath(it.toString()))
+            }
             // Catalogs may mount and sibling locations may change while the filesystem is listed.
             storageRootHandle.validateOrphanSweepIsolation(
-                    plan.catalogRoot, plan.scanRoot, session.identity, isolationBudget, batch.localFiles)
+                    plan.catalogRoot, plan.scanRoot, session.identity, isolationBudget, batch.localFiles + directoryKeys)
             applyBatch(fileSystem, plan, batch, dryRun)
         }
     }
@@ -641,6 +647,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
     ) {
         private val orphans = mutableListOf<Location>()
         private val localFiles = mutableSetOf<Existing>()
+        private val localParents = mutableSetOf<Path>()
         private var limitReached = false
 
         fun inspect(entry: FileEntry) {
@@ -658,7 +665,10 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                     !plan.known.protects(key)) {
                 if (orphans.size < MAX_ORPHANS_PER_CALL) {
                     orphans.add(entry.location())
-                    (key.local?.identity as? Existing)?.let { localFiles.add(it) }
+                    key.local?.let { local ->
+                        localFiles.add(local.identity as Existing)
+                        localParents.add(checkNotNull(local.realPath.parent) { "Deletion candidate has no parent directory" })
+                    }
                 }
                 else {
                     limitReached = true
@@ -666,7 +676,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             }
         }
 
-        fun toBatch(): OrphanBatch = OrphanBatch(orphans, limitReached, localFiles)
+        fun toBatch(): OrphanBatch = OrphanBatch(orphans, limitReached, localFiles, localParents)
     }
 
     private fun isProvenMissingRoot(
@@ -841,6 +851,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             val orphans: List<Location>,
             val limitReached: Boolean,
             val localFiles: Set<Existing> = emptySet(),
+            val localParents: Set<Path> = emptySet(),
     )
 
     companion object {

@@ -87,7 +87,7 @@ class DucklakeStorageRootRegistry {
             selfScanRootRaw: String?,
             selfContext: () -> StorageRootContext,
             budget: Budget = Budget(DucklakeCleanupLimits.MAX_BATCH_SIZE, 1000, 1_000_000) {},
-            deletionFileKeys: Set<Existing> = emptySet(),
+            deletionPathKeys: Set<Existing> = emptySet(),
     ) = withSharedStorageAccess {
         val context by lazy(LazyThreadSafetyMode.NONE, selfContext)
         val selfCatalogRoot = canonicalizeRoot(selfCatalogRootRaw, "catalog '$selfCatalogName' data_path") { context }
@@ -107,7 +107,7 @@ class DucklakeStorageRootRegistry {
                 // The scan root is already proven to be under the catalog root.
                 val localIdentity = siblingRoot.localIdentity
                 if (selfCatalogRoot.overlaps(siblingRoot) ||
-                        (localIdentity is Existing && localIdentity in deletionFileKeys)) {
+                        (localIdentity is Existing && localIdentity in deletionPathKeys)) {
                     failIsolation(
                             "catalog '$selfCatalogName' storage root potentially overlaps DuckLake catalog " +
                                     "'${sibling.catalogName}' on this Trino server; refusing remove_orphan_files")
@@ -356,7 +356,7 @@ class DucklakeStorageRootRegistry {
 
         private fun canonicalHostLocal(baseRoot: Path, cleanRelativePath: String, label: String): CanonicalRoot {
             val canonical = try {
-                DucklakeLocalPathIdentity.resolve(baseRoot, cleanRelativePath)
+                DucklakeLocalPathIdentity.NATIVE.resolve(baseRoot, cleanRelativePath)
             }
             catch (e: IOException) {
                 failIsolation("cannot resolve canonical local path for $label: ${e.message}", e)
@@ -416,7 +416,7 @@ class DucklakeCatalogStorageRootHandle internal constructor(
             scanRootRaw: String?,
             identity: ConnectorIdentity,
             budget: Budget,
-            deletionFileKeys: Set<Existing> = emptySet(),
+            deletionPathKeys: Set<Existing> = emptySet(),
     ) {
         configuredDataPath?.takeIf { it.isNotBlank() }?.let {
             DucklakeStorageRootRegistry.checkConfiguredRoot(it, catalogName)
@@ -429,7 +429,7 @@ class DucklakeCatalogStorageRootHandle internal constructor(
                 selfScanRootRaw = scanRootRaw,
                 selfContext = { resolveContext(identity) },
                 budget = budget,
-                deletionFileKeys = deletionFileKeys)
+                deletionPathKeys = deletionPathKeys)
     }
 
     private fun resolveContext(identity: ConnectorIdentity): DucklakeStorageRootRegistry.StorageRootContext {

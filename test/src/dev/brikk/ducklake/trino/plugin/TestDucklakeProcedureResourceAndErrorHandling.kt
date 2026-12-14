@@ -436,7 +436,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
                 "resolveSchemaVersionSnapshot" -> 1L
                 "getTableColumns" -> listOf(idColumn)
                 "getAllColumnsWithParentage" -> listOf(idColumn)
-                "getInlinedChangesBetween" -> changes
+                "getInlinedChangesBetweenDecoded" -> changes
                 "getInlinedFileDeletesBetween" -> emptyList<Any>()
                 "getPartitionSpecs" -> emptyList<Any>()
                 "getDataPath" -> "memory:///warehouse"

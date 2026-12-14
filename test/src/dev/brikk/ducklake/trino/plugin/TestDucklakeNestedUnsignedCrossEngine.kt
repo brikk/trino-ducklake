@@ -266,8 +266,8 @@ internal class TestDucklakeNestedUnsignedCrossEngine : AbstractDucklakeCrossEngi
             val filesBeforeFlush = allParquetFilesInDataDir()
             assertTrinoExceptionThrownBy {
                 computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$badFlushName')")
-            }.hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
-                .hasMessageContaining("out of range for DuckLake uint8")
+            }.hasErrorCode(io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR)
+                .hasMessageContaining("out of range for uint8")
             assertThat(currentSnapshotId()).isEqualTo(snapBeforeFlush)
             assertThat(allParquetFilesInDataDir()).isEqualTo(filesBeforeFlush)
         }

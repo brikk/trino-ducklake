@@ -73,11 +73,10 @@ internal class DucklakeInlinedPageSourceFactory(
             rowCount = Math.toIntExact(inlineCount)
         }
         else {
-            // Only NULL virtuals (e.g. SELECT $path) or pure COUNT(*): query one column for the count.
-            val countRows: List<List<Any?>> = catalog.readInlinedData(
-                    inlinedSplit.tableId, inlinedSplit.schemaVersion, inlinedSplit.snapshotId, listOf(tableColumns.first()))
+            // Only NULL virtuals (e.g. SELECT $path) or pure COUNT(*): count rows without reading payloads.
             convertedRealRows = emptyList()
-            rowCount = countRows.size
+            rowCount = Math.toIntExact(
+                catalog.countInlinedRows(inlinedSplit.tableId, inlinedSplit.schemaVersion, inlinedSplit.snapshotId))
         }
 
         val outputTypes: List<Type> = ducklakeColumns.map { it.columnType }

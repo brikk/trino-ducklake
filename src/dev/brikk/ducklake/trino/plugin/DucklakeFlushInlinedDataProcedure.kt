@@ -489,12 +489,14 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             tableId: Long,
             readSnapshotId: Long,
             metadata: VersionMetadata): VersionRows? {
-        val changes = catalog.getInlinedChangesBetween(
-                tableId,
-                metadata.registration.schemaVersion,
-                0L,
-                readSnapshotId,
-                metadata.rawTopLevelColumns.map { it.columnId })
+        val changes = translatingCatalogExceptions {
+            catalog.getInlinedChangesBetweenDecoded(
+                    tableId,
+                    metadata.registration.schemaVersion,
+                    0L,
+                    readSnapshotId,
+                    metadata.rawTopLevelColumns.map { it.columnId })
+        }
         if (changes.isEmpty()) {
             return null
         }
@@ -519,7 +521,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         val types = version.columns.map { it.columnType }
         val rows = version.changes.map { change ->
             change.values.indices.map { index ->
-                DucklakeInlinedValueConverter.convertJdbcValue(change.values[index], types[index])
+                DucklakeDecodedValueConverter.convert(change.values[index], types[index])
             }
         }
         val rowIds = version.changes.map { it.rowId }

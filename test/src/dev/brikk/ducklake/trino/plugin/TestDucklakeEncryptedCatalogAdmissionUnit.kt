@@ -641,7 +641,7 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
                 }
                 "countInlinedRows" -> 1L
                 "resolveSchemaVersionSnapshot" -> 5L
-                "getInlinedChangesBetween" -> listOf(DucklakeInlinedChangeRow(10L, 2L, null, listOf(99L)))
+                "getInlinedChangesBetweenDecoded" -> listOf(DucklakeInlinedChangeRow(10L, 2L, null, listOf(99L)))
                 "getInlinedFileDeletesBetween" -> emptyList<Any>()
                 "getInlinedDeletes" -> emptyMap<Long, Set<Long>>()
                 "hasInlinedDeletes", "hasPartialDeleteFilesRequiringSnapshotFilter" -> false

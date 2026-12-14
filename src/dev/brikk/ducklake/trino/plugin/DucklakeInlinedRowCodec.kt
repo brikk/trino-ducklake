@@ -15,39 +15,42 @@ package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeColumn
+import dev.brikk.ducklake.catalog.DucklakeException
 import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
 import io.trino.spi.type.Type
 
 /**
- * Inlined-row value encoding, which follows the catalog's metadata format: a format-1.1 catalog
- * returns decoded values already projected to the target stable-ID schema, a format-1.0 catalog
- * the JDBC text/primitive encoding of the row's own schema era.
+ * Inlined-row value codec. Both format-1.1 and legacy format-1.0 catalogs consume catalog-decoded
+ * values (`readInlinedDataDecoded` / `getInlinedChangesBetweenDecoded`): format-1.1 already
+ * projects to the target stable-ID schema, while format-1.0 decodes present columns under their
+ * source era (and leaves era-absent columns NULL on CDC), so legacy reads apply identity-based
+ * nested field projection and era-absent initial-default fallback on top of decoded values.
  */
-internal sealed class DucklakeInlinedRowCodec {
-    abstract fun readRows(split: DucklakeInlinedSplit, columns: List<DucklakeColumn>): List<List<Any?>>
+internal sealed class DucklakeInlinedRowCodec(protected val catalog: DucklakeCatalog) {
+    fun readRows(split: DucklakeInlinedSplit, columns: List<DucklakeColumn>): List<List<Any?>> =
+        translateCatalog {
+            catalog.readInlinedDataDecoded(split.tableId, split.schemaVersion, split.snapshotId, columns)
+        }
 
-    abstract fun changesBetween(
+    fun changesBetween(
             tableId: Long,
             schemaVersion: Long,
             startSnapshot: Long,
             endSnapshot: Long,
-            columnIds: List<Long>): List<DucklakeInlinedChangeRow>
+            columnIds: List<Long>): List<DucklakeInlinedChangeRow> =
+        translateCatalog {
+            catalog.getInlinedChangesBetweenDecoded(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
+        }
 
-    /** Converts raw inlined rows of [split] to Trino-native values of [realColumns]. */
+    /** Converts catalog-decoded inlined rows of [split] to Trino-native values of [realColumns]. */
     abstract fun convertRows(
             split: DucklakeInlinedSplit,
             realColumns: List<DucklakeColumnHandle>,
             realTypes: List<Type>,
             rawRows: List<List<Any?>>): List<List<Any?>>
 
-    private class Decoded(private val catalog: DucklakeCatalog) : DucklakeInlinedRowCodec() {
-        override fun readRows(split: DucklakeInlinedSplit, columns: List<DucklakeColumn>) =
-            catalog.readInlinedDataDecoded(split.tableId, split.schemaVersion, split.snapshotId, columns)
-
-        override fun changesBetween(tableId: Long, schemaVersion: Long, startSnapshot: Long, endSnapshot: Long, columnIds: List<Long>) =
-            catalog.getInlinedChangesBetweenDecoded(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
-
-        // The opt-in catalog tier already validates and projects to the TARGET stable-ID
+    private class TargetDecoded(catalog: DucklakeCatalog) : DucklakeInlinedRowCodec(catalog) {
+        // The opt-in 1.1 catalog tier already validates and projects to the TARGET stable-ID
         // schema, including initial defaults and decoded nested/temporal values. Reapplying
         // the legacy source-era name/default adapter would project the same evolution twice.
         override fun convertRows(
@@ -60,18 +63,15 @@ internal sealed class DucklakeInlinedRowCodec {
             }
     }
 
-    private class Jdbc(private val catalog: DucklakeCatalog, private val columnTrees: DucklakeColumnTreeCache) : DucklakeInlinedRowCodec() {
-        override fun readRows(split: DucklakeInlinedSplit, columns: List<DucklakeColumn>) =
-            catalog.readInlinedData(split.tableId, split.schemaVersion, split.snapshotId, columns)
-
-        override fun changesBetween(tableId: Long, schemaVersion: Long, startSnapshot: Long, endSnapshot: Long, columnIds: List<Long>) =
-            catalog.getInlinedChangesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
-
+    private class LegacyDecoded(
+            catalog: DucklakeCatalog,
+            private val columnTrees: DucklakeColumnTreeCache) : DucklakeInlinedRowCodec(catalog) {
         /**
-         * Identity-mapped nested text parsing, and era-default substitution: rows inlined under an
-         * era that PREDATES a column must project the column's `initial_default` (upstream issue
-         * 1135 semantics, same rule as the parquet missing-column path). readInlinedData returns
-         * NULL for era-absent columns.
+         * Identity-mapped nested projection and era-default fallback over catalog-decoded values:
+         * on format-1.0, present columns are decoded under their source era (so struct maps carry
+         * source-era field names), and `getInlinedChangesBetweenDecoded` returns NULL for
+         * era-absent columns. Reuse catalog-decoded defaults when already populated by
+         * `readInlinedDataDecoded`, and project `initial_default` when era-absent values are NULL.
          */
         override fun convertRows(
                 split: DucklakeInlinedSplit,
@@ -80,20 +80,20 @@ internal sealed class DucklakeInlinedRowCodec {
                 rawRows: List<List<Any?>>): List<List<Any?>>
         {
             val nestedMappings: Map<Long, InlinedTextFieldMapping> = resolveNestedMappings(split, realColumns)
-            val eraDefaults: Map<Int, Any?> = resolveEraDefaults(split, realColumns)
+            val eraDefaults: Map<Int, Any?> = resolveEraDefaults(split, realColumns, rawRows)
             return rawRows.map { row ->
                 row.indices.map { i ->
-                    if (eraDefaults.containsKey(i)) eraDefaults[i]
-                    else DucklakeInlinedValueConverter.convertJdbcValue(row[i], realTypes[i], nestedMappings[realColumns[i].columnId])
+                    val value = row[i]
+                    if (value == null && eraDefaults.containsKey(i)) eraDefaults[i]
+                    else DucklakeDecodedValueConverter.convert(value, realTypes[i], nestedMappings[realColumns[i].columnId])
                 }
             }
         }
 
         /**
-         * Identity-based nested-field mapping: rows in this split were inlined under schemaVersion's
-         * era; struct text carries era field NAMES. Map era names onto current fields by column_id
-         * (rename/reuse safety) — see [InlinedNestedFieldMapper]. Empty (name-fallback) when no
-         * nested rows are projected or the era cannot be resolved.
+         * Identity-based nested-field mapping: decoded struct maps from format-1.0 carry era field
+         * names. Map era names onto current fields by stable `column_id` (rename/reuse safety and
+         * nested `initial_default`) — see [InlinedNestedFieldMapper].
          */
         private fun resolveNestedMappings(
                 split: DucklakeInlinedSplit,
@@ -111,15 +111,20 @@ internal sealed class DucklakeInlinedRowCodec {
         }
 
         /**
-         * For columns ABSENT at the split's schema-version era (added later via ALTER TABLE ADD
-         * COLUMN), the projected value for every row: the parsed `initial_default` when the column
-         * declares one, else null. Columns present at the era are not in the map.
+         * For columns ABSENT at the split's schema-version era that declare an `initial_default`
+         * and arrived NULL (e.g. format-1.0 CDC `getInlinedChangesBetweenDecoded`), compute the
+         * parsed `initial_default` once per split. Columns present at the era, or already populated
+         * with a catalog-decoded default by `readInlinedDataDecoded`, are omitted.
          */
         private fun resolveEraDefaults(
                 split: DucklakeInlinedSplit,
-                realColumns: List<DucklakeColumnHandle>): Map<Int, Any?>
+                realColumns: List<DucklakeColumnHandle>,
+                rawRows: List<List<Any?>>): Map<Int, Any?>
         {
-            if (realColumns.none { it.initialDefault != null }) {
+            val candidateIndices = realColumns.indices.filter { i ->
+                realColumns[i].initialDefault != null && rawRows.any { it[i] == null }
+            }
+            if (candidateIndices.isEmpty()) {
                 return emptyMap()
             }
             val eraSnapshot: Long = catalog.resolveSchemaVersionSnapshot(split.tableId, split.schemaVersion, split.snapshotId)
@@ -128,7 +133,8 @@ internal sealed class DucklakeInlinedRowCodec {
                     .filter { it.parentColumn == null }
                     .mapTo(mutableSetOf()) { it.columnId }
             val defaults = mutableMapOf<Int, Any?>()
-            realColumns.forEachIndexed { index, handle ->
+            for (index in candidateIndices) {
+                val handle = realColumns[index]
                 val initialDefault = handle.initialDefault
                 if (initialDefault != null && handle.columnId !in eraColumnIds) {
                     defaults[index] = DucklakeReadSupport.parseInitialDefault(handle, initialDefault, "inlined initial_default")
@@ -140,13 +146,22 @@ internal sealed class DucklakeInlinedRowCodec {
 
     /** Selects the codec from the catalog's metadata format at each read. */
     class Selector(private val catalog: DucklakeCatalog, columnTrees: DucklakeColumnTreeCache) {
-        private val decoded: DucklakeInlinedRowCodec = Decoded(catalog)
-        private val jdbc: DucklakeInlinedRowCodec = Jdbc(catalog, columnTrees)
+        private val targetDecoded: DucklakeInlinedRowCodec = TargetDecoded(catalog)
+        private val legacyDecoded: DucklakeInlinedRowCodec = LegacyDecoded(catalog, columnTrees)
 
-        fun codec(): DucklakeInlinedRowCodec = if (catalog.getSpecVersion() == "1.1") decoded else jdbc
+        fun codec(): DucklakeInlinedRowCodec = if (catalog.getSpecVersion() == "1.1") targetDecoded else legacyDecoded
 
         /** The bounded, paged inline reader of a format-1.1 controlled catalog, if this is one. */
         fun controlledReads(): DucklakeControlledReads? =
             (catalog as? DucklakeControlledReads)?.takeIf { catalog.getSpecVersion() == "1.1" }
+    }
+
+    private companion object {
+        inline fun <T> translateCatalog(action: () -> T): T = try {
+            action()
+        }
+        catch (e: DucklakeException) {
+            throw DucklakeCatalogExceptions.translateCatalogException(e)
+        }
     }
 }

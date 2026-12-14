@@ -31,7 +31,6 @@ import io.trino.spi.type.MapType
 import io.trino.spi.type.RowType
 import io.trino.spi.type.SmallintType.SMALLINT
 import io.trino.spi.type.Type
-import io.trino.spi.type.TypeUtils.readNativeValue
 import io.trino.spi.type.VarcharType
 import java.util.Locale
 
@@ -44,10 +43,13 @@ import java.util.Locale
  * widens unsigned types on read (`uint8` -> `SMALLINT`, `uint16` -> `INTEGER`, `uint32` -> `BIGINT`,
  * `uint64` -> `DECIMAL(20, 0)`, `uint128` -> `VARCHAR`); without this checker, a write of e.g.
  * `SMALLINT 300` into a `uint8` column or `STRUCT(u UTINYINT)` field would silently wrap to 44
- * inside DuckDB because Parquet carries only the widened signed physical type. For `MAP` keys
- * containing `uint128`, keys must already be in strict canonical base-10 representation (no leading
- * zeros such as `"01"` or `"00"`) and canonical keys must be unique within each map so DuckDB
- * neither alters key values nor fails on duplicate `UHUGEINT` map keys.
+ * inside DuckDB because Parquet carries only the widened signed physical type. For scalar `uint128`
+ * `MAP` keys, keys must already be in strict canonical base-10 representation (no leading zeros such
+ * as `"01"` or `"00"`) and canonical keys must be unique within each map so DuckDB neither alters
+ * key values nor fails on duplicate `UHUGEINT` map keys. Composite `MAP` keys whose key subtree
+ * contains `uint128` are refused before publication as `NOT_SUPPORTED` because complete DuckDB key
+ * equality across arbitrary sibling types (such as `INTERVAL` `'1 day'` vs `'1 days'`) cannot be
+ * preserved on Trino's widened types.
  *
  * Built once per sink/rewrite writer and short-circuits to a no-op when no column (top-level or
  * nested) contains an unsigned type. When unsigned leaves exist, only channels and nested branches
@@ -194,10 +196,6 @@ class DucklakeUnsignedRangeChecker private constructor(private val checks: List<
             private val rowType: RowType,
             private val fieldChecks: List<IndexedFieldCheck>) : ValueCheck() {
         override val containsUint128: Boolean = fieldChecks.any { it.check.containsUint128 }
-        private val fieldChecksByIndex: Map<Int, ValueCheck> =
-            if (containsUint128) fieldChecks.associate { it.fieldIndex to it.check } else emptyMap()
-
-        fun fieldCheckAt(index: Int): ValueCheck? = fieldChecksByIndex[index]
 
         override fun validate(block: Block, start: Int, end: Int) {
             for (i in start until end) {
@@ -215,7 +213,7 @@ class DucklakeUnsignedRangeChecker private constructor(private val checks: List<
 
     private class ArrayCheck(
             private val arrayType: ArrayType,
-            val elementCheck: ValueCheck) : ValueCheck() {
+            private val elementCheck: ValueCheck) : ValueCheck() {
         override val containsUint128: Boolean = elementCheck.containsUint128
 
         override fun validate(block: Block, start: Int, end: Int) {
@@ -232,11 +230,11 @@ class DucklakeUnsignedRangeChecker private constructor(private val checks: List<
     private class MapCheck(
             private val columnPath: String,
             private val mapType: MapType,
-            val keyCheck: ValueCheck?,
-            val valueCheck: ValueCheck?) : ValueCheck() {
+            private val keyCheck: ValueCheck?,
+            private val valueCheck: ValueCheck?) : ValueCheck() {
         override val containsUint128: Boolean =
             (keyCheck?.containsUint128 == true) || (valueCheck?.containsUint128 == true)
-        private val enforceUniqueCanonicalUint128Keys: Boolean = keyCheck?.containsUint128 == true
+        private val scalarUint128KeyCheck: Uint128Check? = keyCheck as? Uint128Check
 
         override fun validate(block: Block, start: Int, end: Int) {
             for (i in start until end) {
@@ -246,41 +244,30 @@ class DucklakeUnsignedRangeChecker private constructor(private val checks: List<
                 val sqlMap = mapType.getObject(block, i)
                 val rawOffset = sqlMap.rawOffset
                 val rawEnd = rawOffset + sqlMap.size
-                if (enforceUniqueCanonicalUint128Keys && sqlMap.size >= 2) {
-                    validateUniqueCanonicalKeys(sqlMap.rawKeyBlock, rawOffset, rawEnd)
+                val u128KeyCheck = scalarUint128KeyCheck
+                if (u128KeyCheck != null && sqlMap.size >= 2) {
+                    validateUniqueCanonicalUint128Keys(u128KeyCheck, sqlMap.rawKeyBlock, rawOffset, rawEnd)
                 }
                 keyCheck?.validate(sqlMap.rawKeyBlock, rawOffset, rawEnd)
                 valueCheck?.validate(sqlMap.rawValueBlock, rawOffset, rawEnd)
             }
         }
 
-        private fun validateUniqueCanonicalKeys(keyBlock: Block, rawOffset: Int, rawEnd: Int) {
-            val size = rawEnd - rawOffset
-            if (keyCheck is Uint128Check) {
-                val seen = HashSet<String>(size)
-                for (pos in rawOffset until rawEnd) {
-                    if (keyBlock.isNull(pos)) {
-                        continue
-                    }
-                    val canonical = keyCheck.canonicalize(keyBlock, pos)
-                    if (!seen.add(canonical)) {
-                        throw TrinoException(
-                            INVALID_ARGUMENTS,
-                            "Duplicate canonical DuckLake uint128 map key \"$canonical\" for column \"$columnPath.key\"")
-                    }
-                }
-                return
-            }
-            val seen = HashSet<Any?>(size)
+        private fun validateUniqueCanonicalUint128Keys(
+                u128KeyCheck: Uint128Check,
+                keyBlock: Block,
+                rawOffset: Int,
+                rawEnd: Int) {
+            val seen = HashSet<String>(rawEnd - rawOffset)
             for (pos in rawOffset until rawEnd) {
                 if (keyBlock.isNull(pos)) {
                     continue
                 }
-                val canonicalKey = canonicalKeyValue(mapType.keyType, keyCheck, keyBlock, pos)
-                if (!seen.add(canonicalKey)) {
+                val canonical = u128KeyCheck.canonicalize(keyBlock, pos)
+                if (!seen.add(canonical)) {
                     throw TrinoException(
                         INVALID_ARGUMENTS,
-                        "Duplicate canonical DuckLake uint128 map key for column \"$columnPath.key\"")
+                        "Duplicate canonical DuckLake uint128 map key \"$canonical\" for column \"$columnPath.key\"")
                 }
             }
         }
@@ -342,43 +329,19 @@ class DucklakeUnsignedRangeChecker private constructor(private val checks: List<
             return if (checks.isEmpty()) NO_OP else DucklakeUnsignedRangeChecker(checks)
         }
 
-        private fun canonicalKeyValue(type: Type, check: ValueCheck?, block: Block, position: Int): Any? {
-            if (block.isNull(position)) {
-                return null
+        private fun buildMapCheck(
+                path: String,
+                mapType: MapType,
+                keyCheck: ValueCheck?,
+                valueCheck: ValueCheck?): ValueCheck? {
+            if (keyCheck != null && keyCheck.containsUint128 && keyCheck !is Uint128Check) {
+                throw TrinoException(
+                    NOT_SUPPORTED,
+                    "Writing composite MAP key containing DuckLake uint128 for column \"$path.key\" " +
+                        "(${mapType.keyType.displayName}) is not supported because complete DuckDB key equality " +
+                        "cannot be preserved")
             }
-            if (check is Uint128Check) {
-                return check.canonicalize(block, position)
-            }
-            return when (type) {
-                is RowType -> {
-                    val row = type.getObject(block, position)
-                    val rawIndex = row.rawIndex
-                    val rowCheck = check as? RowCheck
-                    type.fields.mapIndexed { idx, field ->
-                        canonicalKeyValue(field.type, rowCheck?.fieldCheckAt(idx), row.getRawFieldBlock(idx), rawIndex)
-                    }
-                }
-                is ArrayType -> {
-                    val elements = type.getObject(block, position)
-                    val arrayCheck = check as? ArrayCheck
-                    List(elements.positionCount) { idx ->
-                        canonicalKeyValue(type.elementType, arrayCheck?.elementCheck, elements, idx)
-                    }
-                }
-                is MapType -> {
-                    val nestedMap = type.getObject(block, position)
-                    val mapCheck = check as? MapCheck
-                    val entries = HashSet<Pair<Any?, Any?>>(nestedMap.size)
-                    for (idx in 0 until nestedMap.size) {
-                        val entryPos = nestedMap.rawOffset + idx
-                        val k = canonicalKeyValue(type.keyType, mapCheck?.keyCheck, nestedMap.rawKeyBlock, entryPos)
-                        val v = canonicalKeyValue(type.valueType, mapCheck?.valueCheck, nestedMap.rawValueBlock, entryPos)
-                        entries.add(k to v)
-                    }
-                    entries
-                }
-                else -> readNativeValue(type, block, position)
-            }
+            return if (keyCheck == null && valueCheck == null) null else MapCheck(path, mapType, keyCheck, valueCheck)
         }
 
         private fun buildColumnNodeCheck(
@@ -427,7 +390,7 @@ class DucklakeUnsignedRangeChecker private constructor(private val checks: List<
                     val valueCheck = valueNode?.let {
                         buildColumnNodeCheck("$path.value", trinoType.valueType, it, childrenByParent, inMapKey)
                     }
-                    if (keyCheck == null && valueCheck == null) null else MapCheck(path, trinoType, keyCheck, valueCheck)
+                    buildMapCheck(path, trinoType, keyCheck, valueCheck)
                 }
                 else -> buildLeafCheck(path, trinoType, catalogNode.columnType, inMapKey)
             }
@@ -493,7 +456,7 @@ class DucklakeUnsignedRangeChecker private constructor(private val checks: List<
                     val valueCheck = valueNode?.let {
                         buildParsedNodeCheck("$path.value", trinoType.valueType, it, inMapKey)
                     }
-                    if (keyCheck == null && valueCheck == null) null else MapCheck(path, trinoType, keyCheck, valueCheck)
+                    buildMapCheck(path, trinoType, keyCheck, valueCheck)
                 }
                 else -> buildLeafCheck(path, trinoType, node.type, inMapKey)
             }

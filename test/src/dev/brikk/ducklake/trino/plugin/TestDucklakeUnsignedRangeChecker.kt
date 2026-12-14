@@ -18,6 +18,7 @@ import dev.brikk.ducklake.catalog.DucklakeColumn
 import io.airlift.slice.Slices
 import io.trino.spi.Page
 import io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.spi.TrinoException
 import io.trino.spi.block.ArrayBlockBuilder
@@ -384,36 +385,79 @@ class TestDucklakeUnsignedRangeChecker {
             }
             .hasMessageContaining("Duplicate canonical")
 
-        // Composite MAP key containing uint128: MAP(ROW(u UHUGEINT, tag VARCHAR), INTEGER).
+        // Composite MAP keys containing uint128 (ROW / ARRAY / MAP) must be refused as NOT_SUPPORTED
+        // because complete DuckDB equality over arbitrary sibling types cannot be preserved.
         val keyRowType = RowType.from(listOf(
             RowType.Field(Optional.of("u"), VARCHAR),
-            RowType.Field(Optional.of("tag"), VARCHAR)))
-        val compMapType = MapType(keyRowType, INTEGER, TYPE_OPERATORS)
-        val compCols = listOf(
+            RowType.Field(Optional.of("d"), VARCHAR)))
+        val compRowMapType = MapType(keyRowType, INTEGER, TYPE_OPERATORS)
+        val compRowCols = listOf(
             catalogCol(30L, null, 0L, "cm", "map"),
             catalogCol(31L, 30L, 0L, "key", "struct"),
             catalogCol(32L, 31L, 0L, "u", "uint128"),
-            catalogCol(33L, 31L, 1L, "tag", "varchar"),
+            catalogCol(33L, 31L, 1L, "d", "interval"),
             catalogCol(34L, 30L, 1L, "value", "int32"))
-        val compChecker = DucklakeUnsignedRangeChecker.build(
-            listOf(DucklakeColumnHandle(30L, "cm", compMapType, true)),
-            compCols)
-        val validComp = buildMapBlock(compMapType, listOf(listOf(
-            listOf("0", "a") to 1,
-            listOf("1", "a") to 2,
-            listOf("1", "b") to 3,
-            listOf(maxU128, "z") to 4)))
-        compChecker.validate(Page(1, validComp))
+        assertUnsupportedCompositeUint128MapKey(
+            listOf(DucklakeColumnHandle(30L, "cm", compRowMapType, true)),
+            compRowCols)
 
-        val dupComp = buildMapBlock(compMapType, listOf(listOf(
-            listOf("1", "a") to 1,
-            listOf("01", "a") to 2)))
-        assertInvalidMapKey(compChecker, dupComp, "Duplicate canonical")
+        val compArrayMapType = MapType(ArrayType(VARCHAR), INTEGER, TYPE_OPERATORS)
+        val compArrayCols = listOf(
+            catalogCol(35L, null, 0L, "am", "map"),
+            catalogCol(36L, 35L, 0L, "key", "list"),
+            catalogCol(37L, 36L, 0L, "element", "uint128"),
+            catalogCol(38L, 35L, 1L, "value", "int32"))
+        assertUnsupportedCompositeUint128MapKey(
+            listOf(DucklakeColumnHandle(35L, "am", compArrayMapType, true)),
+            compArrayCols)
 
-        val singleNonCanonComp = buildMapBlock(compMapType, listOf(listOf(listOf("01", "a") to 1)))
-        assertInvalidMapKey(compChecker, singleNonCanonComp, "Non-canonical")
+        val innerValU128MapType = MapType(VARCHAR, VARCHAR, TYPE_OPERATORS)
+        val compMapKeyType = MapType(innerValU128MapType, INTEGER, TYPE_OPERATORS)
+        val compMapKeyCols = listOf(
+            catalogCol(50L, null, 0L, "mm", "map"),
+            catalogCol(51L, 50L, 0L, "key", "map"),
+            catalogCol(52L, 51L, 0L, "key", "varchar"),
+            catalogCol(53L, 51L, 1L, "value", "uint128"),
+            catalogCol(54L, 50L, 1L, "value", "int32"))
+        assertUnsupportedCompositeUint128MapKey(
+            listOf(DucklakeColumnHandle(50L, "mm", compMapKeyType, true)),
+            compMapKeyCols)
 
-        // Non-key uint128 map values still permit leading zeros (e.g. '001') while rejecting invalid values.
+        // Nested composite uint128 MAP key inside an outer ROW is also refused as NOT_SUPPORTED.
+        val nestedCompRowType = RowType.from(listOf(RowType.Field(Optional.of("cm"), compRowMapType)))
+        val nestedCompRowCols = listOf(
+            catalogCol(60L, null, 0L, "wrap", "struct"),
+            catalogCol(61L, 60L, 0L, "cm", "map"),
+            catalogCol(62L, 61L, 0L, "key", "struct"),
+            catalogCol(63L, 62L, 0L, "u", "uint128"),
+            catalogCol(64L, 62L, 1L, "d", "interval"),
+            catalogCol(65L, 61L, 1L, "value", "int32"))
+        assertUnsupportedCompositeUint128MapKey(
+            listOf(DucklakeColumnHandle(60L, "wrap", nestedCompRowType, true)),
+            nestedCompRowCols)
+
+        // Composite MAP key WITHOUT uint128 (control: MAP(ROW(u UTINYINT, tag VARCHAR), INTEGER)) remains supported.
+        val u8KeyRowType = RowType.from(listOf(
+            RowType.Field(Optional.of("u"), SMALLINT),
+            RowType.Field(Optional.of("tag"), VARCHAR)))
+        val u8CompMapType = MapType(u8KeyRowType, INTEGER, TYPE_OPERATORS)
+        val u8CompCols = listOf(
+            catalogCol(70L, null, 0L, "u8m", "map"),
+            catalogCol(71L, 70L, 0L, "key", "struct"),
+            catalogCol(72L, 71L, 0L, "u", "uint8"),
+            catalogCol(73L, 71L, 1L, "tag", "varchar"),
+            catalogCol(74L, 70L, 1L, "value", "int32"))
+        val u8CompChecker = DucklakeUnsignedRangeChecker.build(
+            listOf(DucklakeColumnHandle(70L, "u8m", u8CompMapType, true)),
+            u8CompCols)
+        val okU8Comp = buildMapBlock(u8CompMapType, listOf(listOf(
+            listOf(0.toShort(), "a") to 1,
+            listOf(255.toShort(), "b") to 2)))
+        u8CompChecker.validate(Page(1, okU8Comp))
+        val badU8Comp = buildMapBlock(u8CompMapType, listOf(listOf(listOf(300.toShort(), "a") to 1)))
+        assertOverflow(u8CompChecker, badU8Comp, "uint8", "300", "255")
+
+        // Non-key uint128 map values (scalar and composite) still permit leading zeros while rejecting invalid values.
         val valMapType = MapType(VARCHAR, VARCHAR, TYPE_OPERATORS)
         val valMapCols = listOf(
             catalogCol(40L, null, 0L, "vm", "map"),
@@ -579,6 +623,17 @@ class TestDucklakeUnsignedRangeChecker {
                 }
                 .hasMessageContaining("uint128")
                 .hasMessageContaining(expectedFragment)
+        }
+
+        private fun assertUnsupportedCompositeUint128MapKey(
+                handles: List<DucklakeColumnHandle>,
+                allColumns: List<DucklakeColumn>) {
+            assertThatThrownBy { DucklakeUnsignedRangeChecker.build(handles, allColumns) }
+                .isInstanceOfSatisfying(TrinoException::class.java) { ex ->
+                    assertThat(ex.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                }
+                .hasMessageContaining("composite MAP key")
+                .hasMessageContaining("uint128")
         }
     }
 }

@@ -56,6 +56,8 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   Native local sweeps require Linux mount information and refuse mount destinations at or below
   the sweep root. Because mount-table source roots are relative to their filesystem, mounted
   subtrees elsewhere also block sweeps rather than assuming their aliases are unrelated.
+  Native ownership and scan locations require verified local backing (ext2/3/4, XFS, or tmpfs).
+  Network and other unverified filesystems can expose aliases with different file keys.
   Operators must keep the mount namespace stable during a sweep.
   An unpublished connector remains tracked
   until shutdown. The procedure refuses unqualified paths because Trino routes them through

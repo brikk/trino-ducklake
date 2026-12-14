@@ -310,7 +310,10 @@ outcomes rather than returning structured result tables.
   root, with sibling ownership. The sweep refuses native paths whose identity cannot be verified.
   Native local sweeps require readable Linux `/proc/self/mountinfo`. They refuse mounts at
   or below the sweep root and any mount of a filesystem subtree in the namespace, even when
-  its destination is elsewhere. The mount table is checked again before deletion.
+  its destination is elsewhere. Native catalog roots, retained paths, and sibling locations must
+  have verifiable backing on ext2, ext3, ext4, XFS, or tmpfs. Network filesystems, FUSE, overlay,
+  unknown filesystem types, and ambiguous stacked mounts are refused for those paths.
+  The mount table is checked again before deletion.
   On the same Trino server, `add_files` holds shared storage access from file validation
   through commit; orphan deletion holds exclusive access across the final isolation check.
   `remove_orphan_files` refuses any HDFS location found during isolation checks, including

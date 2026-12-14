@@ -18,70 +18,94 @@ import java.io.IOException
 import java.io.Reader
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.TreeSet
 
 /** A mounted subtree can hide retained ancestor inodes in either direction of the alias. */
 internal class DucklakeLocalMountTable(
         private val openMountInfo: () -> Reader = { Files.newBufferedReader(Path.of("/proc/self/mountinfo")) },
 ) {
-    data class Snapshot(val sweepRoot: Path, val coveringMounts: Set<String>)
+    data class Mount(val destination: Path, val fileSystemType: String, val record: String)
 
-    fun snapshot(sweepRoot: Path, checkNotCancelled: () -> Unit): Snapshot {
-        val coveringMounts = checkMountInfo(sweepRoot) {
+    data class Snapshot(private val byDestination: Map<Path, List<Mount>>) {
+        private val destinations = byDestination.keys.mapTo(TreeSet()) { it.toString() }
+
+        fun requireVerifiedBacking(path: Path) {
+            var covered = false
+            var ancestor: Path? = path
+            while (ancestor != null) {
+                val mounts = byDestination[ancestor]
+                if (mounts != null) {
+                    if (mounts.size != 1) {
+                        failIsolation("cannot verify backing filesystem for '$path': stacked mounts at '$ancestor'")
+                    }
+                    val mount = mounts.single()
+                    if (mount.fileSystemType !in VERIFIED_LOCAL_FILE_SYSTEMS) {
+                        failIsolation("cannot verify backing filesystem for '$path': " +
+                                "unsupported filesystem '${mount.fileSystemType}' at '$ancestor'")
+                    }
+                    covered = true
+                }
+                ancestor = ancestor.parent
+            }
+            if (!covered) failIsolation("no mount covers native local path '$path'")
+
+            // Directory ownership cannot be proven across a mount below the directory.
+            val nested = if (path == FILESYSTEM_ROOT) {
+                destinations.higher("/")
+            }
+            else {
+                val prefix = "$path/"
+                destinations.ceiling(prefix)?.takeIf { it.startsWith(prefix) }
+            }
+            if (nested != null) failIsolation("nested mount '$nested' under native local path '$path'")
+        }
+
+        fun requireSweepRoot(root: Path) {
+            requireVerifiedBacking(root)
+            if (root in byDestination) {
+                failIsolation("mount at native local sweep root '$root'")
+            }
+        }
+    }
+
+    fun snapshot(checkNotCancelled: () -> Unit): Snapshot =
+        checkMountInfo {
             checkNotCancelled()
             val text = openMountInfo().use { readBounded(it, checkNotCancelled) }
             require(text.endsWith('\n')) { "Empty or incomplete mount table" }
 
-            val covering = mutableSetOf<String>()
+            val mounts = mutableListOf<Mount>()
             for (record in text.dropLast(1).splitToSequence('\n')) {
                 checkNotCancelled()
-                val mount = parseMount(record)
-                val sourceRoot = mount.sourceRoot
-                val destination = mount.destination
-                // The source root is relative to its filesystem, not to the visible namespace.
-                // Disjoint destination prefixes therefore cannot prove that a subtree is unrelated.
-                if (sourceRoot != null && sourceRoot != FILESYSTEM_ROOT) {
-                    failIsolation("mounted filesystem subtree '$sourceRoot' at '$destination' prevents verifying " +
-                            "native local sweep root '$sweepRoot'")
-                }
-                if (destination == sweepRoot) {
-                    failIsolation("mount at native local sweep root '$sweepRoot'")
-                }
-                if (destination.startsWith(sweepRoot)) {
-                    failIsolation("nested mount '$destination' under native local sweep root '$sweepRoot'")
-                }
-                if (sweepRoot.startsWith(destination)) {
-                    require(sourceRoot != null) { "A namespace handle cannot cover the sweep root" }
-                    covering.add(record)
-                }
+                mounts.add(parseMount(record))
             }
-            require(covering.isNotEmpty()) { "No mount covers the verified sweep root" }
-            covering
+            Snapshot(mounts.groupBy { it.destination })
         }
-        return Snapshot(sweepRoot, coveringMounts)
+
+    fun verifyUnchanged(before: Snapshot, sweepRoot: Path?, checkNotCancelled: () -> Unit) {
+        val after = snapshot(checkNotCancelled)
+        sweepRoot?.let(after::requireSweepRoot)
+        if (after != before) {
+            failIsolation("mount table changed while verifying native local storage")
+        }
     }
 
-    fun verifyUnchanged(before: Snapshot, checkNotCancelled: () -> Unit) {
-        if (snapshot(before.sweepRoot, checkNotCancelled) != before) {
-            failIsolation("mount table changed for native local sweep root '${before.sweepRoot}'")
-        }
-    }
-
-    private inline fun <T> checkMountInfo(sweepRoot: Path, action: () -> T): T =
+    private inline fun <T> checkMountInfo(action: () -> T): T =
         try {
             action()
         }
         catch (e: IOException) {
-            unverifiableMountInfo(sweepRoot, e)
+            unverifiableMountInfo(e)
         }
         catch (e: IllegalArgumentException) {
-            unverifiableMountInfo(sweepRoot, e)
+            unverifiableMountInfo(e)
         }
         catch (e: SecurityException) {
-            unverifiableMountInfo(sweepRoot, e)
+            unverifiableMountInfo(e)
         }
 
-    private fun unverifiableMountInfo(root: Path, cause: Exception): Nothing =
-        failIsolation("cannot verify mount table for native local sweep root '$root': ${cause.message}", cause)
+    private fun unverifiableMountInfo(cause: Exception): Nothing =
+        failIsolation("cannot verify mount table for native local storage: ${cause.message}", cause)
 
     private fun readBounded(reader: Reader, checkNotCancelled: () -> Unit): String {
         val buffer = CharArray(8192)
@@ -96,8 +120,6 @@ internal class DucklakeLocalMountTable(
         }
     }
 
-    private data class Mount(val sourceRoot: Path?, val destination: Path)
-
     private fun parseMount(record: String): Mount {
         require(record.length <= MAX_MOUNTINFO_RECORD_CHARS) { "Mountinfo record exceeds the inspection limit" }
         val fields = record.split(' ')
@@ -109,11 +131,19 @@ internal class DucklakeLocalMountTable(
         require(device.size == 2 && device.all { it.toUIntOrNull() != null }) { "Invalid mountinfo device number" }
         require(fields[0].toUIntOrNull() != null && fields[1].toUIntOrNull() != null) { "Invalid mountinfo mount ID" }
         // Kernel namespace handles are files, not aliases into a data filesystem.
+        val destination = decodeMountPath(fields[4])
+        val fileSystemType = fields[separator + 1]
         val source = fields[3]
-        val namespaceHandle = fields[separator + 1] == "nsfs" && fields[separator + 2] == "nsfs" &&
+        val namespaceHandle = fileSystemType == "nsfs" && fields[separator + 2] == "nsfs" &&
                 NAMESPACE_HANDLE.matches(source)
-        val sourceRoot = if (namespaceHandle) null else decodeMountPath(source)
-        return Mount(sourceRoot, decodeMountPath(fields[4]))
+        if (!namespaceHandle) {
+            val sourceRoot = decodeMountPath(source)
+            // The source root is relative to its filesystem, not to the visible namespace.
+            if (sourceRoot != FILESYSTEM_ROOT) {
+                failIsolation("mounted filesystem subtree '$sourceRoot' at '$destination' prevents verifying native local storage")
+            }
+        }
+        return Mount(destination, fileSystemType, record)
     }
 
     private fun decodeMountPath(encoded: String): Path {
@@ -146,6 +176,9 @@ internal class DucklakeLocalMountTable(
     private companion object {
         val FILESYSTEM_ROOT: Path = Path.of("/")
         val NAMESPACE_HANDLE = Regex("[a-z_]+:\\[[0-9]+\\]")
+        // Local kernel filesystems with native device/inode identity. A network client,
+        // userspace driver, or overlay can expose aliases with different file keys.
+        val VERIFIED_LOCAL_FILE_SYSTEMS = setOf("ext2", "ext3", "ext4", "xfs", "tmpfs")
         const val MAX_MOUNTINFO_CHARS = 4 * 1024 * 1024
         const val MAX_MOUNTINFO_RECORD_CHARS = 128 * 1024
     }

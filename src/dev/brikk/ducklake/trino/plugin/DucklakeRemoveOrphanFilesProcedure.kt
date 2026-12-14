@@ -105,9 +105,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    checks [TrinoFileSystem.directoryExists], and streams lazily via [Files.newDirectoryStream]
  *    while charging every entry and path (including directories and vanished entries) before stat,
  *    rejecting literal backslashes and any symbolic links under the root (even pointing within
- *    root). The native sweep refuses mounted filesystem subtrees and mounts at or below the
- *    sweep root, and rechecks mount information before deletion. Unknown local wrappers fail
- *    closed without invoking eager `LocalFileIterator`.
+ *    root). The sweep requires verified local backing filesystems for native paths, refuses
+ *    mounted subtrees and mounts at or below the native sweep root, and rechecks mount
+ *    information before deletion. Unknown local wrappers fail closed without invoking eager
+ *    `LocalFileIterator`.
  *  - Before live deletion, rechecks a fresh catalog head snapshot and aborts with
  *    [TRANSACTION_CONFLICT] if the head advanced during enumeration (closing the window where an
  *    already-aged file was committed via `add_files` while listing). This is not a cross-engine
@@ -234,7 +235,8 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             }
             // Catalogs may mount and sibling locations may change while the filesystem is listed.
             storageRootHandle.validateOrphanSweepIsolation(
-                    plan.catalogRoot, plan.scanRoot, session.identity, isolationBudget, batch.localFiles + directoryKeys)
+                    plan.catalogRoot, plan.scanRoot, session.identity, isolationBudget, batch.localFiles + directoryKeys,
+                    plan::verifyLocalBacking)
             applyBatch(fileSystem, plan, batch, dryRun)
         }
     }
@@ -269,12 +271,15 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             throw TrinoException(GENERIC_USER_ERROR,
                     "remove_orphan_files cannot resolve a bounded scan path; no files were deleted")
         }
-        storageRootHandle.validateOrphanSweepIsolation(root, scanRoot, session.identity, isolationBudget)
+        val mounts = lazy(LazyThreadSafetyMode.NONE) { options.localMountTable.snapshot(::checkNotCancelled) }
+        storageRootHandle.validateOrphanSweepIsolation(root, scanRoot, session.identity, isolationBudget) {
+            mounts.value.requireVerifiedBacking(it)
+        }
         val localRoot = lazy(LazyThreadSafetyMode.NONE) { storageRootHandle.localRootForComparison(session.identity) }
         val known = KnownOwnership()
         val budget = TraversalBudget(maxReferenceFiles, options.maxResolvedPathChars)
-        val rootKey = cleanupKey(scanRoot, localRoot, budget).path
-        val plan = OwnershipPlan(snapshotId, root, scanRoot, rootKey, scopeLabel, localRoot, known, budget)
+        val rootKey = cleanupKey(scanRoot, localRoot, budget) { mounts.value.requireVerifiedBacking(it) }.path
+        val plan = OwnershipPlan(snapshotId, root, scanRoot, rootKey, scopeLabel, localRoot, known, budget, mounts)
         collectRetainedReferences(plan)
         collectScheduledReferences(plan)
         plan
@@ -310,7 +315,9 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                 val page = catalog.listRetainedFileReferencePage(kind, afterId, limit)
                 checkPageBounds(page.size, limit, remaining, "$kind reference")
                 for (reference in page) {
-                    val key = cleanupKey(resolveCleanupReference(reference.pathRef, plan.catalogRoot), plan.localRoot, budget)
+                    val key = cleanupKey(
+                            resolveCleanupReference(reference.pathRef, plan.catalogRoot), plan.localRoot, budget,
+                            plan::verifyLocalBacking)
                     // One representative suffices: opaque namespaces cannot mix with any other.
                     pathIdentity.validateNamespaces(listOf(plan.rootKey, key.path))
                     plan.known.add(key)
@@ -338,7 +345,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             checkPageBounds(page.size, limit, remaining, "scheduled reference")
             for (reference in page) {
                 val resolved = resolveCleanupFilePath(reference.path, reference.pathIsRelative, plan.catalogRoot)
-                val key = cleanupKey(resolved, plan.localRoot, budget)
+                val key = cleanupKey(resolved, plan.localRoot, budget, plan::verifyLocalBacking)
                 pathIdentity.validateNamespaces(listOf(plan.rootKey, key.path))
                 plan.known.add(key)
             }
@@ -381,7 +388,9 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                                 "to $currentSnapshotId during sweep; no files were deleted")
             }
         }
-        batch.mounts?.let { options.localMountTable.verifyUnchanged(it, ::checkNotCancelled) }
+        if (plan.mounts.isInitialized()) {
+            options.localMountTable.verifyUnchanged(plan.mounts.value, batch.nativeSweepRoot, ::checkNotCancelled)
+        }
         if (orphans.isEmpty()) {
             log.info("remove_orphan_files: no orphans for %s", plan.scopeLabel)
             return
@@ -506,7 +515,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             rejectSymlinksUnderRoot(normalizedRoot, target, scanLocation)
             val realRoot = normalizedRoot.toRealPath()
             val realSweepRoot = realRoot.resolve(normalizedRoot.relativize(target))
-            val mounts = options.localMountTable.snapshot(realSweepRoot, ::checkNotCancelled)
+            plan.mounts.value.requireSweepRoot(realSweepRoot)
             if (!fileSystem.directoryExists(scanLocation).orElse(true) || !validateLocalTarget(target, realSweepRoot)) {
                 return OrphanBatch(emptyList(), false)
             }
@@ -522,7 +531,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                 }
                 visitLocalChild(frame.iterator.next(), frame.depth, context)
             }
-            return collector.toBatch().copy(mounts = mounts)
+            return collector.toBatch().copy(nativeSweepRoot = realSweepRoot)
         }
         catch (e: DirectoryIteratorException) {
             throw listFailure(plan.scopeLabel, e)
@@ -749,10 +758,18 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         return false
     }
 
-    private fun cleanupKey(path: String?, localRoot: Lazy<Path?>, budget: TraversalBudget): OrphanKey {
+    private fun cleanupKey(
+            path: String?,
+            localRoot: Lazy<Path?>,
+            budget: TraversalBudget,
+            verifyLocalBacking: (Path) -> Unit,
+    ): OrphanKey {
         val bounded = requireBoundedPath(path)
         budget.chargePath(bounded)
-        return pathIdentity.orphanKey(bounded, localRoot).also { chargeCanonicalPath(bounded, it, budget) }
+        return pathIdentity.orphanKey(bounded, localRoot).also {
+            chargeCanonicalPath(bounded, it, budget)
+            it.local?.realPath?.let(verifyLocalBacking)
+        }
     }
 
     private fun chargeCanonicalPath(path: String, key: OrphanKey, budget: TraversalBudget) {
@@ -848,14 +865,17 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             val localRoot: Lazy<Path?>,
             val known: KnownOwnership,
             val budget: TraversalBudget,
-    )
+            val mounts: Lazy<DucklakeLocalMountTable.Snapshot>,
+    ) {
+        fun verifyLocalBacking(path: Path) = mounts.value.requireVerifiedBacking(path)
+    }
 
     private data class OrphanBatch(
             val orphans: List<Location>,
             val limitReached: Boolean,
             val localFiles: Set<Existing> = emptySet(),
             val localParents: Set<Path> = emptySet(),
-            val mounts: DucklakeLocalMountTable.Snapshot? = null,
+            val nativeSweepRoot: Path? = null,
     )
 
     companion object {

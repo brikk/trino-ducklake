@@ -289,7 +289,57 @@ class TestDucklakeCatalogMaintenanceImports {
                     .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("cannot verify mount table")
             assertThat(orphan).exists()
         }
+        for (fileSystemType in listOf("nfs", "cifs", "fuse.sshfs", "overlay", "unknownfs")) {
+            val backing = "3 1 0:80 / ${escapeMountPath(tempDir.toRealPath())} rw - $fileSystemType source rw\n"
+            assertTrinoExceptionThrownBy { sweepWarehouse(DucklakeLocalMountTable { StringReader(noBindMounts() + backing) }) }
+                    .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("unsupported filesystem '$fileSystemType'")
+            assertThat(orphan).exists()
+        }
     }
+
+    @Test
+    fun nativeSweepRefusesSeparateNfsMountsOfSameExport() {
+        val sweepDir = Files.createDirectories(tempDir.resolve("nfs-a/warehouse")).toRealPath()
+        val candidate = agedParquet(sweepDir.resolve("ducklake-shared.parquet"))
+        val siblingConfig = catalogConfig("nfs-b/warehouse")
+        val siblingDir = tempDir.resolve("nfs-b/warehouse").toRealPath()
+        val retained = agedParquet(siblingDir.resolve(candidate.fileName))
+        // Model separate nosharecache mounts: the same export-relative filename has distinct file keys.
+        assertThat(Files.isSameFile(candidate, retained)).isFalse()
+        JdbcDucklakeCatalog(siblingConfig.toCatalogConfig()).use { sibling ->
+            createTable(sibling)
+            addFiles(sibling, siblingConfig, "local:///nfs-b/warehouse/ducklake-shared.parquet")
+            val handle = handle("sibling_cat", sibling, siblingConfig)
+            handle.register()
+            try {
+                val sweepRoot = "local:///nfs-a/warehouse/"
+                val left = nfsMountRecord(5, sweepDir.parent)
+                val right = nfsMountRecord(6, siblingDir.parent)
+                val mounts = noBindMounts() + left + right
+                assertTrinoExceptionThrownBy {
+                    sweepWarehouse(DucklakeLocalMountTable { StringReader(mounts) }, sweepRoot)
+                }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("unsupported filesystem 'nfs4'", sweepDir.toString())
+                assertThat(candidate).exists()
+                assertThat(retained).exists()
+
+                assertTrinoExceptionThrownBy {
+                    sweepWarehouse(DucklakeLocalMountTable { StringReader(noBindMounts() + right) }, sweepRoot)
+                }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("unsupported filesystem 'nfs4'", siblingDir.toString())
+                assertThat(candidate).exists()
+                assertThat(retained).exists()
+
+                sweepWarehouse(DucklakeLocalMountTable { StringReader(noBindMounts()) }, sweepRoot)
+                assertThat(candidate).doesNotExist()
+                assertThat(retained).exists()
+            }
+            finally {
+                handle.unregister()
+            }
+        }
+    }
+
+    private fun nfsMountRecord(id: Int, destination: Path): String =
+        "$id 1 0:${70 + id} / ${escapeMountPath(destination)} rw - nfs4 server:/export rw,vers=4.2,nosharecache\n"
 
     private fun mountRecord(id: Int, parent: Int, sourceRoot: Path, destination: Path): String =
         "$id $parent 0:1 ${escapeMountPath(sourceRoot)} ${escapeMountPath(destination)} rw shared:1 - ext4 /dev/source rw\n"

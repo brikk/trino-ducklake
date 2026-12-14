@@ -23,6 +23,7 @@ import dev.brikk.ducklake.catalog.DucklakeEncryptedCatalogUnsupportedException
 import dev.brikk.ducklake.catalog.DucklakeFileKind
 import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
+import dev.brikk.ducklake.catalog.DucklakeInlinedDataTableRegistration
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakeRetainedFileReference
 import dev.brikk.ducklake.catalog.DucklakeScheduledFileEntry
@@ -47,19 +48,24 @@ import io.trino.filesystem.memory.MemoryFileSystem
 import io.trino.parquet.writer.ParquetWriter
 import io.trino.parquet.writer.ParquetWriterOptions
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.NodeVersion
 import io.trino.spi.Page
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.ColumnSchema
 import io.trino.spi.connector.ConnectorAccessControl
+import io.trino.spi.connector.ConnectorSecurityContext
 import io.trino.spi.connector.Constraint
 import io.trino.spi.connector.DynamicFilter
 import io.trino.spi.connector.SchemaTableName
 import io.trino.spi.function.table.Argument
 import io.trino.spi.function.table.ScalarArgument
+import io.trino.spi.security.AccessDeniedException
 import io.trino.spi.security.ConnectorIdentity
+import io.trino.spi.security.ViewExpression
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS
 import io.trino.spi.type.VarcharType.VARCHAR
@@ -106,38 +112,39 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
         val cleanupProc = harness.cleanupProcedure()
         val orphanProc = harness.orphanProcedure()
 
+        val allowAll = allowAllAccessControl()
         val cases: List<Pair<String, () -> Unit>> = listOf(
                 "rewrite_data_files (direct, non-partial)" to {
-                    rewriteProc.rewriteDataFiles(session, "main", "t", "100MB", "512MB", false, 0L)
+                    rewriteProc.rewriteDataFiles(session, allowAll, "main", "t", "100MB", "512MB", false, 0L)
                 },
                 "rewrite_data_files (direct, partial)" to {
-                    rewriteProc.rewriteDataFiles(session, "main", "t", "100MB", "512MB", true, 0L)
+                    rewriteProc.rewriteDataFiles(session, allowAll, "main", "t", "100MB", "512MB", true, 0L)
                 },
                 "rewrite_data_files (guarded handle)" to {
                     DucklakeProcedureSupport.guardWritable(rewriteProc.get(), resolver).methodHandle
-                            .invoke(session, "main", "t", "100MB", "512MB", false, 0L)
+                            .invoke("main", "t", "100MB", "512MB", false, 0L, session, allowAll)
                 },
                 "flush_inlined_data (table scope)" to {
-                    flushProc.flushInlinedData(session, "main", "t")
+                    flushProc.flushInlinedData(session, allowAll, "main", "t")
                 },
                 "flush_inlined_data (schema scope)" to {
-                    flushProc.flushInlinedData(session, "main", null)
+                    flushProc.flushInlinedData(session, allowAll, "main", null)
                 },
                 "flush_inlined_data (catalog scope)" to {
-                    flushProc.flushInlinedData(session, null, null)
+                    flushProc.flushInlinedData(session, allowAll, null, null)
                 },
                 "flush_inlined_data (guarded handle)" to {
                     DucklakeProcedureSupport.guardWritable(flushProc.get(), resolver).methodHandle
-                            .invoke(session, "main", "t")
+                            .invoke("main", "t", session, allowAll)
                 },
                 "add_files (direct)" to {
-                    addFilesProc.addFiles(session, "main", "t", listOf("memory:///main/t/import.parquet"),
+                    addFilesProc.addFiles(session, allowAll, "main", "t", listOf("memory:///main/t/import.parquet"),
                             false, false, false, "parquet")
                 },
                 "add_files (guarded handle)" to {
                     DucklakeProcedureSupport.guardWritable(addFilesProc.get(), resolver).methodHandle
-                            .invoke(session, "main", "t", listOf("memory:///main/t/import.parquet"),
-                                    false, false, false, "parquet")
+                            .invoke("main", "t", listOf("memory:///main/t/import.parquet"),
+                                    false, false, false, "parquet", session, allowAll)
                 },
                 "expire_snapshots (retention)" to {
                     expireProc.expireSnapshots(session, "7d", null, false)
@@ -264,7 +271,8 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
         for ((catalogError, expectedCode) in cases) {
             val harness = EncryptedAdmissionHarness(encrypted = false, isEncryptedFailure = catalogError)
             assertThatThrownBy {
-                harness.rewriteProcedure().rewriteDataFiles(session, "main", "t", "100MB", "512MB", false, 0L)
+                harness.rewriteProcedure().rewriteDataFiles(
+                        session, allowAllAccessControl(), "main", "t", "100MB", "512MB", false, 0L)
             }.isInstanceOfSatisfying(TrinoException::class.java) { mapped ->
                 assertThat(mapped.errorCode).isEqualTo(expectedCode.toErrorCode())
                 assertThat(mapped.cause).isSameAs(catalogError)
@@ -284,22 +292,122 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
     }
 
     @Test
+    fun authorizationAndEncryptedAdmissionOrderingNeverReadsEncryptedPayloadOrPolicyMetadata() {
+        val harness = EncryptedAdmissionHarness(encrypted = true)
+        val expectedReadError = captureTableReadEncryptedError(harness)
+        val addProc = harness.addFilesProcedure()
+        val rewriteProc = harness.rewriteProcedure()
+        val flushProc = harness.flushProcedure()
+
+        // 1. Unauthorized caller (no table privileges) is denied BEFORE any catalog call (even isEncrypted).
+        val denyAll = object : ConnectorAccessControl {}
+        val deniedCases: List<Pair<String, () -> Unit>> = listOf(
+                "add_files denied" to {
+                    addProc.addFiles(session, denyAll, "main", "t", listOf("memory:///main/t/import.parquet"),
+                            false, false, false, "parquet")
+                },
+                "rewrite_data_files denied" to {
+                    rewriteProc.rewriteDataFiles(session, denyAll, "main", "t", "100MB", "512MB", false, 0L)
+                },
+                "flush_inlined_data explicit denied" to {
+                    flushProc.flushInlinedData(session, denyAll, "main", "t")
+                },
+                "flush_inlined_data schema denied" to {
+                    flushProc.flushInlinedData(session, denyAll, "main", null)
+                },
+                "flush_inlined_data catalog denied" to {
+                    flushProc.flushInlinedData(session, denyAll, null, null)
+                })
+        for ((label, action) in deniedCases) {
+            harness.resetObservations()
+            assertThatThrownBy(action).`as`(label).isInstanceOf(AccessDeniedException::class.java)
+            assertThat(harness.isEncryptedCalls).`as`("$label must not even probe isEncrypted").isZero()
+            assertThat(harness.nonGuardCatalogCalls).`as`("$label must make zero catalog calls").isEmpty()
+            assertThat(harness.filesystemCreateCalls).`as`("$label must make zero filesystem calls").isZero()
+        }
+
+        // 2. Row-filtered caller is refused BEFORE any catalog call (even isEncrypted).
+        val rowFiltered = object : AllowAllAccessControl() {
+            override fun getRowFilters(
+                    context: ConnectorSecurityContext?,
+                    tableName: SchemaTableName,
+            ): List<ViewExpression> = listOf(ViewExpression.builder().expression("id = 1").build())
+        }
+        for ((label, action) in listOf(
+                "add_files row-filtered" to {
+                    addProc.addFiles(session, rowFiltered, "main", "t", listOf("memory:///main/t/import.parquet"),
+                            false, false, false, "parquet")
+                },
+                "rewrite_data_files row-filtered" to {
+                    rewriteProc.rewriteDataFiles(session, rowFiltered, "main", "t", "100MB", "512MB", false, 0L)
+                },
+                "flush_inlined_data row-filtered" to {
+                    flushProc.flushInlinedData(session, rowFiltered, "main", "t")
+                })) {
+            harness.resetObservations()
+            assertThatThrownBy(action)
+                    .`as`(label)
+                    .isInstanceOfSatisfying(TrinoException::class.java) { ex ->
+                        assertThat(ex.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                        assertThat(ex.message).contains("Row filtering not supported")
+                    }
+            assertThat(harness.isEncryptedCalls).`as`("$label must not touch catalog").isZero()
+            assertThat(harness.nonGuardCatalogCalls).`as`("$label must make zero catalog calls").isEmpty()
+            assertThat(harness.filesystemCreateCalls).`as`("$label must make zero filesystem calls").isZero()
+        }
+
+        // 3. Authorized caller on an encrypted catalog (even with a column-mask policy present) is refused
+        //    by the encrypted-catalog gate BEFORE reading schema/table/column/registry metadata.
+        val columnMasked = object : AllowAllAccessControl() {
+            override fun getColumnMasks(
+                    context: ConnectorSecurityContext?,
+                    tableName: SchemaTableName,
+                    columns: List<ColumnSchema>,
+            ): Map<ColumnSchema, ViewExpression> =
+                columns.associateWith { ViewExpression.builder().expression("NULL").build() }
+        }
+        for ((label, action) in listOf(
+                "add_files encrypted before column metadata" to {
+                    addProc.addFiles(session, columnMasked, "main", "t", listOf("memory:///main/t/import.parquet"),
+                            false, false, false, "parquet")
+                },
+                "rewrite_data_files encrypted before column metadata" to {
+                    rewriteProc.rewriteDataFiles(session, columnMasked, "main", "t", "100MB", "512MB", false, 0L)
+                },
+                "flush_inlined_data explicit encrypted before column metadata" to {
+                    flushProc.flushInlinedData(session, columnMasked, "main", "t")
+                },
+                "flush_inlined_data bulk encrypted before schema/table listing" to {
+                    flushProc.flushInlinedData(session, columnMasked, "main", null)
+                })) {
+            harness.resetObservations()
+            assertMatchesEncryptedRefusal(label, expectedReadError, action)
+            assertThat(harness.isEncryptedCalls).isEqualTo(1)
+            assertThat(harness.nonGuardCatalogCalls)
+                    .`as`("$label must not read catalog metadata/payload on encrypted catalog")
+                    .isEmpty()
+            assertThat(harness.filesystemCreateCalls).isZero()
+        }
+    }
+
+    @Test
     fun plaintextControlAllowsAllSixProceduresAndAllThreeChangeFeedFunctions() {
         val harness = EncryptedAdmissionHarness(encrypted = false)
         harness.seedPlaintextFiles()
+        val allowAll = allowAllAccessControl()
 
         // 1. rewrite_data_files
-        harness.rewriteProcedure().rewriteDataFiles(session, "main", "t", "100MB", "512MB", false, 0L)
+        harness.rewriteProcedure().rewriteDataFiles(session, allowAll, "main", "t", "100MB", "512MB", false, 0L)
         assertThat(harness.committedRewriteFragments).hasSize(1)
         assertThat(harness.committedRewriteFragments.single().recordCount).isEqualTo(2L)
 
         // 2. flush_inlined_data
-        harness.flushProcedure().flushInlinedData(session, "main", "t")
+        harness.flushProcedure().flushInlinedData(session, allowAll, "main", "t")
         assertThat(harness.committedFlushedFiles).hasSize(1)
 
         // 3. add_files
         harness.addFilesProcedure().addFiles(
-                session, "main", "t", listOf(harness.importFilePath), false, false, false, "parquet")
+                session, allowAll, "main", "t", listOf(harness.importFilePath), false, false, false, "parquet")
         assertThat(harness.committedAddFiles).hasSize(1)
 
         // 4. expire_snapshots
@@ -387,16 +495,7 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
             AbstractChangeFeedTableFunction.ARG_START_TIMESTAMP to ScalarArgument(TIMESTAMP_TZ_MILLIS, null),
             AbstractChangeFeedTableFunction.ARG_END_TIMESTAMP to ScalarArgument(TIMESTAMP_TZ_MILLIS, null))
 
-    private fun allowAllAccessControl(): ConnectorAccessControl =
-            Proxy.newProxyInstance(
-                    ConnectorAccessControl::class.java.classLoader,
-                    arrayOf(ConnectorAccessControl::class.java)) { _, method, _ ->
-                when (method.name) {
-                    "getRowFilters" -> emptyList<Any>()
-                    "getColumnMasks" -> emptyMap<Any, Any>()
-                    else -> null
-                }
-            } as ConnectorAccessControl
+    private fun allowAllAccessControl(): ConnectorAccessControl = AllowAllAccessControl()
 
     private inner class EncryptedAdmissionHarness(
             private val encrypted: Boolean,
@@ -485,7 +584,10 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
 
         val catalog: DucklakeCatalog = Proxy.newProxyInstance(
                 DucklakeCatalog::class.java.classLoader,
-                arrayOf(DucklakeCatalog::class.java, DucklakeVersionHistoryReader::class.java)) { _, method, args ->
+                arrayOf(
+                        DucklakeCatalog::class.java,
+                        DucklakeVersionHistoryReader::class.java,
+                        DucklakeInlineRegistrationSource::class.java)) { _, method, args ->
             if (method.name == "readSession") {
                 sessionDepth++
                 return@newProxyInstance try {
@@ -528,6 +630,13 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
                 "getFilePartitionValues" -> emptyMap<Long, Any>()
                 "getNameMaps", "getPartitionNameMaps" -> emptyMap<Long, Any>()
                 "getInlinedDataInfos" -> listOf(DucklakeInlinedDataInfo(1L, "ducklake_inlined_data_1_1", 1L, true))
+                "listInlinedDataTableRegistrationsPage" -> {
+                    val after = args!![2] as Long?
+                    val limit = args[3] as Int
+                    listOf(DucklakeInlinedDataTableRegistration(1L, "ducklake_inlined_data_1_1", 1L))
+                            .filter { after == null || it.schemaVersion > after }
+                            .take(limit)
+                }
                 "countInlinedRows" -> 1L
                 "resolveSchemaVersionSnapshot" -> 5L
                 "getInlinedChangesBetween" -> listOf(DucklakeInlinedChangeRow(10L, 2L, null, listOf(99L)))

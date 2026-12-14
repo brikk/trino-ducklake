@@ -384,6 +384,7 @@ class TestDucklakeProcedureRowFilterAndColumnMaskAccessControl : AbstractDucklak
                     @Suppress("UNCHECKED_CAST")
                     (args[0] as Supplier<Any?>).get()
                 }
+                "isEncrypted" -> false
                 "getCurrentSnapshotId" -> 1L
                 "getSchema" -> schema
                 "getTable" -> table

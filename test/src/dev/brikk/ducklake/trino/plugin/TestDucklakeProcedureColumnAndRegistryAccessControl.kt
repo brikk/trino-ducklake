@@ -544,6 +544,7 @@ class TestDucklakeProcedureColumnAndRegistryAccessControl : AbstractDucklakeCros
                     @Suppress("UNCHECKED_CAST")
                     (args[0] as Supplier<Any?>).get()
                 }
+                    "isEncrypted" -> false
                     "getCurrentSnapshotId" -> 5L
                     "getSchema" -> overflowSchema
                     "getTable" -> overflowTable
@@ -597,6 +598,7 @@ class TestDucklakeProcedureColumnAndRegistryAccessControl : AbstractDucklakeCros
                     @Suppress("UNCHECKED_CAST")
                     (args[0] as Supplier<Any?>).get()
                 }
+                "isEncrypted" -> false
                 "getCurrentSnapshotId" -> 1L
                 "getSchema" -> schema
                 "listSchemas" -> listOf(schema)

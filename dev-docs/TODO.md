@@ -56,13 +56,13 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Writes and output lifecycle
 
-- [ ] RV-24a: commit rejection does not delete finished worker outputs; MERGE delete files and
-  `rewrite_data_files` / `flush_inlined_data` outputs are abandoned on failure. Track outputs
-  until publication and delete known-unpublished files; never delete output whose commit outcome
-  is unknown or acknowledged.
-- [ ] RV-24b: streams are opened before the writer constructor takes ownership
-  (`DucklakePageSink`, `DucklakeMergeSink`), and failed MERGE delete/Puffin files are closed,
-  not deleted.
+- [ ] RV-24a: finished worker outputs still lack automatic cleanup after commit rejection.
+  Trino 484 now aborts unfinished streams before Parquet finalization, but closed outputs need
+  worker-side ownership evidence matched to the write route before coordinator deletion is safe.
+  Unknown, acknowledged and non-exclusive outputs remain preserved.
+- [ ] RV-24b: Trino 484 unfinished streams use native abort and synchronous MERGE failures abort
+  created child sinks. Trino 483 can only close unfinished streams; Parquet-internal finalization
+  failures and MERGE upstream cancellation between pages still bypass complete cleanup.
 - [ ] RV-G12: MERGE writes untagged two-column Parquet deletes or bare Puffin blobs. Write
   snapshot-tagged delete history.
 - [ ] RV-G13: MERGE delete files lack the reserved Parquet field IDs. Add them and assert the

@@ -132,6 +132,21 @@ window, and Trino 483/484 `CallTask` does not propagate `KILL QUERY` into runnin
   is not enough.
 - **Owner:** `DucklakeTemporalPartitionMatcher.kt`.
 
+## Finished-output cleanup requires ownership evidence
+
+- **Shortcut:** Trino 484 aborts unfinished output streams before Parquet finalization; Trino 483
+  closes them without deleting storage. Closed or finished files are not deleted automatically
+  after commit rejection, MERGE upstream cancellation, or distributed sibling-worker failure.
+  S3/Azure/GCS, Hadoop, wrappers and other routes without proven exclusive creation are preserved.
+- **Cost:** partial and unpublished files can remain for operator or `remove_orphan_files`
+  reconciliation. Synchronous MERGE failures abort only child sinks already created.
+- **Real fix:** carry worker-side exclusive-ownership evidence with fragments, matched to the same
+  resolved storage route, and add cancellation/closed-output cleanup without deleting acknowledged
+  or foreign objects. Do not infer ownership from a path and a fresh coordinator filesystem.
+- **Removal criterion:** finished-output and cancellation tests pass with unmodified production
+  filesystem bindings on every supported route, including rejected/unknown commit outcomes.
+- **Owner:** `DucklakeOutputLifecycle.kt`, `DucklakeWriteMetadata.kt`, `DucklakeMergeSink.kt`.
+
 ## Composite UHUGEINT MAP keys are refused
 
 - **Shortcut:** scalar `uint128` MAP keys must use canonical base-10 text and be unique after

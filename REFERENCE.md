@@ -302,6 +302,8 @@ outcomes rather than returning structured result tables.
   catalog's dedicated root and fails closed if bounded verification cannot prove isolation.
   S3 and GCS locations sharing a bucket and overlapping key prefixes are treated as
   potentially aliased because an S3 interoperability endpoint can address GCS objects.
+  S3 maintenance requires ordinary bucket authorities. Access-point aliases, ARNs, endpoint
+  hostnames, and other unverifiable authorities are refused in roots and retained or scheduled paths.
   Sibling metadata checks support direct PostgreSQL, MySQL, and file-backed DuckDB catalogs.
   Use qualified storage URIs for orphan sweeping. Unqualified paths, including absolute paths,
   are refused because Hadoop's effective default filesystem can come from the classpath.

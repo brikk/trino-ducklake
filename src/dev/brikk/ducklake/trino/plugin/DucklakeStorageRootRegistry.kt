@@ -230,9 +230,11 @@ class DucklakeStorageRootRegistry {
 
         internal fun checkConfiguredRoot(rawRoot: String, catalogName: String) {
             val label = "catalog '$catalogName' configured data_path"
-            when (rootScheme(parseRoot(rawRoot, label))) {
+            val location = parseRoot(rawRoot, label)
+            when (rootScheme(location)) {
                 "" -> unsupportedUnqualifiedRoot(label)
                 "hdfs" -> unsupportedHdfsRoot(label)
+                "s3", "s3a", "s3n" -> DucklakeS3BucketIdentity.requirePlainBucket(location)
             }
         }
 
@@ -243,6 +245,7 @@ class DucklakeStorageRootRegistry {
             if (rawRoot.contains('\\')) {
                 failIsolation("storage root for $label contains backslashes")
             }
+            DucklakeS3BucketIdentity.rejectArn(rawRoot)
             return try {
                 Location.of(rawRoot)
             }
@@ -254,7 +257,7 @@ class DucklakeStorageRootRegistry {
         private fun rootScheme(location: Location): String = location.scheme().orElse("").lowercase(Locale.ENGLISH)
 
         private fun canonicalizeS3(location: Location, label: String): CanonicalRoot {
-            val bucket = requireBucketHost(location, "S3", label)
+            val bucket = DucklakeS3BucketIdentity.requirePlainBucket(location).lowercase(Locale.ENGLISH)
             val cleanPath = cleanCanonicalRelativePath(location.path(), label)
             return CanonicalRoot("s3:$bucket", cleanPath, interoperableBucket = bucket)
         }

@@ -23,6 +23,7 @@ import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import java.io.IOException
 import java.nio.file.Path
+import java.util.Locale
 
 /** Comparison keys only: never rewrite a catalog path or a filesystem deletion target. */
 class DucklakeFilePathIdentity internal constructor(
@@ -39,6 +40,7 @@ class DucklakeFilePathIdentity internal constructor(
     }
 
     fun key(path: String): Key {
+        DucklakeS3BucketIdentity.rejectArn(path)
         val location = try {
             Location.of(path)
         }
@@ -48,12 +50,12 @@ class DucklakeFilePathIdentity internal constructor(
         val scheme = location.scheme().orElse("")
         validateAuthority(location, scheme)
         val local = scheme == "file" || scheme == "local"
-        if (config.isS3Enabled && scheme in setOf("s3", "s3a", "s3n")) {
-            if (location.host().isEmpty || location.port().isPresent) {
-                unsupported("S3 locations without a bucket or with a port")
+        if (DucklakeS3BucketIdentity.isS3Scheme(scheme)) {
+            val bucket = DucklakeS3BucketIdentity.requirePlainBucket(location)
+            if (config.isS3Enabled && scheme == scheme.lowercase(Locale.ENGLISH)) {
+                // Object keys are literal: dots, repeated slashes, percent text, and case all matter.
+                return Key("s3:$bucket", location.path())
             }
-            // Object keys are literal: dots, repeated slashes, percent text, and case all matter.
-            return Key("s3:${location.host().orElseThrow()}", location.path())
         }
         val relativePath = if (scheme.isEmpty()) path.removePrefix("/") else location.path()
         validateHierarchicalPath(relativePath)

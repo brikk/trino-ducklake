@@ -46,6 +46,7 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   `DucklakeStorageRootRegistry` canonicalizes qualified local/file/S3/GCS/Azure roots
   and refuses overlap with each sibling connector instance's warehouse, schema/table history,
   retained data/delete files, and scheduled-deletion paths. It refuses unverifiable locations
+  (including S3 access-point aliases and ARNs)
   or a scan root outside the dedicated root. The
   final check and deletion take exclusive access against connector registration and `add_files`.
   `add_files` takes shared access before testing file existence and holds it through commit.

@@ -55,7 +55,7 @@ class TestDucklakeRemoveOrphanFiles : AbstractTestQueryFramework() {
         val pg = DucklakeTestCatalogEnvironment.getServer()
         pgServer = pg
         dataDir = Files.createTempDirectory("ducklake-orphans-")
-        val config = DucklakeTestCatalogEnvironment.createPostgresCatalog(dbName, "$dataDir/")
+        val config = DucklakeTestCatalogEnvironment.createPostgresCatalog(dbName, dataDir.toUri().toString())
         dev.brikk.ducklake.catalog.JdbcDucklakeCatalog(config.toCatalogConfig()).use { it.createSchema("test_schema") }
         return DucklakeQueryRunner.builder().useCatalog(config)
             .addConnectorProperty("ducklake.maintenance.admin-users", "user")
@@ -327,19 +327,20 @@ class TestDucklakeRemoveOrphanFiles : AbstractTestQueryFramework() {
     @Test
     fun mixedBareAndImportedFileUriPathsFailBeforeDeletingAnything() {
         val table = "test_schema.orphan_mixed_paths"
+        val live = tableDataDir("orphan_mixed_paths").resolve("ducklake-imported.parquet")
+        val importedPath = live.toUri().toString()
         try {
             computeActual("CREATE TABLE $table (id INTEGER)")
             val dir = Files.createDirectories(tableDataDir("orphan_mixed_paths"))
-            val live = dir.resolve("ducklake-imported.parquet")
             DucklakeTestCatalogEnvironment.createDuckdbConnection().use { connection ->
                 connection.createStatement().use { statement ->
                     statement.execute("COPY (SELECT 42 AS id) TO '$live' (FORMAT PARQUET)")
                 }
             }
             Files.setLastModifiedTime(live, FileTime.from(Instant.now().minus(8, ChronoUnit.DAYS)))
-            val importedPath = live.toUri().toString()
             computeActual("CALL system.add_files(schema_name => 'test_schema', table_name => 'orphan_mixed_paths', " +
                     "files => ARRAY['$importedPath'])")
+            rewriteImportedPath(importedPath, live.toString())
             val orphan = plantOrphan(dir, "ducklake-orphan-aged.parquet", ageDays = 8)
             for (dryRun in listOf(true, false)) {
                 assertThatThrownBy {
@@ -350,20 +351,24 @@ class TestDucklakeRemoveOrphanFiles : AbstractTestQueryFramework() {
                 assertThat(orphan).exists()
             }
             assertThat(computeScalar("SELECT id FROM $table")).isEqualTo(42)
-            assertThat(computeScalar("SELECT path FROM \"orphan_mixed_paths\$files\"")).isEqualTo(importedPath)
+            assertThat(computeScalar("SELECT path FROM \"orphan_mixed_paths\$files\"")).isEqualTo(live.toString())
         }
         finally {
             tryDrop(table)
             // Retained references must not leave the shared fixture permanently mixed-namespace.
-            val pg = checkNotNull(pgServer)
-            DriverManager.getConnection(pg.getJdbcUrl(dbName), pg.getUser(), pg.getPassword()).use { connection ->
-                connection.prepareStatement("UPDATE ducklake_data_file SET path = ?, path_is_relative = false WHERE path = ?").use { statement ->
-                    val path = tableDataDir("orphan_mixed_paths").resolve("ducklake-imported.parquet")
-                    statement.setString(1, path.toString())
-                    statement.setString(2, path.toUri().toString())
-                    statement.executeUpdate()
-                }
-            }
+            rewriteImportedPath(live.toString(), importedPath)
+        }
+    }
+
+    private fun rewriteImportedPath(from: String, to: String) {
+        val pg = checkNotNull(pgServer)
+        DriverManager.getConnection(pg.getJdbcUrl(dbName), pg.getUser(), pg.getPassword()).use { connection ->
+            connection.prepareStatement("UPDATE ducklake_data_file SET path = ?, path_is_relative = false WHERE path = ?")
+                    .use { statement ->
+                        statement.setString(1, to)
+                        statement.setString(2, from)
+                        statement.executeUpdate()
+                    }
         }
     }
 

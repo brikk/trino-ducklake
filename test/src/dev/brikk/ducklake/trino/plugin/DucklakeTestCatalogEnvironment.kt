@@ -34,6 +34,20 @@ import java.sql.DriverManager
  * test process — flipping the system property mid-suite isn't supported.
  */
 object DucklakeTestCatalogEnvironment {
+    /** Qualifies an existing isolated fixture's local warehouse without moving its data. */
+    fun qualifyLocalDataPath(config: DucklakeConfig): DucklakeConfig {
+        val uri = Path.of(checkNotNull(config.getDataPath())).toUri().toString()
+        DriverManager.getConnection(
+                config.getCatalogDatabaseUrl(), config.getCatalogDatabaseUser(), config.getCatalogDatabasePassword()).use { connection ->
+            connection.prepareStatement("UPDATE ducklake_metadata SET value = ? WHERE key = 'data_path' AND scope IS NULL")
+                    .use { statement ->
+                        statement.setString(1, uri)
+                        check(statement.executeUpdate() == 1)
+                    }
+        }
+        return config.setDataPath(uri)
+    }
+
     fun createLocalCatalog(database: Path, dataDirectory: Path): DucklakeConfig {
         Files.createDirectories(dataDirectory)
         createDuckdbConnection("ducklake:${database.toAbsolutePath()}", "$dataDirectory/").use { }

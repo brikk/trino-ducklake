@@ -810,9 +810,10 @@ private fun createIsolatedCatalogConfig(testName: String): DucklakeConfig {
             DucklakeCatalogGenerator.generateIsolatedDuckDbQuackCatalog(
                     DucklakeTestCatalogEnvironment.getQuackServer(), testName)
     }
-    return DucklakeConfig()
+    val config = DucklakeConfig()
             .setCatalogDatabaseUrl(isolated.jdbcUrl)
             .setDataPath(isolated.dataDir.toAbsolutePath().toString())
             .setCatalogDatabaseUser(isolated.user)
             .setCatalogDatabasePassword(isolated.password)
+    return DucklakeTestCatalogEnvironment.qualifyLocalDataPath(config)
 }

@@ -1,0 +1,143 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package dev.brikk.ducklake.trino.plugin
+
+import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.trino.plugin.DucklakeStorageRootRegistry.RegisteredCatalogRoot
+import io.trino.filesystem.TrinoFileSystem
+import io.trino.filesystem.local.LocalFileSystemFactory
+import io.trino.filesystem.manager.FileSystemConfig
+import io.trino.plugin.base.security.AllowAllAccessControl
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.spi.classloader.ThreadContextClassLoader
+import io.trino.spi.security.ConnectorIdentity
+import io.trino.testing.TestingConnectorSession
+import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.FileSystem as HadoopFileSystem
+import org.assertj.core.api.Assertions.assertThat
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.lang.reflect.Proxy
+import java.net.URI
+import java.net.URLClassLoader
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.FileTime
+import java.time.Instant
+import java.util.UUID
+import java.util.function.Supplier
+
+class TestDucklakeCatalogMaintenanceStorageRoutes {
+    @TempDir
+    lateinit var tempDir: Path
+
+    @Test
+    fun bareRootsFailBeforeFilesystemCreationWithClasspathDefaultHdfs() {
+        Files.writeString(tempDir.resolve("core-site.xml"), """
+            <configuration>
+                <property><name>fs.defaultFS</name><value>hdfs://namenode:8020</value></property>
+            </configuration>
+        """.trimIndent())
+        URLClassLoader(arrayOf(tempDir.toUri().toURL()), javaClass.classLoader).use { classLoader ->
+            ThreadContextClassLoader(classLoader).use {
+                assertThat(HadoopFileSystem.getDefaultUri(Configuration())).isEqualTo(URI.create("hdfs://namenode:8020"))
+                assertBareRootRefusal()
+            }
+        }
+    }
+
+    private fun assertBareRootRefusal() {
+        val fsConfig = FileSystemConfig().setHadoopEnabled(true)
+        val failOnCreate = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem =
+                throw AssertionError("An unqualified root must not reach filesystem creation")
+        }
+        val bareRoot = "/warehouse"
+        val qualifiedRoot = "memory:///warehouse"
+        val siblingRegistry = DucklakeStorageRootRegistry()
+        siblingRegistry.register(RegisteredCatalogRoot(
+                nodeId = "node-1",
+                catalogName = "sibling_cat",
+                registrationId = UUID.randomUUID(),
+                visitRoots = { _, visit -> visit(bareRoot) },
+                contextSupplier = { throw AssertionError("An unqualified root has no proven filesystem context") }))
+        val procedures = listOf(
+                procedure(bareRoot, null, DucklakeStorageRootRegistry(), fsConfig, failOnCreate),
+                procedure(qualifiedRoot, bareRoot, DucklakeStorageRootRegistry(), fsConfig, failOnCreate),
+                procedure(qualifiedRoot, null, siblingRegistry, fsConfig, failOnCreate))
+        for (procedure in procedures) {
+            for (dryRun in listOf(false, true)) {
+                assertTrinoExceptionThrownBy { sweep(procedure, dryRun) }
+                        .hasErrorCode(NOT_SUPPORTED)
+                        .hasMessageContaining("unqualified storage root", "no verified filesystem")
+            }
+        }
+        assertTrinoExceptionThrownBy {
+            DucklakeStorageRootRegistry().validateIsolation(
+                    "node-1", "self_cat", UUID.randomUUID(), qualifiedRoot, bareRoot,
+                    { throw AssertionError("An unqualified scan root has no proven filesystem context") })
+        }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("unqualified storage root", "scan root")
+    }
+
+    @Test
+    fun explicitNativeLocalRootStillDeletesAgedOrphans() {
+        val warehouse = Files.createDirectory(tempDir.resolve("warehouse"))
+        val orphan = Files.writeString(warehouse.resolve("ducklake-aged.parquet"), "unfinished")
+        Files.setLastModifiedTime(orphan, FileTime.from(Instant.EPOCH))
+        val root = "local:///warehouse/"
+        val procedure = procedure(root, root, DucklakeStorageRootRegistry(),
+                FileSystemConfig().setLocalEnabled(true),
+                DefaultDucklakeFileSystemFactory(LocalFileSystemFactory(tempDir)))
+
+        sweep(procedure, dryRun = false)
+
+        assertThat(orphan).doesNotExist()
+    }
+
+    private fun procedure(
+            root: String,
+            configuredRoot: String?,
+            registry: DucklakeStorageRootRegistry,
+            fsConfig: FileSystemConfig,
+            factory: DucklakeFileSystemFactory,
+    ): DucklakeRemoveOrphanFilesProcedure {
+        val catalog = stubOrphanSweepCatalog(root)
+        val config = DucklakeConfig().setDataPath(configuredRoot)
+                .setMaintenanceAdminUsers("maint_user")
+                .setRemoveOrphanFilesStorageRootOwnership("dedicated")
+        val handle = DucklakeCatalogStorageRootHandle(
+                registry, "node-1", "self_cat", catalog, config, emptyMap(), fsConfig, factory)
+        return DucklakeRemoveOrphanFilesProcedure(catalog, factory, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle)
+    }
+
+    private fun sweep(procedure: DucklakeRemoveOrphanFilesProcedure, dryRun: Boolean) {
+        val session = TestingConnectorSession.builder().setIdentity(ConnectorIdentity.ofUser("maint_user")).build()
+        procedure.removeOrphanFiles(session, AllowAllAccessControl(), null, null, "7d", dryRun)
+    }
+}
+
+internal fun stubOrphanSweepCatalog(root: String): DucklakeCatalog =
+    Proxy.newProxyInstance(
+            DucklakeCatalog::class.java.classLoader,
+            arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
+        when (method.name) {
+            "readSession" -> (args[0] as Supplier<*>).get()
+            "isEncrypted" -> false
+            "getCurrentSnapshotId" -> 1L
+            "getCleanupDataPath" -> root
+            "listRetainedFileReferencePage", "listScheduledFileReferencePage" -> emptyList<Any>()
+            else -> throw AssertionError("Unexpected catalog.${method.name}")
+        }
+    } as DucklakeCatalog

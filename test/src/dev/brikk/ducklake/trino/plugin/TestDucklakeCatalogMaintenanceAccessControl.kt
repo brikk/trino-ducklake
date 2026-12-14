@@ -96,14 +96,14 @@ class TestDucklakeCatalogMaintenanceAccessControl : AbstractTestQueryFramework()
             val isoDir = Files.createDirectories(rootDir.resolve("iso_lake"))
             val prefixSiblingDir = Files.createDirectories(rootDir.resolve("iso_lake2"))
             isolatedCatalog = mountCatalog(
-                    runner, ISOLATED_CATALOG, isoDir, "$isoDir/",
+                    runner, ISOLATED_CATALOG, isoDir, isoDir.toUri().toString(),
                     mapOf(
                             "ducklake.maintenance.admin-users" to "maint_admin,admin_no_exec",
                             "ducklake.maintenance.admin-groups" to "maint_ops",
                             "ducklake.maintenance.min-retention" to "0s",
                             "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated"))
             prefixSiblingCatalog = mountCatalog(
-                    runner, PREFIX_SIBLING_CATALOG, prefixSiblingDir, "$prefixSiblingDir/",
+                    runner, PREFIX_SIBLING_CATALOG, prefixSiblingDir, prefixSiblingDir.toUri().toString(),
                     mapOf(
                             "ducklake.maintenance.admin-users" to "other_admin",
                             "ducklake.maintenance.min-retention" to "0s",
@@ -112,21 +112,21 @@ class TestDucklakeCatalogMaintenanceAccessControl : AbstractTestQueryFramework()
             // 2. Default policy catalog (no admin allowlist, default disabled remove_orphan_files).
             val defaultDir = Files.createDirectories(rootDir.resolve("default_policy"))
             defaultPolicyCatalog = mountCatalog(
-                    runner, DEFAULT_POLICY_CATALOG, defaultDir, "$defaultDir/",
+                    runner, DEFAULT_POLICY_CATALOG, defaultDir, defaultDir.toUri().toString(),
                     mapOf("ducklake.maintenance.min-retention" to "0s"))
 
             // 3. Admin-configured catalog with default disabled remove_orphan_files.
             val adminNoOrphanDir = Files.createDirectories(rootDir.resolve("admin_no_orphan"))
             adminNoOrphanCatalog = mountCatalog(
-                    runner, ADMIN_NO_ORPHAN_CATALOG, adminNoOrphanDir, "$adminNoOrphanDir/",
+                    runner, ADMIN_NO_ORPHAN_CATALOG, adminNoOrphanDir, adminNoOrphanDir.toUri().toString(),
                     mapOf(
                             "ducklake.maintenance.admin-users" to "maint_admin",
                             "ducklake.maintenance.min-retention" to "0s"))
 
-            // 4. Shared root with cross-catalog path spelling normalization (bare path vs file:///.../).
+            // 4. Shared root with two qualified file URI spellings.
             val sharedDir = Files.createDirectories(rootDir.resolve("shared_root"))
             sharedACatalog = mountCatalog(
-                    runner, SHARED_A_CATALOG, sharedDir, "$sharedDir/",
+                    runner, SHARED_A_CATALOG, sharedDir, "file:$sharedDir/",
                     mapOf(
                             "ducklake.maintenance.admin-users" to "maint_admin",
                             "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated"))
@@ -138,12 +138,12 @@ class TestDucklakeCatalogMaintenanceAccessControl : AbstractTestQueryFramework()
             val parentDir = Files.createDirectories(rootDir.resolve("nested_root"))
             val childDir = Files.createDirectories(parentDir.resolve("child_lake"))
             parentCatalog = mountCatalog(
-                    runner, PARENT_CATALOG, parentDir, "$parentDir/",
+                    runner, PARENT_CATALOG, parentDir, parentDir.toUri().toString(),
                     mapOf(
                             "ducklake.maintenance.admin-users" to "maint_admin",
                             "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated"))
             childCatalog = mountCatalog(
-                    runner, CHILD_CATALOG, childDir, "$childDir/",
+                    runner, CHILD_CATALOG, childDir, childDir.toUri().toString(),
                     mapOf(
                             "ducklake.maintenance.admin-users" to "maint_admin",
                             "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated"))
@@ -153,12 +153,12 @@ class TestDucklakeCatalogMaintenanceAccessControl : AbstractTestQueryFramework()
             val symLinkDir = rootDir.resolve("sym_alias")
             Files.createSymbolicLink(symLinkDir, symTargetDir)
             symlinkTargetCatalog = mountCatalog(
-                    runner, SYMLINK_TARGET_CATALOG, symTargetDir, "$symTargetDir/",
+                    runner, SYMLINK_TARGET_CATALOG, symTargetDir, symTargetDir.toUri().toString(),
                     mapOf(
                             "ducklake.maintenance.admin-users" to "maint_admin",
                             "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated"))
             symlinkAliasCatalog = mountCatalog(
-                    runner, SYMLINK_ALIAS_CATALOG, symLinkDir, "$symLinkDir/",
+                    runner, SYMLINK_ALIAS_CATALOG, symLinkDir, symLinkDir.toUri().toString(),
                     emptyMap())
 
             return runner
@@ -300,7 +300,7 @@ class TestDucklakeCatalogMaintenanceAccessControl : AbstractTestQueryFramework()
         val extOrphan = plantAgedOrphan(extTableDir, "ducklake-ext-orphan.parquet")
 
         try {
-            // 1. Shared root across bare path (shared_a) and file:///.../ (shared_b) is refused (live + dry_run).
+            // 1. Shared root across qualified file URI spellings is refused (live + dry_run).
             for (dryRun in listOf(false, true)) {
                 assertTrinoExceptionThrownBy {
                     computeActual(maintShared,
@@ -358,12 +358,12 @@ class TestDucklakeCatalogMaintenanceAccessControl : AbstractTestQueryFramework()
     fun siblingCustomTableUnderDedicatedRootRefusesSweepEvenAfterDrop() {
         val sweepCatalog = "retained_location_sweep"
         val sweepDir = Files.createDirectories(rootDir.resolve(sweepCatalog))
-        mountCatalog(distributedQueryRunner, sweepCatalog, sweepDir, "$sweepDir/", mapOf(
+        mountCatalog(distributedQueryRunner, sweepCatalog, sweepDir, sweepDir.toUri().toString(), mapOf(
                 "ducklake.maintenance.admin-users" to "maint_admin",
                 "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated"))
         val siblingCatalog = "custom_location_sibling"
         val siblingDir = Files.createDirectories(rootDir.resolve(siblingCatalog))
-        val siblingFixture = mountCatalog(distributedQueryRunner, siblingCatalog, siblingDir, "$siblingDir/", emptyMap())
+        val siblingFixture = mountCatalog(distributedQueryRunner, siblingCatalog, siblingDir, siblingDir.toUri().toString(), emptyMap())
         val sweeper = sessionFor("maint_admin", sweepCatalog)
         val sibling = sessionFor("maint_admin", siblingCatalog)
         val table = "sibling_custom_location"

@@ -38,6 +38,7 @@ object DucklakeQueryRunner {
                     .build()) {
         private val connectorProperties = mutableMapOf<String, String>()
         private var isolatedCatalogName: String? = null
+        private var qualifyIsolatedDataPath = false
         private var catalogConfig: DucklakeConfig? = null
         private var plugin: Plugin = DucklakePlugin()
 
@@ -57,8 +58,9 @@ object DucklakeQueryRunner {
          * Each isolated catalog gets its own database in the shared PostgreSQL container,
          * preventing cross-test interference from write operations.
          */
-        fun useIsolatedCatalog(testName: String): Builder {
+        fun useIsolatedCatalog(testName: String, qualifyDataPath: Boolean = false): Builder {
             this.isolatedCatalogName = testName
+            this.qualifyIsolatedDataPath = qualifyDataPath
             return self()
         }
 
@@ -75,7 +77,7 @@ object DucklakeQueryRunner {
                     DucklakeTestCatalogEnvironment.connectorProperties(checkNotNull(catalogConfig))
                 }
                 else if (isolatedCatalogName != null) {
-                    buildIsolatedCatalogProperties(isolatedCatalogName!!)
+                    buildIsolatedCatalogProperties(isolatedCatalogName!!, qualifyIsolatedDataPath)
                 }
                 else {
                     DucklakeTestCatalogEnvironment.getConnectorProperties()
@@ -96,7 +98,7 @@ object DucklakeQueryRunner {
 
         companion object {
             @Throws(Exception::class)
-            private fun buildIsolatedCatalogProperties(testName: String): Map<String, String> {
+            private fun buildIsolatedCatalogProperties(testName: String, qualifyDataPath: Boolean): Map<String, String> {
                 val backend = DucklakeTestCatalogEnvironment.selectedBackend()
                 val isolated: DucklakeCatalogGenerator.IsolatedCatalog = when (backend) {
                     DucklakeTestCatalogBackend.POSTGRES -> {
@@ -112,10 +114,13 @@ object DucklakeQueryRunner {
                         DucklakeCatalogGenerator.generateIsolatedDuckDbQuackCatalog(server, testName)
                     }
                 }
-                return DucklakeTestCatalogEnvironment.connectorProperties(
-                    DucklakeConfig().setCatalogDatabaseUrl(isolated.jdbcUrl)
+                val config = DucklakeConfig().setCatalogDatabaseUrl(isolated.jdbcUrl)
                         .setDataPath(isolated.dataDir.toAbsolutePath().toString())
-                        .setCatalogDatabaseUser(isolated.user).setCatalogDatabasePassword(isolated.password))
+                        .setCatalogDatabaseUser(isolated.user).setCatalogDatabasePassword(isolated.password)
+                if (qualifyDataPath) {
+                    DucklakeTestCatalogEnvironment.qualifyLocalDataPath(config)
+                }
+                return DucklakeTestCatalogEnvironment.connectorProperties(config)
             }
         }
     }

@@ -43,12 +43,14 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
 - **Shortcut:** `remove_orphan_files` is disabled by default and requires both a configured
   maintenance admin (`ducklake.maintenance.admin-users` / `admin-groups`) and explicit
   `ducklake.remove-orphan-files.storage-root-ownership=dedicated`. Before scanning or deleting,
-  `DucklakeStorageRootRegistry` canonicalizes local/file/bare/symlink/S3/GCS/Azure roots
+  `DucklakeStorageRootRegistry` canonicalizes qualified local/file/S3/GCS/Azure roots
   and refuses overlap with each sibling connector instance's warehouse, schema/table history,
   retained data/delete files, and scheduled-deletion paths. It refuses unverifiable locations
   or a scan root outside the dedicated root. The
   final check serializes registration with deletion; an unpublished connector remains tracked
-  until shutdown. The procedure refuses all HDFS roots: endpoint and path comparisons cannot
+  until shutdown. The procedure refuses unqualified paths because Trino routes them through
+  Hadoop's default filesystem, which can come from classpath resources. Native local routes
+  require a scheme. The procedure also refuses all HDFS roots: endpoint and path comparisons cannot
   establish namespace and inode identity across aliases and reserved paths. Supporting HDFS
   requires an API that verifies those identities. Trino's connector SPI does not expose
   non-DuckLake Trino catalogs, other Trino clusters, or external engines (DuckDB, Spark, DataFusion, etc.).

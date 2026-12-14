@@ -145,7 +145,6 @@ class DucklakeStorageRootRegistry {
     internal data class StorageRootContext(
             val fileSystemConfig: FileSystemConfig,
             val localRootPath: Path? = null,
-            val hasHadoopConfigResources: Boolean = false,
             val localRootConflict: Boolean = false,
     ) {
         companion object {
@@ -168,16 +167,9 @@ class DucklakeStorageRootRegistry {
                         }
                 val conflict = invalidConfiguredLocal || (configuredLocal != null && verifiedLocalRoot != null &&
                         configuredLocal.toAbsolutePath().normalize() != verifiedLocalRoot.toAbsolutePath().normalize())
-                val hasHadoopResources = catalogConfig.any { (key, value) ->
-                    value.isNotBlank() && (
-                            key == "hive.config.resources" ||
-                                    key == "hadoop.config.resources" ||
-                                    key.endsWith(".config.resources"))
-                }
                 return StorageRootContext(
                         fileSystemConfig = fileSystemConfig,
                         localRootPath = verifiedLocalRoot ?: configuredLocal,
-                        hasHadoopConfigResources = hasHadoopResources,
                         localRootConflict = conflict)
             }
         }
@@ -197,24 +189,13 @@ class DucklakeStorageRootRegistry {
                 label: String,
                 context: () -> StorageRootContext,
         ): CanonicalRoot {
-            if (rawRoot.isNullOrBlank() || rawRoot.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
-                failIsolation("cannot resolve a bounded storage root for $label")
-            }
-            if (rawRoot.contains('\\')) {
-                failIsolation("storage root for $label contains backslashes")
-            }
-            val location = try {
-                Location.of(rawRoot)
-            }
-            catch (e: IllegalArgumentException) {
-                failIsolation("storage root for $label is not a valid location", e)
-            }
-            val scheme = location.scheme().orElse("").lowercase(Locale.ENGLISH)
+            val location = parseRoot(rawRoot, label)
+            val scheme = rootScheme(location)
             return when (scheme) {
                 "s3", "s3a", "s3n" -> canonicalizeS3(location, label)
                 "local" -> canonicalizeNativeLocal(location, context(), label)
                 "file" -> canonicalizeFile(location, context(), label)
-                "" -> canonicalizeBarePath(rawRoot, context(), label)
+                "" -> unsupportedUnqualifiedRoot(label)
                 "gs" -> canonicalizeGcs(location, label)
                 "abfs", "abfss", "wasb", "wasbs" -> canonicalizeAzure(location, label)
                 "hdfs" -> unsupportedHdfsRoot(label)
@@ -223,9 +204,34 @@ class DucklakeStorageRootRegistry {
             }
         }
 
+        internal fun checkConfiguredRoot(rawRoot: String, catalogName: String) {
+            val label = "catalog '$catalogName' configured data_path"
+            when (rootScheme(parseRoot(rawRoot, label))) {
+                "" -> unsupportedUnqualifiedRoot(label)
+                "hdfs" -> unsupportedHdfsRoot(label)
+            }
+        }
+
+        private fun parseRoot(rawRoot: String?, label: String): Location {
+            if (rawRoot.isNullOrBlank() || rawRoot.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
+                failIsolation("cannot resolve a bounded storage root for $label")
+            }
+            if (rawRoot.contains('\\')) {
+                failIsolation("storage root for $label contains backslashes")
+            }
+            return try {
+                Location.of(rawRoot)
+            }
+            catch (e: IllegalArgumentException) {
+                failIsolation("storage root for $label is not a valid location", e)
+            }
+        }
+
+        private fun rootScheme(location: Location): String = location.scheme().orElse("").lowercase(Locale.ENGLISH)
+
         private fun canonicalizeS3(location: Location, label: String): CanonicalRoot {
             val bucket = requireBucketHost(location, "S3", label)
-            val cleanPath = cleanCanonicalRelativePath(location.path(), allowLeadingSlash = false, label = label)
+            val cleanPath = cleanCanonicalRelativePath(location.path(), label)
             return CanonicalRoot("s3:$bucket", cleanPath)
         }
 
@@ -239,7 +245,7 @@ class DucklakeStorageRootRegistry {
             }
             requireNoLocalAuthority(location, label)
             val baseRoot = requireVerifiedLocalBaseRoot(context, label)
-            val cleanPath = cleanCanonicalRelativePath(location.path(), allowLeadingSlash = false, label = label)
+            val cleanPath = cleanCanonicalRelativePath(location.path(), label)
             return canonicalHostLocal(baseRoot, cleanPath, label)
         }
 
@@ -249,7 +255,7 @@ class DucklakeStorageRootRegistry {
                 label: String,
         ): CanonicalRoot {
             requireNoLocalAuthority(location, label)
-            val cleanPath = cleanCanonicalRelativePath(location.path(), allowLeadingSlash = false, label = label)
+            val cleanPath = cleanCanonicalRelativePath(location.path(), label)
             if (context.fileSystemConfig.isLocalEnabled) {
                 val baseRoot = requireVerifiedLocalBaseRoot(context, label)
                 return canonicalHostLocal(baseRoot, cleanPath, label)
@@ -260,28 +266,14 @@ class DucklakeStorageRootRegistry {
             return canonicalHostLocal(Path.of("/"), cleanPath, label)
         }
 
-        private fun canonicalizeBarePath(
-                rawRoot: String,
-                context: StorageRootContext,
-                label: String,
-        ): CanonicalRoot {
-            if (!context.fileSystemConfig.isHadoopEnabled) {
-                failIsolation("unqualified storage root has no verified filesystem for $label")
-            }
-            if (context.hasHadoopConfigResources) {
-                failIsolation(
-                        "unqualified storage root with Hadoop config resources has an unverifiable default filesystem for $label")
-            }
-            if (!rawRoot.startsWith('/')) {
-                failIsolation("relative storage root cannot establish isolation for $label")
-            }
-            val cleanPath = cleanCanonicalRelativePath(rawRoot, allowLeadingSlash = true, label = label)
-            return canonicalHostLocal(Path.of("/"), cleanPath, label)
-        }
+        // Native Trino local filesystems require an explicit scheme. Bare paths use Hadoop's
+        // default route, which can come from classpath resources outside the catalog properties.
+        private fun unsupportedUnqualifiedRoot(label: String): Nothing =
+            failIsolation("unqualified storage root for $label has no verified filesystem; use an explicit storage URI")
 
         private fun canonicalizeGcs(location: Location, label: String): CanonicalRoot {
             val bucket = requireBucketHost(location, "GCS", label)
-            val cleanPath = cleanCanonicalRelativePath(location.path(), allowLeadingSlash = false, label = label)
+            val cleanPath = cleanCanonicalRelativePath(location.path(), label)
             return CanonicalRoot("gs:$bucket", cleanPath)
         }
 
@@ -295,11 +287,11 @@ class DucklakeStorageRootRegistry {
                 failIsolation("invalid Azure storage root authority for $label")
             }
             val account = host.substringBefore(".dfs.").substringBefore(".blob.")
-            val cleanPath = cleanCanonicalRelativePath(location.path(), allowLeadingSlash = false, label = label)
+            val cleanPath = cleanCanonicalRelativePath(location.path(), label)
             return CanonicalRoot("azure:$container@$account", cleanPath)
         }
 
-        internal fun unsupportedHdfsRoot(label: String): Nothing =
+        private fun unsupportedHdfsRoot(label: String): Nothing =
             failIsolation(
                     "HDFS storage roots are unsupported for $label because namespace and inode identity cannot be verified")
 
@@ -307,7 +299,7 @@ class DucklakeStorageRootRegistry {
             if (location.userInfo().isPresent || location.host().isPresent || location.port().isPresent) {
                 failIsolation("invalid memory storage root authority for $label")
             }
-            val cleanPath = cleanCanonicalRelativePath(location.path(), allowLeadingSlash = false, label = label)
+            val cleanPath = cleanCanonicalRelativePath(location.path(), label)
             return CanonicalRoot("memory", cleanPath)
         }
 
@@ -338,22 +330,15 @@ class DucklakeStorageRootRegistry {
 
         private fun cleanCanonicalRelativePath(
                 raw: String,
-                allowLeadingSlash: Boolean,
                 label: String,
         ): String {
             if (raw.contains('\\') || raw.contains("//")) {
                 failIsolation("noncanonical path separators in storage root for $label")
             }
-            val withoutLeading = if (allowLeadingSlash) raw.removePrefix("/") else raw
-            if (withoutLeading.startsWith('/')) {
+            if (raw.startsWith('/')) {
                 failIsolation("noncanonical leading separator in storage root for $label")
             }
-            val trimmed = if (withoutLeading.endsWith('/')) {
-                withoutLeading.substring(0, withoutLeading.length - 1)
-            }
-            else {
-                withoutLeading
-            }
+            val trimmed = raw.removeSuffix("/")
             if (trimmed.isEmpty()) {
                 return ""
             }
@@ -459,8 +444,8 @@ class DucklakeCatalogStorageRootHandle internal constructor(
             identity: ConnectorIdentity,
             budget: Budget,
     ) {
-        if (configuredDataPath?.startsWith("hdfs:", ignoreCase = true) == true) {
-            DucklakeStorageRootRegistry.unsupportedHdfsRoot("catalog '$catalogName' configured data_path")
+        configuredDataPath?.takeIf { it.isNotBlank() }?.let {
+            DucklakeStorageRootRegistry.checkConfiguredRoot(it, catalogName)
         }
         registry.validateIsolation(
                 nodeId = nodeId,

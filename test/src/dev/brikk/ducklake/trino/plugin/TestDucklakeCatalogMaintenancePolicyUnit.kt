@@ -238,13 +238,13 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
 
         // Overlapping pairs (identical, nested, cross-scheme, trailing slash, symlink).
         val overlappingPairs = listOf(
-                Pair(lakeDir.toString() to hadoopCtx, "file://${lakeDir}/" to hadoopCtx),
+                Pair(lakeDir.toUri().toString() to hadoopCtx, "file://${lakeDir}/" to hadoopCtx),
                 Pair("file:${lakeDir}" to hadoopCtx, "local:///lake" to localAtBaseCtx),
                 Pair("local:///lake/" to localAtBaseCtx, "local:///" to localAtLakeCtx),
-                Pair(lakeDir.toString() to hadoopCtx, childDir.toString() to hadoopCtx),
-                Pair(childDir.toString() to hadoopCtx, lakeDir.toString() to hadoopCtx),
-                Pair(lakeDir.toString() to hadoopCtx, symlinkToLake.toString() to hadoopCtx),
-                Pair(childDir.toString() to hadoopCtx, "${symlinkToBase}/lake/child/sub" to hadoopCtx),
+                Pair(lakeDir.toUri().toString() to hadoopCtx, childDir.toUri().toString() to hadoopCtx),
+                Pair(childDir.toUri().toString() to hadoopCtx, lakeDir.toUri().toString() to hadoopCtx),
+                Pair(lakeDir.toUri().toString() to hadoopCtx, symlinkToLake.toUri().toString() to hadoopCtx),
+                Pair(childDir.toUri().toString() to hadoopCtx, "file://${symlinkToBase}/lake/child/sub" to hadoopCtx),
                 Pair("s3://my-bucket/lake" to s3Ctx, "s3a://my-bucket/lake/" to s3Ctx),
                 Pair("s3://my-bucket/lake" to s3Ctx, "s3n://MY-BUCKET/lake/sub" to s3Ctx),
                 Pair("s3://my-bucket/" to s3Ctx, "s3://my-bucket/lake" to s3Ctx),
@@ -288,11 +288,11 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
 
         // Disjoint pairs (including shared string prefix /lake vs /lake2 and different nodes).
         val disjointPairs = listOf(
-                Pair(lakeDir.toString() to hadoopCtx, siblingPrefixDir.toString() to hadoopCtx),
+                Pair(lakeDir.toUri().toString() to hadoopCtx, siblingPrefixDir.toUri().toString() to hadoopCtx),
                 Pair("local:///lake" to localAtBaseCtx, "local:///lake2" to localAtBaseCtx),
                 Pair("s3://my-bucket/lake" to s3Ctx, "s3://my-bucket/lake2" to s3Ctx),
                 Pair("s3://bucket-a/lake" to s3Ctx, "s3://bucket-b/lake" to s3Ctx),
-                Pair("s3://my-bucket/lake" to s3Ctx, lakeDir.toString() to hadoopCtx))
+                Pair("s3://my-bucket/lake" to s3Ctx, lakeDir.toUri().toString() to hadoopCtx))
 
         for ((selfSpec, siblingSpec) in disjointPairs) {
             val registry = DucklakeStorageRootRegistry()
@@ -319,29 +319,27 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 nodeId = "other-node",
                 catalogName = "cat_b",
                 registrationId = UUID.randomUUID(),
-                visitRoots = { _, visit -> visit(lakeDir.toString()) },
+                visitRoots = { _, visit -> visit(lakeDir.toUri().toString()) },
                 contextSupplier = { hadoopCtx }))
         assertThatCode {
             multiNodeRegistry.validateIsolation(
                     nodeId = "node-1",
                     selfCatalogName = "cat_a",
                     selfRegistrationId = UUID.randomUUID(),
-                    selfCatalogRootRaw = lakeDir.toString(),
-                    selfScanRootRaw = lakeDir.toString(),
+                    selfCatalogRootRaw = lakeDir.toUri().toString(),
+                    selfScanRootRaw = lakeDir.toUri().toString(),
                     selfContext = { hadoopCtx })
         }.doesNotThrowAnyException()
 
         // Fail-closed cases when root isolation cannot be established.
-        val hadoopWithResourcesCtx = StorageRootContext(
-                FileSystemConfig().setHadoopEnabled(true), hasHadoopConfigResources = true)
         val failClosedRoots = listOf(
-                Pair(lakeDir.toString(), hadoopWithResourcesCtx),
-                Pair(danglingLink.toString(), hadoopCtx),
+                Pair(lakeDir.toString(), hadoopCtx),
+                Pair(danglingLink.toUri().toString(), hadoopCtx),
                 Pair("file://${lakeDir}/../escape", hadoopCtx),
                 Pair("file://${lakeDir}//double", hadoopCtx),
                 Pair("s3://bucket/a\\b", s3Ctx),
                 Pair("hdfs:///no-authority/lake", hadoopCtx),
-                Pair("hdfs://nameservice/lake", hadoopWithResourcesCtx),
+                Pair("hdfs://nameservice/lake", hadoopCtx),
                 Pair("hdfs://namenode:65536/lake", hadoopCtx),
                 Pair("customfs://host/lake", hadoopCtx),
                 Pair("local:///lake", StorageRootContext(FileSystemConfig().setLocalEnabled(true), localRootPath = null)),
@@ -368,8 +366,8 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                     nodeId = "node-1",
                     selfCatalogName = "cat_a",
                     selfRegistrationId = UUID.randomUUID(),
-                    selfCatalogRootRaw = lakeDir.toString(),
-                    selfScanRootRaw = siblingPrefixDir.toString(),
+                    selfCatalogRootRaw = lakeDir.toUri().toString(),
+                    selfScanRootRaw = siblingPrefixDir.toUri().toString(),
                     selfContext = { hadoopCtx })
         }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("outside catalog 'cat_a' dedicated storage root")
 
@@ -386,8 +384,8 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                     nodeId = "node-1",
                     selfCatalogName = "cat_a",
                     selfRegistrationId = UUID.randomUUID(),
-                    selfCatalogRootRaw = lakeDir.toString(),
-                    selfScanRootRaw = lakeDir.toString(),
+                    selfCatalogRootRaw = lakeDir.toUri().toString(),
+                    selfScanRootRaw = lakeDir.toUri().toString(),
                     selfContext = { hadoopCtx })
         }.hasErrorCode(NOT_SUPPORTED)
                 .hasMessageContaining("cannot verify storage root of sibling DuckLake catalog 'broken_sibling'")
@@ -487,7 +485,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 }
                 "isEncrypted" -> false
                 "getCurrentSnapshotId" -> 1L
-                "getCleanupDataPath" -> sharedDir.toString()
+                "getCleanupDataPath" -> sharedDir.toUri().toString()
                 else -> throw AssertionError("Overlapping root must fail before catalog.${method.name}")
             }
         } as DucklakeCatalog
@@ -495,7 +493,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
         val failFs = failOnAnyFsCall(fsCalls)
         val fsConfig = FileSystemConfig().setHadoopEnabled(true)
         val config = DucklakeConfig()
-                .setDataPath(sharedDir.toString())
+                .setDataPath(sharedDir.toUri().toString())
                 .setMaintenanceAdminUsers("maint_user")
                 .setRemoveOrphanFilesStorageRootOwnership("dedicated")
         val handle = DucklakeCatalogStorageRootHandle(
@@ -658,18 +656,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
             onList: () -> Unit = {},
             onDelete: () -> Unit,
     ): DucklakeRemoveOrphanFilesProcedure {
-        val catalog = Proxy.newProxyInstance(
-                DucklakeCatalog::class.java.classLoader,
-                arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
-            when (method.name) {
-                "readSession" -> (args[0] as Supplier<*>).get()
-                "isEncrypted" -> false
-                "getCurrentSnapshotId" -> 1L
-                "getCleanupDataPath" -> catalogRoot
-                "listRetainedFileReferencePage", "listScheduledFileReferencePage" -> emptyList<Any>()
-                else -> throw AssertionError("Unexpected catalog.${method.name}")
-            }
-        } as DucklakeCatalog
+        val catalog = stubOrphanSweepCatalog(catalogRoot)
         val orphan = Location.of("memory:///warehouse/ducklake-aged.parquet")
         val fileSystem = Proxy.newProxyInstance(
                 TrinoFileSystem::class.java.classLoader,

@@ -132,6 +132,17 @@ window, and Trino 483/484 `CallTask` does not propagate `KILL QUERY` into runnin
   is not enough.
 - **Owner:** `DucklakeTemporalPartitionMatcher.kt`.
 
+## Composite UHUGEINT MAP keys are refused
+
+- **Shortcut:** scalar `uint128` MAP keys must use canonical base-10 text and be unique after
+  canonicalization. Any composite MAP key whose key subtree contains `uint128` is rejected before
+  publication, rather than comparing only Trino's widened/native values.
+- **Cost:** maps with ROW, ARRAY or MAP keys containing `uint128` cannot be written by Trino.
+- **Real fix:** canonicalize and compare complete keys under DuckDB's catalog-type equality rules,
+  including every possible sibling type, and reject collisions before writing.
+- **Removal criterion:** that complete equality contract and cross-engine coverage exist.
+- **Owner:** `DucklakeUnsignedRangeChecker.kt`.
+
 ## Hive TIMESTAMPTZ paths require a fixed offset
 
 - **Shortcut:** Hive TIMESTAMPTZ imports and projections accept explicit numeric offsets and

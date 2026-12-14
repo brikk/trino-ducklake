@@ -41,10 +41,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
   :54, :114, :141, :172, :232`; `partitioning/bucket_pruning_promoted_column.test:68, :74, :79,
   :84, :90` (`SELECT c, k FROM d` after DATE -> TIMESTAMP, oracle `2020-01-05 00:00:00 1`).
   Add reader coercions for DuckDB's allowed promotions, as for RV-18j.
-- [ ] RV-19a: unsigned range checks cover top-level columns only; `STRUCT(u UTINYINT)` exposed as
-  `ROW(u SMALLINT)` accepts 300. Recurse into ROW/ARRAY/MAP.
-- [ ] RV-19b: `add_files` type compatibility compares widened Trino types, losing the unsigned
-  source constraint.
 - [ ] RV-G06: `add_files.allow_missing => false` is enforced for top-level columns only; enforce
   it recursively for missing STRUCT children (including inside arrays and maps) without
   bypassing type validation or changing existing NULL projection.
@@ -67,8 +63,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] RV-24b: streams are opened before the writer constructor takes ownership
   (`DucklakePageSink`, `DucklakeMergeSink`), and failed MERGE delete/Puffin files are closed,
   not deleted.
-- [ ] RV-18b: MERGE creates its insert sink eagerly, so a pure DELETE fails on a table with a
-  column the Parquet writer cannot write. Create the insert sink on the first inserted row.
 - [ ] RV-G12: MERGE writes untagged two-column Parquet deletes or bare Puffin blobs. Write
   snapshot-tagged delete history.
 - [ ] RV-G13: MERGE delete files lack the reserved Parquet field IDs. Add them and assert the

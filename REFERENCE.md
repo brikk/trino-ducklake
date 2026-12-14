@@ -199,15 +199,14 @@ Important physical boundaries:
     reader cannot read such a column either.
   - `TIMESTAMP(0)`: DuckDB stores `timestamp_s` as `TIMESTAMP(MICROS)`, and the Trino
     Parquet library has no writer for `TIMESTAMP(0)` yet.
-- Inlined `time` values (rows still in the catalog, not yet in a file) cannot be read,
-  so reads of those rows and `flush_inlined_data` fail.
 - Unsigned mappings widen `uint8/16/32/64` to `SMALLINT/INTEGER/BIGINT/DECIMAL(20,0)`.
-  Top-level writes validate the original unsigned range; values nested inside
-  ROW/ARRAY/MAP are not range-checked. DuckDB-written unsigned Parquet files can
-  fail to read.
-- HUGEINT/UHUGEINT physical encodings and INTERVAL/VARIANT file reads have unresolved
-  representation limits. Mapper fallbacks to decimal or VARCHAR are not a guarantee
-  of exact or usable file-backed values. Do not infer support from the mapper alone.
+  Writes validate the original range recursively through ROW/ARRAY/MAP, and DuckDB-written
+  unsigned Parquet values are decoded exactly. Data-file imports into `uint128` are refused.
+  Scalar `uint128` MAP keys must be canonical and unique; composite MAP keys containing
+  `uint128` are refused because DuckDB key equality cannot be preserved for every sibling type.
+- Parquet INTERVAL values are decoded to DuckDB-compatible VARCHAR text, with predicate
+  pushdown disabled on those leaves. HUGEINT/UHUGEINT physical encodings and VARIANT file
+  reads still have representation limits. Do not infer support from the mapper alone.
 - Nested JSON writes and inlined maps with composite keys are not supported.
   Native nested JDBC STRUCT conversion requires source-era field order rather than
   guessing positions from the current schema.

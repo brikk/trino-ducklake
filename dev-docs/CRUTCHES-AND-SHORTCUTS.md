@@ -47,7 +47,10 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   and refuses overlap with each sibling connector instance's warehouse, schema/table history,
   retained data/delete files, and scheduled-deletion paths. It refuses unverifiable locations
   or a scan root outside the dedicated root. The
-  final check serializes registration with deletion; an unpublished connector remains tracked
+  final check and deletion take exclusive access against connector registration and `add_files`.
+  `add_files` takes shared access before testing file existence and holds it through commit.
+  Native local ownership and listing keys resolve symlink aliases through real paths.
+  An unpublished connector remains tracked
   until shutdown. The procedure refuses unqualified paths because Trino routes them through
   Hadoop's default filesystem, which can come from classpath resources. `local:///` and `file:///`
   require a verified native local route: Hadoop's recursive `file:///` listing can follow symlinks.

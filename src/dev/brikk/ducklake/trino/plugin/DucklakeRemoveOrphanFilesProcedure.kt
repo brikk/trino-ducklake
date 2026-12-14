@@ -214,12 +214,12 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
 
         val isolationBudget = DucklakeSiblingStorageLocations.Budget(
                 batchSize, maxReferenceFiles, options.maxResolvedPathChars, ::checkNotCancelled)
-        val plan = storageRootHandle.withStableRegistrations {
+        val plan = storageRootHandle.withSharedStorageAccess {
             planKnownOwnership(session, schemaName, tableName, isolationBudget)
         }
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
         val batch = findOrphans(session, fileSystem, plan, cutoff)
-        storageRootHandle.withStableRegistrations {
+        storageRootHandle.withExclusiveStorageAccess {
             checkNotCancelled()
             // Catalogs may mount and sibling locations may change while the filesystem is listed.
             storageRootHandle.validateOrphanSweepIsolation(plan.catalogRoot, plan.scanRoot, session.identity, isolationBudget)
@@ -258,13 +258,14 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                     "remove_orphan_files cannot resolve a bounded scan path; no files were deleted")
         }
         storageRootHandle.validateOrphanSweepIsolation(root, scanRoot, session.identity, isolationBudget)
-        val rootKey = cleanupKey(scanRoot)
+        val localRoot = lazy(LazyThreadSafetyMode.NONE) { storageRootHandle.localRootForComparison(session.identity) }
         val knownPaths = mutableSetOf<Key>()
         val budget = TraversalBudget(maxReferenceFiles, options.maxResolvedPathChars)
-        budget.chargePath(scanRoot)
-        collectRetainedReferences(root, rootKey, knownPaths, budget)
-        collectScheduledReferences(root, rootKey, knownPaths, budget)
-        OwnershipPlan(snapshotId, root, scanRoot, rootKey, scopeLabel, knownPaths, budget)
+        val rootKey = cleanupKey(scanRoot, localRoot, budget)
+        val plan = OwnershipPlan(snapshotId, root, scanRoot, rootKey, scopeLabel, localRoot, knownPaths, budget)
+        collectRetainedReferences(plan, knownPaths)
+        collectScheduledReferences(plan, knownPaths)
+        plan
     }
 
     private fun resolveScanScope(
@@ -287,11 +288,10 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         }
 
     private fun collectRetainedReferences(
-            root: String?,
-            rootKey: Key,
+            plan: OwnershipPlan,
             knownPaths: MutableSet<Key>,
-            budget: TraversalBudget,
     ) {
+        val budget = plan.budget
         for (kind in DucklakeFileKind.entries) {
             var afterId: Long? = null
             while (true) {
@@ -301,11 +301,9 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                 val page = catalog.listRetainedFileReferencePage(kind, afterId, limit)
                 checkPageBounds(page.size, limit, remaining, "$kind reference")
                 for (reference in page) {
-                    val resolved = requireBoundedPath(resolveCleanupReference(reference.pathRef, root))
-                    val key = pathIdentity.key(resolved)
-                    budget.chargePath(resolved)
+                    val key = cleanupKey(resolveCleanupReference(reference.pathRef, plan.catalogRoot), plan.localRoot, budget)
                     // One representative suffices: opaque namespaces cannot mix with any other.
-                    pathIdentity.validateNamespaces(listOf(rootKey, key))
+                    pathIdentity.validateNamespaces(listOf(plan.rootKey, key))
                     knownPaths.add(key)
                 }
                 budget.chargeItems(page.size)
@@ -321,11 +319,10 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
     }
 
     private fun collectScheduledReferences(
-            root: String?,
-            rootKey: Key,
+            plan: OwnershipPlan,
             knownPaths: MutableSet<Key>,
-            budget: TraversalBudget,
     ) {
+        val budget = plan.budget
         var after: DucklakeScheduledFileReference? = null
         while (true) {
             checkNotCancelled()
@@ -334,10 +331,9 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             val page = catalog.listScheduledFileReferencePage(after, limit)
             checkPageBounds(page.size, limit, remaining, "scheduled reference")
             for (reference in page) {
-                val resolved = requireBoundedPath(resolveCleanupFilePath(reference.path, reference.pathIsRelative, root))
-                val key = pathIdentity.key(resolved)
-                budget.chargePath(resolved)
-                pathIdentity.validateNamespaces(listOf(rootKey, key))
+                val resolved = resolveCleanupFilePath(reference.path, reference.pathIsRelative, plan.catalogRoot)
+                val key = cleanupKey(resolved, plan.localRoot, budget)
+                pathIdentity.validateNamespaces(listOf(plan.rootKey, key))
                 knownPaths.add(key)
             }
             budget.chargeItems(page.size)
@@ -656,7 +652,8 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         }
 
         fun inspectPrecharged(entry: FileEntry, boundedPath: String) {
-            val key = pathIdentity.key(boundedPath)
+            val key = pathIdentity.orphanKey(boundedPath, plan.localRoot)
+            chargeCanonicalPath(boundedPath, key, plan.budget)
             pathIdentity.validateListing(plan.rootKey, key)
             if (isDeletableOrphan(entry, key, plan.knownPaths, cutoff)) {
                 if (orphans.size < MAX_ORPHANS_PER_CALL) {
@@ -723,7 +720,16 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         return false
     }
 
-    private fun cleanupKey(path: String?): Key = pathIdentity.key(requireBoundedPath(path))
+    private fun cleanupKey(path: String?, localRoot: Lazy<Path?>, budget: TraversalBudget): Key {
+        val bounded = requireBoundedPath(path)
+        budget.chargePath(bounded)
+        return pathIdentity.orphanKey(bounded, localRoot).also { chargeCanonicalPath(bounded, it, budget) }
+    }
+
+    private fun chargeCanonicalPath(path: String, key: Key, budget: TraversalBudget) {
+        requireBoundedPath(key.path)
+        budget.chargePathChars(maxOf(0, key.path.length - path.length))
+    }
 
     private fun requireBoundedPath(path: String?): String {
         if (path == null || path.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
@@ -790,8 +796,9 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             return true
         }
 
-        fun chargePath(path: String) {
-            val length = path.length.toLong()
+        fun chargePath(path: String) = chargePathChars(path.length)
+
+        fun chargePathChars(length: Int) {
             if (length > maxResolvedPathChars - resolvedPathChars) {
                 throw TrinoException(GENERIC_USER_ERROR,
                         "remove_orphan_files exceeded resolved path-size budget ($maxResolvedPathChars chars); " +
@@ -807,6 +814,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             val scanRoot: String,
             val rootKey: Key,
             val scopeLabel: String,
+            val localRoot: Lazy<Path?>,
             val knownPaths: Set<Key>,
             val budget: TraversalBudget,
     )

@@ -1,0 +1,227 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package dev.brikk.ducklake.trino.plugin
+
+import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.catalog.DucklakeFileKind
+import dev.brikk.ducklake.catalog.DucklakePartitionSpec
+import dev.brikk.ducklake.catalog.DucklakeRetainedFileReference
+import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
+import dev.brikk.ducklake.catalog.TableColumnSpec
+import dev.brikk.ducklake.catalog.TableLocationSpec
+import io.trino.filesystem.local.LocalFileSystemFactory
+import io.trino.filesystem.manager.FileSystemConfig
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.base.security.AllowAllAccessControl
+import io.trino.plugin.hive.parquet.ParquetReaderConfig
+import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
+import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.spi.TrinoException
+import io.trino.spi.security.ConnectorIdentity
+import io.trino.testing.TestingConnectorSession
+import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
+import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
+import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.FileTime
+import java.sql.DriverManager
+import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+
+class TestDucklakeCatalogMaintenanceImports {
+    @TempDir
+    lateinit var tempDir: Path
+
+    private val session = TestingConnectorSession.builder().setIdentity(ConnectorIdentity.ofUser("maint_user")).build()
+    private val fsConfig = FileSystemConfig().setLocalEnabled(true)
+    private val accessControl = AllowAllAccessControl()
+    private val registry = DucklakeStorageRootRegistry()
+    private val factory by lazy { DefaultDucklakeFileSystemFactory(LocalFileSystemFactory(tempDir)) }
+
+    @Test
+    fun nativeSweepProtectsFilesImportedAndScheduledThroughAnAlias() {
+        val config = catalogConfig("warehouse")
+        JdbcDucklakeCatalog(config.toCatalogConfig()).use { catalog ->
+            val tableId = createTable(catalog)
+            val dir = Files.createDirectories(tempDir.resolve("warehouse/s/t"))
+            Files.createSymbolicLink(tempDir.resolve("alias"), dir)
+            val retained = agedParquet(dir.resolve("ducklake-retained.parquet"))
+            val orphan = agedParquet(dir.resolve("ducklake-orphan.parquet"))
+            val scheduled = agedParquet(dir.resolve("ducklake-queued.parquet"))
+            val importedPath = "local:///alias/${retained.fileName}"
+            addFiles(catalog, config, importedPath)
+            assertThat(catalog.getDataFiles(tableId, catalog.currentSnapshotId).single().path).isEqualTo(importedPath)
+            schedule(config, 7001, "file:///alias/${scheduled.fileName}")
+            schedule(config, 7002, "file:///alias/missing/ducklake-queued.parquet")
+
+            val sweep = sweepProcedure("self_cat", catalog, config)
+            sweep.removeOrphanFiles(session, accessControl, "s", "t", "7d", false)
+
+            assertThat(retained).exists()
+            assertThat(scheduled).exists()
+            assertThat(orphan).doesNotExist()
+
+            Files.createSymbolicLink(tempDir.resolve("dangling"), tempDir.resolve("absent"))
+            schedule(config, 7003, "file:///dangling/ducklake-queued.parquet")
+            val laterOrphan = agedParquet(dir.resolve("ducklake-later-orphan.parquet"))
+            assertTrinoExceptionThrownBy {
+                sweep.removeOrphanFiles(session, accessControl, "s", "t", "7d", false)
+            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("Cannot verify native local path identity")
+            assertThat(laterOrphan).exists()
+        }
+    }
+
+    @Test
+    fun siblingAddFilesWaitsThroughFinalCheckAndRechecksTheFileAfterDeletion() {
+        val sweepDir = Files.createDirectory(tempDir.resolve("warehouse"))
+        val orphan = agedParquet(sweepDir.resolve("ducklake-orphan.parquet"))
+        val config = catalogConfig("sibling")
+        JdbcDucklakeCatalog(config.toCatalogConfig()).use { sibling ->
+            val tableId = createTable(sibling)
+            val preImportHead = sibling.currentSnapshotId
+            val finalCheck = CountDownLatch(1)
+            val finishFinalCheck = CountDownLatch(1)
+            val importTargetRead = CountDownLatch(1)
+            val observed = siblingWithBarriers(sibling, finalCheck, finishFinalCheck, importTargetRead)
+            val handle = handle("sibling_cat", observed, config)
+            handle.register()
+            try {
+                assertImportWaitsForDeletion(observed, config, finalCheck, finishFinalCheck, importTargetRead)
+                assertThat(orphan).doesNotExist()
+                assertThat(sibling.currentSnapshotId).isEqualTo(preImportHead)
+                assertThat(sibling.getDataFiles(tableId, preImportHead)).isEmpty()
+            }
+            finally {
+                handle.unregister()
+            }
+        }
+    }
+
+    private fun assertImportWaitsForDeletion(
+            sibling: DucklakeCatalog,
+            config: DucklakeConfig,
+            finalCheck: CountDownLatch,
+            finishFinalCheck: CountDownLatch,
+            importTargetRead: CountDownLatch,
+    ) {
+        val sweepRoot = "local:///warehouse/"
+        val sweep = sweepProcedure("self_cat", stubOrphanSweepCatalog(sweepRoot), sweepConfig().setDataPath(sweepRoot))
+        Executors.newFixedThreadPool(2).use { executor ->
+            val deletion = executor.submit { sweep.removeOrphanFiles(session, accessControl, null, null, "7d", false) }
+            try {
+                assertThat(finalCheck.await(10, SECONDS)).isTrue()
+                val importing = executor.submit<Throwable?> {
+                    runCatching { addFiles(sibling, config, "${sweepRoot}ducklake-orphan.parquet") }.exceptionOrNull()
+                }
+                assertThat(importTargetRead.await(10, SECONDS)).isTrue()
+                assertThatThrownBy { importing.get(200, MILLISECONDS) }.isInstanceOf(TimeoutException::class.java)
+                finishFinalCheck.countDown()
+                deletion.get(10, SECONDS)
+                assertThat(importing.get(10, SECONDS)).isInstanceOfSatisfying(TrinoException::class.java) {
+                    assertThat(it.errorCode).isEqualTo(INVALID_PROCEDURE_ARGUMENT.toErrorCode())
+                    assertThat(it.message).contains("File does not exist")
+                }
+            }
+            finally {
+                finishFinalCheck.countDown()
+            }
+        }
+    }
+
+    private fun siblingWithBarriers(
+            sibling: DucklakeCatalog,
+            finalCheck: CountDownLatch,
+            finishFinalCheck: CountDownLatch,
+            importTargetRead: CountDownLatch,
+    ): DucklakeCatalog = object : DucklakeCatalog by sibling {
+        private val dataChecks = AtomicInteger()
+
+        override fun listRetainedFileReferencePage(
+                kind: DucklakeFileKind,
+                afterFileId: Long?,
+                limit: Int,
+        ): List<DucklakeRetainedFileReference> {
+            if (kind == DucklakeFileKind.DATA && dataChecks.incrementAndGet() == 2) {
+                finalCheck.countDown()
+                check(finishFinalCheck.await(10, SECONDS)) { "Timed out waiting to release the final check" }
+            }
+            return sibling.listRetainedFileReferencePage(kind, afterFileId, limit)
+        }
+
+        override fun getPartitionSpecs(tableId: Long, snapshotId: Long): List<DucklakePartitionSpec> =
+            sibling.getPartitionSpecs(tableId, snapshotId).also { importTargetRead.countDown() }
+    }
+
+    private fun addFiles(catalog: DucklakeCatalog, config: DucklakeConfig, path: String) {
+        DucklakeAddFilesProcedure(catalog, factory, DucklakeTypeConverter(TESTING_TYPE_MANAGER),
+                DucklakePathResolver(catalog, config), FileFormatDataSourceStats(), ParquetReaderConfig(), registry)
+                .addFiles(session, accessControl, "s", "t", listOf(path), false, false, false, "parquet")
+    }
+
+    private fun handle(name: String, catalog: DucklakeCatalog, config: DucklakeConfig) =
+        DucklakeCatalogStorageRootHandle(registry, "node-1", name, catalog, config, emptyMap(), fsConfig, factory)
+
+    private fun sweepProcedure(name: String, catalog: DucklakeCatalog, config: DucklakeConfig) =
+        DucklakeRemoveOrphanFilesProcedure(
+                catalog, factory, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle(name, catalog, config))
+
+    private fun sweepConfig() = DucklakeConfig()
+            .setMaintenanceAdminUsers("maint_user").setRemoveOrphanFilesStorageRootOwnership("dedicated")
+
+    private fun catalogConfig(warehouse: String): DucklakeConfig {
+        val fixture = DucklakeTestCatalogEnvironment.createLocalCatalog(tempDir.resolve("$warehouse.db"), tempDir.resolve(warehouse))
+        val location = "local:///$warehouse/"
+        DriverManager.getConnection(fixture.getCatalogDatabaseUrl()).use { connection ->
+            connection.prepareStatement("UPDATE ducklake_metadata SET value = ? WHERE key = 'data_path'").use {
+                it.setString(1, location)
+                check(it.executeUpdate() == 1)
+            }
+        }
+        return sweepConfig().setCatalogDatabaseUrl(fixture.getCatalogDatabaseUrl()).setDataPath(location)
+    }
+
+    private fun createTable(catalog: DucklakeCatalog): Long {
+        catalog.createSchema("s")
+        catalog.createTable("s", "t", listOf(TableColumnSpec.leaf("id", "int32", true)), null, TableLocationSpec("t/", true))
+        return checkNotNull(catalog.getTable("s", "t", catalog.currentSnapshotId)).tableId
+    }
+
+    private fun agedParquet(file: Path): Path {
+        DucklakeTestCatalogEnvironment.createDuckdbConnection().use { connection ->
+            connection.createStatement().use { it.execute("COPY (SELECT 42 AS id) TO '$file' (FORMAT PARQUET)") }
+        }
+        Files.setLastModifiedTime(file, FileTime.from(Instant.EPOCH))
+        return file
+    }
+
+    private fun schedule(config: DucklakeConfig, id: Long, path: String) {
+        DriverManager.getConnection(config.getCatalogDatabaseUrl()).use { connection ->
+            connection.prepareStatement("INSERT INTO ducklake_files_scheduled_for_deletion " +
+                    "(data_file_id, path, path_is_relative, schedule_start) VALUES (?, ?, false, NULL)").use {
+                it.setLong(1, id)
+                it.setString(2, path)
+                it.executeUpdate()
+            }
+        }
+    }
+}

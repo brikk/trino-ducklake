@@ -68,6 +68,7 @@ class DucklakeModule(
                 fileSystemFactory = fileSystemFactory)
 
     override fun configure(binder: Binder) {
+        binder.bind(DucklakeStorageRootRegistry::class.java).toInstance(storageRootRegistry)
         configBinder(binder).bindConfig(DucklakeConfig::class.java)
         configBinder(binder).bindConfig(ParquetReaderConfig::class.java)
         configBinder(binder).bindConfig(ParquetWriterConfig::class.java)

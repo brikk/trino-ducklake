@@ -666,7 +666,8 @@ class TestDucklakeProcedureColumnAndRegistryAccessControl : AbstractDucklakeCros
                 failFs, FileFormatDataSourceStats(), ParquetReaderConfig(), failCatalog, config, typeConverter)
 
         val addProc = DucklakeAddFilesProcedure(
-                failCatalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig())
+                failCatalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig(),
+                DucklakeStorageRootRegistry())
         val rewriteProc = DucklakeRewriteDataFilesProcedure(
                 failCatalog, failFs, typeConverter, pathResolver, splitManager, pageSourceFactory, NodeVersion.UNKNOWN)
         val flushProc = DucklakeFlushInlinedDataProcedure(

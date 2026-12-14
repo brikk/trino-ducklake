@@ -303,7 +303,10 @@ outcomes rather than returning structured result tables.
   are refused because Hadoop's effective default filesystem can come from the classpath.
   Local orphan sweeps accept `local:///` and `file:///` only through Trino's verified native
   local filesystem, which the sweep traverses without following symlinks. Hadoop-backed
-  `file:///` paths are refused before listing.
+  `file:///` paths are refused before listing. Native local ownership and listing keys use
+  real paths, so a file registered through a symlink alias stays protected.
+  On the same Trino server, `add_files` holds shared storage access from file validation
+  through commit; orphan deletion holds exclusive access across the final isolation check.
   `remove_orphan_files` refuses any HDFS location found during isolation checks, including
   configured warehouse roots and sibling locations. Supporting HDFS requires an API that
   verifies namespace and inode identity across endpoint aliases and reserved paths.

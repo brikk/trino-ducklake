@@ -752,7 +752,8 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
                         typeConverter,
                         DucklakePathResolver(catalog, config),
                         FileFormatDataSourceStats(),
-                        ParquetReaderConfig())
+                        ParquetReaderConfig(),
+                        DucklakeStorageRootRegistry())
 
         fun expireProcedure(): DucklakeExpireSnapshotsProcedure =
                 DucklakeExpireSnapshotsProcedure(catalog, config)

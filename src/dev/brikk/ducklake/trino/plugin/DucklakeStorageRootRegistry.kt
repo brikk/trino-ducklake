@@ -19,14 +19,14 @@ import dev.brikk.ducklake.trino.plugin.DucklakeSiblingStorageLocations.Budget
 import io.trino.filesystem.Location
 import io.trino.filesystem.manager.FileSystemConfig
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.spi.StandardErrorCode.USER_CANCELED
 import io.trino.spi.TrinoException
 import io.trino.spi.security.ConnectorIdentity
 import java.io.IOException
-import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.withLock
 
 /**
@@ -39,20 +39,37 @@ import kotlin.concurrent.withLock
  * `ducklake.remove-orphan-files.storage-root-ownership=dedicated`.
  */
 class DucklakeStorageRootRegistry {
-    private val registrationsLock = ReentrantLock(true)
+    private val registrationsLock = ReentrantReadWriteLock(true)
     private val catalogsByNode = mutableMapOf<String, MutableMap<UUID, RegisteredCatalogRoot>>()
 
-    internal fun <T> withStableRegistrations(action: () -> T): T = registrationsLock.withLock(action)
+    internal fun <T> withExclusiveStorageAccess(action: () -> T): T = registrationsLock.writeLock().withLock(action)
+
+    internal fun <T> withSharedStorageAccess(action: () -> T): T {
+        val lock = registrationsLock.readLock()
+        try {
+            lock.lockInterruptibly()
+        }
+        catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw TrinoException(USER_CANCELED, "Interrupted while waiting for DuckLake storage access", e)
+        }
+        try {
+            return action()
+        }
+        finally {
+            lock.unlock()
+        }
+    }
 
     internal fun register(entry: RegisteredCatalogRoot) {
-        withStableRegistrations {
+        withExclusiveStorageAccess {
             catalogsByNode.getOrPut(entry.nodeId) { linkedMapOf() }[entry.registrationId] = entry
         }
     }
 
     internal fun unregister(entry: RegisteredCatalogRoot) {
-        withStableRegistrations {
-            val nodeMap = catalogsByNode[entry.nodeId] ?: return@withStableRegistrations
+        withExclusiveStorageAccess {
+            val nodeMap = catalogsByNode[entry.nodeId] ?: return@withExclusiveStorageAccess
             nodeMap.remove(entry.registrationId, entry)
             if (nodeMap.isEmpty()) {
                 catalogsByNode.remove(entry.nodeId)
@@ -68,7 +85,7 @@ class DucklakeStorageRootRegistry {
             selfScanRootRaw: String?,
             selfContext: () -> StorageRootContext,
             budget: Budget = Budget(DucklakeCleanupLimits.MAX_BATCH_SIZE, 1000, 1_000_000) {},
-    ) = withStableRegistrations {
+    ) = withSharedStorageAccess {
         val context by lazy(LazyThreadSafetyMode.NONE, selfContext)
         val selfCatalogRoot = canonicalizeRoot(selfCatalogRootRaw, "catalog '$selfCatalogName' data_path") { context }
         val selfScanRoot = canonicalizeRoot(selfScanRootRaw, "catalog '$selfCatalogName' scan root") { context }
@@ -337,52 +354,19 @@ class DucklakeStorageRootRegistry {
         }
 
         private fun canonicalHostLocal(baseRoot: Path, cleanRelativePath: String, label: String): CanonicalRoot {
-            val normalizedBase = baseRoot.toAbsolutePath().normalize()
-            val target = if (cleanRelativePath.isEmpty()) {
-                normalizedBase
-            }
-            else {
-                normalizedBase.resolve(cleanRelativePath).normalize()
-            }
-            if (!target.startsWith(normalizedBase)) {
-                failIsolation("storage root escapes local base root for $label")
-            }
-            val realTarget = try {
-                resolveRealLocalPath(target)
+            val canonicalPath = try {
+                DucklakeLocalPathIdentity.key(baseRoot, cleanRelativePath)
             }
             catch (e: IOException) {
                 failIsolation("cannot resolve canonical local path for $label: ${e.message}", e)
             }
+            catch (e: IllegalArgumentException) {
+                failIsolation("invalid canonical local path for $label: ${e.message}", e)
+            }
             catch (e: SecurityException) {
                 failIsolation("cannot inspect canonical local path for $label: ${e.message}", e)
             }
-            val fsRoot = realTarget.root ?: failIsolation("local path has no filesystem root for $label")
-            val relative = fsRoot.relativize(realTarget).toString().replace('\\', '/')
-            val canonicalPath = if (relative == "." || relative.isEmpty()) "" else relative.trimEnd('/')
             return CanonicalRoot("host-local", canonicalPath)
-        }
-
-        private fun resolveRealLocalPath(normalized: Path): Path {
-            val missingSegments = ArrayDeque<Path>()
-            var current: Path? = normalized
-            while (current != null && !Files.exists(current)) {
-                if (Files.isSymbolicLink(current)) {
-                    throw IOException("dangling symbolic link at $current")
-                }
-                val fileName = current.fileName ?: break
-                missingSegments.addFirst(fileName)
-                current = current.parent
-            }
-            var resolved = if (current != null && Files.exists(current)) {
-                current.toRealPath()
-            }
-            else {
-                normalized
-            }
-            for (segment in missingSegments) {
-                resolved = resolved.resolve(segment)
-            }
-            return resolved.normalize()
         }
 
         internal fun failIsolation(reason: String, cause: Throwable? = null): Nothing =
@@ -422,7 +406,9 @@ class DucklakeCatalogStorageRootHandle internal constructor(
 
     fun unregister() = registry.unregister(entry)
 
-    internal fun <T> withStableRegistrations(action: () -> T): T = registry.withStableRegistrations(action)
+    internal fun <T> withExclusiveStorageAccess(action: () -> T): T = registry.withExclusiveStorageAccess(action)
+
+    internal fun <T> withSharedStorageAccess(action: () -> T): T = registry.withSharedStorageAccess(action)
 
     internal fun validateOrphanSweepIsolation(
             catalogRootRaw: String?,
@@ -444,12 +430,14 @@ class DucklakeCatalogStorageRootHandle internal constructor(
     }
 
     private fun resolveContext(identity: ConnectorIdentity): DucklakeStorageRootRegistry.StorageRootContext {
-        val verifiedLocalRoot = resolveVerifiedLocalRoot(identity) ?: localRootOverride
         return DucklakeStorageRootRegistry.StorageRootContext.fromCatalogConfig(
                 catalogConfig = catalogConfig,
                 fileSystemConfig = fileSystemConfig,
-                verifiedLocalRoot = verifiedLocalRoot)
+                verifiedLocalRoot = localRootForComparison(identity))
     }
+
+    internal fun localRootForComparison(identity: ConnectorIdentity): Path? =
+        resolveVerifiedLocalRoot(identity) ?: localRootOverride
 
     private fun resolveVerifiedLocalRoot(identity: ConnectorIdentity): Path? {
         if (!fileSystemConfig.isLocalEnabled) {

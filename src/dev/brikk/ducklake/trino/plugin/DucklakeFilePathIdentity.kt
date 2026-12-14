@@ -18,6 +18,8 @@ import io.trino.filesystem.Location
 import io.trino.filesystem.manager.FileSystemConfig
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import java.io.IOException
+import java.nio.file.Path
 
 /** Comparison keys only: never rewrite a catalog path or a filesystem deletion target. */
 class DucklakeFilePathIdentity @Inject constructor(private val config: FileSystemConfig) {
@@ -56,6 +58,28 @@ class DucklakeFilePathIdentity @Inject constructor(private val config: FileSyste
         return Key("opaque:$scheme://$container$host$port", relativePath)
     }
 
+    internal fun orphanKey(path: String, localRoot: Lazy<Path?>): Key {
+        val key = key(path)
+        if (key.namespace != "local") return key
+        val root = localRoot.value ?: unsupported("native local paths without a verified filesystem root")
+        val canonical = try {
+            DucklakeLocalPathIdentity.key(root, key.path)
+        }
+        catch (e: IOException) {
+            unverifiedLocalPath(path, e)
+        }
+        catch (e: IllegalArgumentException) {
+            unverifiedLocalPath(path, e)
+        }
+        catch (e: SecurityException) {
+            unverifiedLocalPath(path, e)
+        }
+        return key.copy(path = canonical)
+    }
+
+    private fun unverifiedLocalPath(path: String, cause: Exception): Nothing =
+        throw TrinoException(NOT_SUPPORTED, "Cannot verify native local path identity for '$path'; no files were deleted", cause)
+
     private fun validateAuthority(location: Location, scheme: String) {
         // Azure uses URI user-info for the container, not a credential.
         val azure = scheme in setOf("abfs", "abfss", "wasb", "wasbs")
@@ -87,6 +111,9 @@ class DucklakeFilePathIdentity @Inject constructor(private val config: FileSyste
     fun validateListing(root: Key, entry: Key) {
         if (root.namespace != entry.namespace) {
             unsupported("a filesystem listing that changes the scan root's namespace")
+        }
+        if (root.namespace == "local" && !entry.isUnder(root.directoryPrefix())) {
+            unsupported("a native local filesystem listing outside the scan root")
         }
     }
 

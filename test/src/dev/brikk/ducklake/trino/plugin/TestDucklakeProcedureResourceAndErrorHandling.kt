@@ -418,7 +418,8 @@ class TestDucklakeProcedureResourceAndErrorHandling {
                 DucklakeTypeConverter(TESTING_TYPE_MANAGER),
                 DucklakePathResolver(catalog, config),
                 FileFormatDataSourceStats(),
-                ParquetReaderConfig())
+                ParquetReaderConfig(),
+                DucklakeStorageRootRegistry())
     }
 
     private fun flushCatalog(changes: List<DucklakeInlinedChangeRow>): DucklakeCatalog =

@@ -85,6 +85,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
         private val pathResolver: DucklakePathResolver,
         private val fileFormatDataSourceStats: FileFormatDataSourceStats,
         parquetReaderConfig: ParquetReaderConfig,
+        private val storageRootRegistry: DucklakeStorageRootRegistry,
 ) : Provider<Procedure> {
     private val parquetReaderOptions: ParquetReaderOptions = parquetReaderConfig.toParquetReaderOptions()
     internal var newMemoryContext: () -> AggregatedMemoryContext = ::newSimpleAggregatedMemoryContext
@@ -153,33 +154,34 @@ class DucklakeAddFilesProcedure @Inject constructor(
             AddFilesTarget(tableId, columns.all, columns.topLevel, activePartitionSpec)
         }
 
-        val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
-
-        val processed: MutableSet<String> = mutableSetOf()
-        val fragments: MutableList<dev.brikk.ducklake.catalog.DucklakeWriteFragment> = mutableListOf()
-
-        for (filePath in filePaths) {
-            if (filePath.isEmpty()) {
-                throw TrinoException(INVALID_PROCEDURE_ARGUMENT, "files contains a null/empty path")
+        // A sweep may have deleted the file while this import waited for the lock. Open and
+        // validate it only after acquiring shared access, and publish before releasing it.
+        storageRootRegistry.withSharedStorageAccess {
+            val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
+            val processed: MutableSet<String> = mutableSetOf()
+            val fragments: MutableList<dev.brikk.ducklake.catalog.DucklakeWriteFragment> = mutableListOf()
+            for (filePath in filePaths) {
+                if (filePath.isEmpty()) {
+                    throw TrinoException(INVALID_PROCEDURE_ARGUMENT, "files contains a null/empty path")
+                }
+                val normalized = filePath.replace('\\', '/')
+                if (!processed.add(normalized)) {
+                    continue
+                }
+                fragments.add(buildFragment(
+                        fileSystem,
+                        filePath,
+                        schemaArg,
+                        tableArg,
+                        target.allColumns,
+                        target.topLevelColumns,
+                        target.activePartitionSpec,
+                        allowMissing,
+                        ignoreExtraColumns,
+                        hivePartitioning))
             }
-            val normalized = filePath.replace('\\', '/')
-            if (!processed.add(normalized)) {
-                continue
-            }
-            fragments.add(buildFragment(
-                    fileSystem,
-                    filePath,
-                    schemaArg,
-                    tableArg,
-                    target.allColumns,
-                    target.topLevelColumns,
-                    target.activePartitionSpec,
-                    allowMissing,
-                    ignoreExtraColumns,
-                    hivePartitioning))
+            translatingCatalogExceptions { catalog.commitAddFiles(target.tableId, fragments) }
         }
-
-        translatingCatalogExceptions { catalog.commitAddFiles(target.tableId, fragments) }
     }
 
     private data class AddFilesTarget(

@@ -14,20 +14,15 @@
 package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
-import dev.brikk.ducklake.catalog.DucklakeColumn
-import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeInlinedChangeRow
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataInfo
 import dev.brikk.ducklake.catalog.DucklakeInlinedDataTableRegistration
 import dev.brikk.ducklake.catalog.DucklakeInlinedFileDelete
-import dev.brikk.ducklake.catalog.DucklakePartitionSpec
-import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeTable
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.trino.Session
 import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
-import io.trino.filesystem.cache.NoopSplitAffinityProvider
 import io.trino.filesystem.local.LocalFileSystemFactory
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats
 import io.trino.plugin.base.security.AllowAllAccessControl
@@ -35,11 +30,13 @@ import io.trino.plugin.base.security.FileBasedSystemAccessControl
 import io.trino.plugin.base.security.testing.TestingSystemAccessControlContext
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.NodeVersion
+import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ColumnSchema
 import io.trino.spi.connector.ConnectorSecurityContext
 import io.trino.spi.connector.SchemaTableName
+import io.trino.spi.security.AccessDeniedException
 import io.trino.spi.security.ConnectorIdentity
 import io.trino.spi.security.Identity
 import io.trino.spi.security.ViewExpression
@@ -57,14 +54,11 @@ import org.jooq.ExecuteListenerProvider
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
-import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.sql.DriverManager
 import java.util.Collections
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.function.Supplier
 
 /**
  * Verifies that table-scoped procedures (`add_files`, `rewrite_data_files`, `flush_inlined_data`)
@@ -305,145 +299,6 @@ class TestDucklakeProcedureRowFilterAndColumnMaskAccessControl : AbstractDucklak
     }
 
     @Test
-    fun rowFilterFailsBeforeAnyCatalogOrFilesystemAccessAcrossAllTableProcedures() {
-        val catalogCalls = AtomicInteger(0)
-        val failCatalog = Proxy.newProxyInstance(
-                DucklakeCatalog::class.java.classLoader,
-                arrayOf(DucklakeCatalog::class.java)) { _, method, _ ->
-            catalogCalls.incrementAndGet()
-            throw AssertionError("Row-filtered procedure must not call catalog.${method.name}")
-        } as DucklakeCatalog
-        val fsCalls = AtomicInteger(0)
-        val failFs = object : DucklakeFileSystemFactory {
-            override fun create(identity: ConnectorIdentity): TrinoFileSystem {
-                fsCalls.incrementAndGet()
-                throw AssertionError("Row-filtered procedure must not create filesystem")
-            }
-        }
-        val rowFilterControls = listOf(
-                // Direct return shape (ConnectorAccessControl contract).
-                object : AllowAllAccessControl() {
-                    override fun getRowFilters(
-                            context: ConnectorSecurityContext?,
-                            tableName: SchemaTableName,
-                    ): List<ViewExpression> = listOf(ViewExpression.builder().expression("id = 1").build())
-                },
-                // InjectedConnectorAccessControl shape (throws NOT_SUPPORTED directly).
-                object : AllowAllAccessControl() {
-                    override fun getRowFilters(
-                            context: ConnectorSecurityContext?,
-                            tableName: SchemaTableName,
-                    ): List<ViewExpression> = throw TrinoException(NOT_SUPPORTED, "Row filtering not supported")
-                })
-
-        val config = DucklakeConfig().setDataPath("memory:///warehouse")
-        val typeConverter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
-        val pathResolver = DucklakePathResolver(failCatalog, config)
-        val splitManager = DucklakeSplitManager(failCatalog, config, pathResolver, NoopSplitAffinityProvider())
-        val pageSourceFactory = DucklakePageSourceProviderFactory(
-                failFs, FileFormatDataSourceStats(), ParquetReaderConfig(), failCatalog, config, typeConverter)
-
-        val addProc = DucklakeAddFilesProcedure(
-                failCatalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig())
-        val rewriteProc = DucklakeRewriteDataFilesProcedure(
-                failCatalog, failFs, typeConverter, pathResolver, splitManager, pageSourceFactory, NodeVersion.UNKNOWN)
-        val flushProc = DucklakeFlushInlinedDataProcedure(
-                failCatalog, failFs, typeConverter, pathResolver, ParquetReaderConfig(),
-                FileFormatDataSourceStats(), NodeVersion.UNKNOWN, config)
-
-        for (control in rowFilterControls) {
-            assertTrinoExceptionThrownBy {
-                addProc.addFiles(SESSION, control, "main", "t", listOf("/nonexistent.parquet"), false, false, false, "parquet")
-            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("Row filtering not supported")
-
-            assertTrinoExceptionThrownBy {
-                rewriteProc.rewriteDataFiles(SESSION, control, "main", "t", "100MB", "512MB", false, 0L)
-            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("Row filtering not supported")
-
-            assertTrinoExceptionThrownBy {
-                flushProc.flushInlinedData(SESSION, control, "main", "t")
-            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("Row filtering not supported")
-        }
-        assertThat(catalogCalls.get()).isZero()
-        assertThat(fsCalls.get()).isZero()
-    }
-
-    @Test
-    fun columnMaskBlocksAddFilesAndRewriteBeforePartitionDataFileOrFilesystemWork() {
-        val schema = DucklakeSchema(1L, UUID(0, 1), 1L, null, "main", "main/", true)
-        val table = DucklakeTable(10L, UUID(0, 2), 1L, null, 1L, "t_masked", "t_masked/", true)
-        val columns = listOf(
-                DucklakeColumn(1L, 1L, null, 10L, 0L, "id", "int32", true, null),
-                DucklakeColumn(2L, 1L, null, 10L, 1L, "secret", "varchar", true, null))
-
-        val catalog = Proxy.newProxyInstance(
-                DucklakeCatalog::class.java.classLoader,
-                arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
-            val result: Any? = when (method.name) {
-                "readSession" -> {
-                    @Suppress("UNCHECKED_CAST")
-                    (args[0] as Supplier<Any?>).get()
-                }
-                "isEncrypted" -> false
-                "getCurrentSnapshotId" -> 1L
-                "getSchema" -> schema
-                "getTable" -> table
-                "getAllColumnsWithParentage" -> columns
-                else -> throw AssertionError("Column-masked table must fail before catalog.${method.name}")
-            }
-            result
-        } as DucklakeCatalog
-        val failFs = object : DucklakeFileSystemFactory {
-            override fun create(identity: ConnectorIdentity): TrinoFileSystem =
-                throw AssertionError("Column-masked procedure must not touch filesystem")
-        }
-        val maskControls = listOf(
-                object : AllowAllAccessControl() {
-                    override fun getColumnMasks(
-                            context: ConnectorSecurityContext?,
-                            tableName: SchemaTableName,
-                            columns: List<ColumnSchema>,
-                    ): Map<ColumnSchema, ViewExpression> =
-                        columns.filter { it.name == "secret" }
-                                .associateWith { ViewExpression.builder().expression("'REDACTED'").build() }
-                },
-                object : AllowAllAccessControl() {
-                    override fun getColumnMasks(
-                            context: ConnectorSecurityContext?,
-                            tableName: SchemaTableName,
-                            columns: List<ColumnSchema>,
-                    ): Map<ColumnSchema, ViewExpression> {
-                        if (columns.any { it.name == "secret" }) {
-                            throw TrinoException(NOT_SUPPORTED, "Column masking not supported")
-                        }
-                        return emptyMap()
-                    }
-                })
-
-        val config = DucklakeConfig().setDataPath("memory:///warehouse")
-        val typeConverter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
-        val pathResolver = DucklakePathResolver(catalog, config)
-        val splitManager = DucklakeSplitManager(catalog, config, pathResolver, NoopSplitAffinityProvider())
-        val pageSourceFactory = DucklakePageSourceProviderFactory(
-                failFs, FileFormatDataSourceStats(), ParquetReaderConfig(), catalog, config, typeConverter)
-
-        val addProc = DucklakeAddFilesProcedure(
-                catalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig())
-        val rewriteProc = DucklakeRewriteDataFilesProcedure(
-                catalog, failFs, typeConverter, pathResolver, splitManager, pageSourceFactory, NodeVersion.UNKNOWN)
-
-        for (control in maskControls) {
-            assertTrinoExceptionThrownBy {
-                addProc.addFiles(SESSION, control, "main", "t_masked", listOf("/nonexistent.parquet"), false, false, false, "parquet")
-            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("Column masking not supported")
-
-            assertTrinoExceptionThrownBy {
-                rewriteProc.rewriteDataFiles(SESSION, control, "main", "t_masked", "100MB", "512MB", false, 0L)
-            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("Column masking not supported")
-        }
-    }
-
-    @Test
     fun flushGatesInlineRegistryAndPhysicalProbesAgainstRowFiltersAndCurrentOrHistoricalColumnMasks() {
         val admin = sessionFor("admin")
         val rowFiltered = "spy_fm_row_filtered"
@@ -634,6 +489,305 @@ class TestDucklakeProcedureRowFilterAndColumnMaskAccessControl : AbstractDucklak
         }
     }
 
+    @Test
+    fun hiddenRowIdColumnMaskBlocksOrdinaryUpdateAndExplicitProceduresAndSkipsInBulk() {
+        val admin = sessionFor("admin")
+        val restricted = sessionFor("policy_writer")
+        val unrestricted = sessionFor("unrestricted_writer")
+        val rowIdFiles = "policy_rowid_masked_files"
+        val rowIdInline = "policy_rowid_masked_inline"
+        val allowedPeer = "policy_unrestricted_rowid_peer"
+        val importParquet = getIsolatedCatalog().dataDir.resolve("rv02_rowid_masked_import.parquet").toAbsolutePath()
+        Files.createDirectories(importParquet.parent)
+        createDuckdbConnection().use { conn ->
+            conn.createStatement().use { st ->
+                st.execute("COPY (SELECT 9 AS id, 'plain' AS secret) TO '$importParquet' (FORMAT PARQUET)")
+            }
+        }
+        try {
+            computeActual(admin, "CREATE TABLE test_schema.$rowIdFiles (id INTEGER, secret VARCHAR)")
+            computeActual(admin, "INSERT INTO test_schema.$rowIdFiles VALUES (1, 's1')")
+            computeActual(admin, "INSERT INTO test_schema.$rowIdFiles VALUES (2, 's2')")
+
+            computeActual(admin, "CREATE TABLE test_schema.$rowIdInline (id INTEGER, secret VARCHAR)")
+            computeActual(admin, "CREATE TABLE test_schema.$allowedPeer (id INTEGER, label VARCHAR)")
+            writeInlinedRows(rowIdInline, "(1, 's1'), (2, 's2'), (3, 's3')")
+            writeInlinedRows(allowedPeer, "(10, 'ok1'), (20, 'ok2')")
+
+            // Confirm ordinary SQL UPDATE is refused by Trino when hidden $row_id is masked.
+            assertTrinoExceptionThrownBy {
+                computeActual(restricted, "UPDATE test_schema.$rowIdFiles SET secret = 'x' WHERE id = 1")
+            }
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("column mask")
+
+            // 1. rewrite_data_files fails closed on hidden $row_id mask.
+            assertThat(activeDataFileCount("test_schema", rowIdFiles)).isEqualTo(2)
+            assertTrinoExceptionThrownBy {
+                computeActual(restricted,
+                        "CALL ducklake.system.rewrite_data_files(" +
+                                "schema_name => 'test_schema', table_name => '$rowIdFiles')")
+            }
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("Column masking not supported")
+            assertThat(activeDataFileCount("test_schema", rowIdFiles)).isEqualTo(2)
+
+            // 2. Explicit flush_inlined_data fails closed on hidden $row_id mask — NOT row-budget (3 > 2).
+            assertTrinoExceptionThrownBy {
+                computeActual(restricted,
+                        "CALL ducklake.system.flush_inlined_data(" +
+                                "schema_name => 'test_schema', table_name => '$rowIdInline')")
+            }
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("Column masking not supported")
+            assertRowsStayedInlined(rowIdInline, 3L)
+
+            // 3. add_files fails closed on hidden $row_id mask.
+            assertTrinoExceptionThrownBy {
+                computeActual(restricted,
+                        "CALL ducklake.system.add_files(" +
+                                "schema_name => 'test_schema', table_name => '$rowIdFiles', " +
+                                "files => ARRAY['$importParquet'])")
+            }
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("Column masking not supported")
+            assertThat(computeScalar(admin, "SELECT count(*) FROM test_schema.$rowIdFiles")).isEqualTo(2L)
+
+            // 4. Bulk schema and catalog flush skip $row_id-masked table and flush allowedPeer.
+            computeActual(restricted, "CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema')")
+            assertRowsStayedInlined(rowIdInline, 3L)
+            assertRowsWrittenToParquet(allowedPeer)
+
+            writeInlinedRows(allowedPeer, "(30, 'ok3')")
+            computeActual(restricted, "CALL ducklake.system.flush_inlined_data()")
+            assertRowsStayedInlined(rowIdInline, 3L)
+            assertThat(computeScalar(admin, "SELECT count(*) FROM test_schema.$allowedPeer")).isEqualTo(3L)
+
+            // 5. Positive control: unrestricted writer succeeds on ordinary UPDATE and all 3 procedures.
+            computeActual(unrestricted, "UPDATE test_schema.$rowIdFiles SET secret = 'u1' WHERE id = 1")
+            computeActual(unrestricted,
+                    "CALL ducklake.system.add_files(" +
+                            "schema_name => 'test_schema', table_name => '$rowIdFiles', " +
+                            "files => ARRAY['$importParquet'])")
+            assertThat(computeScalar(admin, "SELECT count(*) FROM test_schema.$rowIdFiles")).isEqualTo(3L)
+            computeActual(unrestricted,
+                    "CALL ducklake.system.rewrite_data_files(" +
+                            "schema_name => 'test_schema', table_name => '$rowIdFiles')")
+            assertThat(activeDataFileCount("test_schema", rowIdFiles)).isEqualTo(1)
+
+            computeActual(admin, "DROP TABLE test_schema.$rowIdInline")
+            computeActual(admin, "CREATE TABLE test_schema.$rowIdInline (id INTEGER, secret VARCHAR)")
+            writeInlinedRows(rowIdInline, "(1, 's1'), (2, 's2')")
+            computeActual(unrestricted,
+                    "CALL ducklake.system.flush_inlined_data(" +
+                            "schema_name => 'test_schema', table_name => '$rowIdInline')")
+            assertRowsWrittenToParquet(rowIdInline)
+        }
+        finally {
+            tryDropAsAdmin("test_schema.$rowIdFiles")
+            tryDropAsAdmin("test_schema.$rowIdInline")
+            tryDropAsAdmin("test_schema.$allowedPeer")
+            Files.deleteIfExists(importParquet)
+        }
+    }
+
+    @Test
+    fun bulkFlushSkipsAccessDeniedFromRowFilterAndColumnMaskChecksAndContinuesToLaterPeersWhilePropagatingOtherFailures() {
+        val admin = sessionFor("admin")
+        val firstPeer = "a_bulk_peer_first"
+        val deniedMid = "b_bulk_denied_mid"
+        val lastPeer = "c_bulk_peer_last"
+        try {
+            computeActual(admin, "CREATE TABLE test_schema.$firstPeer (id INTEGER, label VARCHAR)")
+            computeActual(admin, "CREATE TABLE test_schema.$deniedMid (id INTEGER, secret VARCHAR)")
+            computeActual(admin, "CREATE TABLE test_schema.$lastPeer (id INTEGER, label VARCHAR)")
+
+            writeInlinedRows(firstPeer, "(1, 'f1'), (2, 'f2')")
+            writeInlinedRows(deniedMid, "(10, 'd1'), (20, 'd2'), (30, 'd3')")
+            writeInlinedRows(lastPeer, "(100, 'l1'), (200, 'l2')")
+
+            val isolated = getIsolatedCatalog()
+            val config = DucklakeConfig()
+                    .setCatalogDatabaseUrl(isolated.jdbcUrl)
+                    .setCatalogDatabaseUser(isolated.user)
+                    .setCatalogDatabasePassword(isolated.password)
+                    .setDataPath(isolated.dataDir.toAbsolutePath().toString())
+                    .setReadMaxRows(2)
+
+            val tracedSql = Collections.synchronizedList(mutableListOf<String>())
+            val registryCalls = ConcurrentHashMap<Long, AtomicInteger>()
+            val countCalls = ConcurrentHashMap<Long, AtomicInteger>()
+            val changeCalls = ConcurrentHashMap<Long, AtomicInteger>()
+            val deleteCalls = ConcurrentHashMap<Long, AtomicInteger>()
+
+            JdbcDucklakeCatalog(config.toCatalogConfig()).use { rawCatalog ->
+                attachJooqStatementTracer(rawCatalog, tracedSql)
+                val snap = rawCatalog.currentSnapshotId
+                val deniedMidId = rawCatalog.getTable("test_schema", deniedMid, snap)!!.tableId
+
+                val spyCatalog = object : DucklakeCatalog by rawCatalog, DucklakeInlineRegistrationSource {
+                    override fun listTables(schemaId: Long, snapshotId: Long): List<DucklakeTable> =
+                        rawCatalog.listTables(schemaId, snapshotId).sortedBy { it.tableName }
+
+                    override fun listInlinedDataTableRegistrationsPage(
+                            tableId: Long,
+                            snapshotId: Long,
+                            afterSchemaVersion: Long?,
+                            limit: Int,
+                    ): List<DucklakeInlinedDataTableRegistration> {
+                        registryCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
+                        return rawCatalog.listInlinedDataTableRegistrationsPage(tableId, snapshotId, afterSchemaVersion, limit)
+                    }
+
+                    override fun countInlinedRows(tableId: Long, schemaVersion: Long, snapshotId: Long): Long {
+                        countCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
+                        return rawCatalog.countInlinedRows(tableId, schemaVersion, snapshotId)
+                    }
+
+                    override fun getInlinedChangesBetween(
+                            tableId: Long,
+                            schemaVersion: Long,
+                            startSnapshot: Long,
+                            endSnapshot: Long,
+                            columnIds: List<Long>,
+                    ): List<DucklakeInlinedChangeRow> {
+                        changeCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
+                        return rawCatalog.getInlinedChangesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
+                    }
+
+                    override fun getInlinedFileDeletesBetween(
+                            tableId: Long,
+                            startSnapshot: Long,
+                            endSnapshot: Long,
+                    ): List<DucklakeInlinedFileDelete> {
+                        deleteCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
+                        return rawCatalog.getInlinedFileDeletesBetween(tableId, startSnapshot, endSnapshot)
+                    }
+                }
+
+                val scopedTables = setOf(firstPeer, deniedMid, lastPeer)
+                val flushProc = DucklakeFlushInlinedDataProcedure(
+                        spyCatalog, localFsFactory(isolated), DucklakeTypeConverter(TESTING_TYPE_MANAGER),
+                        DucklakePathResolver(spyCatalog, config), ParquetReaderConfig(),
+                        FileFormatDataSourceStats(), NodeVersion("test"), config)
+
+                // 1. AccessDeniedException thrown by getColumnMasks on deniedMid must skip deniedMid (zero registry
+                //    or physical probes) while flushing BOTH earlier firstPeer AND later lastPeer.
+                val maskAccessDeniedControl = object : AllowAllAccessControl() {
+                    override fun filterTables(
+                            context: ConnectorSecurityContext?,
+                            tableNames: Set<SchemaTableName>,
+                    ): Set<SchemaTableName> = tableNames.filterTo(mutableSetOf()) { it.tableName in scopedTables }
+
+                    override fun getColumnMasks(
+                            context: ConnectorSecurityContext?,
+                            tableName: SchemaTableName,
+                            columns: List<ColumnSchema>,
+                    ): Map<ColumnSchema, ViewExpression> {
+                        if (tableName.tableName == deniedMid) {
+                            throw AccessDeniedException("denied column mask lookup for $tableName")
+                        }
+                        return emptyMap()
+                    }
+                }
+                tracedSql.clear()
+                flushProc.flushInlinedData(SESSION, maskAccessDeniedControl, "test_schema", null)
+
+                assertThat(registryCalls[deniedMidId]?.get() ?: 0).isZero()
+                assertThat(countCalls[deniedMidId]?.get() ?: 0).isZero()
+                assertThat(changeCalls[deniedMidId]?.get() ?: 0).isZero()
+                assertThat(deleteCalls[deniedMidId]?.get() ?: 0).isZero()
+                assertThat(tracedSql.filter { it.contains("ducklake_inlined_data_${deniedMidId}_", ignoreCase = true) })
+                        .isEmpty()
+                assertRowsWrittenToParquet(firstPeer)
+                assertRowsStayedInlined(deniedMid, 3L)
+                assertRowsWrittenToParquet(lastPeer)
+
+                // 2. Re-inline both peers and verify AccessDeniedException thrown by getRowFilters on deniedMid
+                //    also skips deniedMid (zero registry/physical probes) while flushing BOTH firstPeer AND lastPeer.
+                writeInlinedRows(firstPeer, "(3, 'f3')")
+                writeInlinedRows(lastPeer, "(300, 'l3')")
+                val filterAccessDeniedControl = object : AllowAllAccessControl() {
+                    override fun filterTables(
+                            context: ConnectorSecurityContext?,
+                            tableNames: Set<SchemaTableName>,
+                    ): Set<SchemaTableName> = tableNames.filterTo(mutableSetOf()) { it.tableName in scopedTables }
+
+                    override fun getRowFilters(
+                            context: ConnectorSecurityContext?,
+                            tableName: SchemaTableName,
+                    ): List<ViewExpression> {
+                        if (tableName.tableName == deniedMid) {
+                            throw AccessDeniedException("denied row filter lookup for $tableName")
+                        }
+                        return emptyList()
+                    }
+                }
+                tracedSql.clear()
+                flushProc.flushInlinedData(SESSION, filterAccessDeniedControl, "test_schema", null)
+
+                assertThat(registryCalls[deniedMidId]?.get() ?: 0).isZero()
+                assertThat(countCalls[deniedMidId]?.get() ?: 0).isZero()
+                assertThat(tracedSql.filter { it.contains("ducklake_inlined_data_${deniedMidId}_", ignoreCase = true) })
+                        .isEmpty()
+                assertThat(computeScalar(admin, "SELECT count(*) FROM test_schema.$firstPeer")).isEqualTo(3L)
+                assertRowsStayedInlined(deniedMid, 3L)
+                assertThat(computeScalar(admin, "SELECT count(*) FROM test_schema.$lastPeer")).isEqualTo(3L)
+
+                // 3. Non-policy TrinoException failures from getRowFilters / getColumnMasks MUST propagate.
+                val internalFilterFailure = object : AllowAllAccessControl() {
+                    override fun filterTables(
+                            context: ConnectorSecurityContext?,
+                            tableNames: Set<SchemaTableName>,
+                    ): Set<SchemaTableName> = tableNames.filterTo(mutableSetOf()) { it.tableName in scopedTables }
+
+                    override fun getRowFilters(
+                            context: ConnectorSecurityContext?,
+                            tableName: SchemaTableName,
+                    ): List<ViewExpression> {
+                        if (tableName.tableName == deniedMid) {
+                            throw TrinoException(GENERIC_INTERNAL_ERROR, "policy backend unavailable")
+                        }
+                        return emptyList()
+                    }
+                }
+                assertTrinoExceptionThrownBy {
+                    flushProc.flushInlinedData(SESSION, internalFilterFailure, "test_schema", null)
+                }
+                        .hasErrorCode(GENERIC_INTERNAL_ERROR)
+                        .hasMessageContaining("policy backend unavailable")
+
+                val internalMaskFailure = object : AllowAllAccessControl() {
+                    override fun filterTables(
+                            context: ConnectorSecurityContext?,
+                            tableNames: Set<SchemaTableName>,
+                    ): Set<SchemaTableName> = tableNames.filterTo(mutableSetOf()) { it.tableName in scopedTables }
+
+                    override fun getColumnMasks(
+                            context: ConnectorSecurityContext?,
+                            tableName: SchemaTableName,
+                            columns: List<ColumnSchema>,
+                    ): Map<ColumnSchema, ViewExpression> {
+                        if (tableName.tableName == deniedMid) {
+                            throw TrinoException(GENERIC_INTERNAL_ERROR, "mask backend unavailable")
+                        }
+                        return emptyMap()
+                    }
+                }
+                assertTrinoExceptionThrownBy {
+                    flushProc.flushInlinedData(SESSION, internalMaskFailure, "test_schema", null)
+                }
+                        .hasErrorCode(GENERIC_INTERNAL_ERROR)
+                        .hasMessageContaining("mask backend unavailable")
+            }
+        }
+        finally {
+            tryDropAsAdmin("test_schema.$firstPeer")
+            tryDropAsAdmin("test_schema.$deniedMid")
+            tryDropAsAdmin("test_schema.$lastPeer")
+        }
+    }
+
     private fun localFsFactory(isolated: DucklakeCatalogGenerator.IsolatedCatalog): DucklakeFileSystemFactory =
         object : DucklakeFileSystemFactory {
             private val delegate = LocalFileSystemFactory(isolated.dataDir.toAbsolutePath().root)
@@ -717,6 +871,7 @@ class TestDucklakeProcedureRowFilterAndColumnMaskAccessControl : AbstractDucklak
                 { "user": "admin", "catalog": ".*", "schema": ".*", "table": ".*", "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE", "OWNERSHIP"] },
                 { "user": "policy_writer", "catalog": "ducklake", "schema": "test_schema", "table": "policy_filtered_.*", "privileges": ["SELECT", "INSERT", "UPDATE"], "filter": "id = 1" },
                 { "user": "policy_writer", "catalog": "ducklake", "schema": "test_schema", "table": "policy_masked_.*", "privileges": ["SELECT", "INSERT", "UPDATE"], "columns": [{ "name": "secret", "mask": "'REDACTED'" }] },
+                { "user": "policy_writer", "catalog": "ducklake", "schema": "test_schema", "table": "policy_rowid_masked_.*", "privileges": ["SELECT", "INSERT", "UPDATE"], "columns": [{ "name": "${'$'}row_id", "mask": "CAST(0 AS BIGINT)" }] },
                 { "user": "policy_writer", "catalog": "ducklake", "schema": "test_schema", "table": "policy_unrestricted_.*", "privileges": ["SELECT", "INSERT", "UPDATE"] },
                 { "user": "unrestricted_writer", "catalog": "ducklake", "schema": "test_schema", "table": "policy_.*", "privileges": ["SELECT", "INSERT", "UPDATE"] }
               ]

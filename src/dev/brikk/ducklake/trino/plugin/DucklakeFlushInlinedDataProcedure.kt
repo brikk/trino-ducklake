@@ -349,7 +349,10 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                     authorizedColumns.addAll(newColumns)
                 }
                 val historicalMaskSchemas = columnSchemasForMaskCheck(
-                        metadata.rawTopLevelColumns, metadata.allColumns, typeConverter)
+                        metadata.rawTopLevelColumns,
+                        metadata.allColumns,
+                        typeConverter,
+                        includeExposedVirtualColumns = false)
                 val uncheckedMasks = historicalMaskSchemas.filter { (it.name to it.type) !in authorizedMaskKeys }
                 if (uncheckedMasks.isNotEmpty()) {
                     if (!authorizeNoColumnMasks(accessControl, targetRef, uncheckedMasks, failOnDenied)) {

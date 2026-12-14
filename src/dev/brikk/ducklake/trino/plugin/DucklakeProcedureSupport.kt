@@ -242,11 +242,11 @@ internal object DucklakeProcedureSupport {
             checkNoRowFilters(accessControl, target)
             true
         }
-        catch (e: TrinoException) {
-            if (e.errorCode == NOT_SUPPORTED.toErrorCode()) false else throw e
-        }
         catch (_: AccessDeniedException) {
             false
+        }
+        catch (e: TrinoException) {
+            if (e.errorCode == NOT_SUPPORTED.toErrorCode()) false else throw e
         }
 
     /**
@@ -276,36 +276,63 @@ internal object DucklakeProcedureSupport {
             checkNoColumnMasks(accessControl, target, columnSchemas)
             true
         }
-        catch (e: TrinoException) {
-            if (e.errorCode == NOT_SUPPORTED.toErrorCode()) false else throw e
-        }
         catch (_: AccessDeniedException) {
             false
         }
+        catch (e: TrinoException) {
+            if (e.errorCode == NOT_SUPPORTED.toErrorCode()) false else throw e
+        }
+
+    private val EXPOSED_VIRTUAL_COLUMN_SCHEMAS: List<ColumnSchema> = VirtualKind.entries.map { kind ->
+        ColumnSchema.builder()
+                .setName(kind.columnName)
+                .setType(kind.columnType)
+                .setHidden(true)
+                .build()
+    }
 
     /**
      * Builds Trino [ColumnSchema] descriptors for `getColumnMasks` using O(N) indexed tree
-     * conversion. Falls back to [VARCHAR] for an unconvertible historical DuckLake column type
-     * (e.g. `time_ns`) so column-mask refusal still wins over premature type-conversion errors.
+     * conversion. When [includeExposedVirtualColumns] is true (current table schema checks),
+     * appends all hidden virtual columns exposed by [DucklakeMetadata] (`$path`, `$snapshot_id`,
+     * `$file_row_number`, `$row_id`, `$file_size_bytes`, `$insert_snapshot_id`) with their exact
+     * Trino types so masks on hidden columns match ordinary Trino `UPDATE` denials. Falls back to
+     * [VARCHAR] for an unconvertible historical DuckLake column type (e.g. `time_ns`) so
+     * column-mask refusal still wins over premature type-conversion errors.
      */
     fun columnSchemasForMaskCheck(
             topLevelColumns: List<DucklakeColumn>,
             allColumns: List<DucklakeColumn>,
             typeConverter: DucklakeTypeConverter,
+            includeExposedVirtualColumns: Boolean = true,
     ): List<ColumnSchema> {
         val treeIndex = typeConverter.indexColumnTree(allColumns)
-        return topLevelColumns.map { column ->
+        val schemas = ArrayList<ColumnSchema>(
+                topLevelColumns.size + if (includeExposedVirtualColumns) EXPOSED_VIRTUAL_COLUMN_SCHEMAS.size else 0)
+        val seenNames = HashSet<String>(topLevelColumns.size + EXPOSED_VIRTUAL_COLUMN_SCHEMAS.size)
+        for (column in topLevelColumns) {
             val type = try {
                 typeConverter.toTrinoType(column, treeIndex)
             }
             catch (_: TrinoException) {
                 VARCHAR
             }
-            ColumnSchema.builder()
+            val schema = ColumnSchema.builder()
                     .setName(column.columnName)
                     .setType(type)
                     .build()
+            if (seenNames.add(schema.name)) {
+                schemas.add(schema)
+            }
         }
+        if (includeExposedVirtualColumns) {
+            for (virtualSchema in EXPOSED_VIRTUAL_COLUMN_SCHEMAS) {
+                if (seenNames.add(virtualSchema.name)) {
+                    schemas.add(virtualSchema)
+                }
+            }
+        }
+        return schemas
     }
 
     /**

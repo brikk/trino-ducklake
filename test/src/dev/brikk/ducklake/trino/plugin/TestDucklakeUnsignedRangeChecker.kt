@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import io.airlift.slice.Slices
 import io.trino.spi.Page
+import io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS
 import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.spi.TrinoException
 import io.trino.spi.block.ArrayBlockBuilder
@@ -304,6 +305,127 @@ class TestDucklakeUnsignedRangeChecker {
         }
     }
 
+    @Test
+    fun testUint128MapKeysRequireCanonicalAndUniqueRecursively() {
+        val maxU128 = "340282366920938463463374607431768211455"
+        val mapType = MapType(VARCHAR, INTEGER, TYPE_OPERATORS)
+        val mapCols = listOf(
+            catalogCol(1L, null, 0L, "m", "map"),
+            catalogCol(2L, 1L, 0L, "key", "uint128"),
+            catalogCol(3L, 1L, 1L, "value", "int32"))
+        val checker = DucklakeUnsignedRangeChecker.build(
+            listOf(DucklakeColumnHandle(1L, "m", mapType, true)),
+            mapCols)
+        assertThat(checker.isNoOp()).isFalse()
+
+        // Valid unique canonical keys (including 0, 1, max uint128, NULL value, empty map, NULL map).
+        val validMaps = buildMapBlock(mapType, listOf(
+            listOf("0" to 0, "1" to 1, maxU128 to null),
+            emptyList(),
+            null))
+        checker.validate(Page(validMaps.positionCount, validMaps))
+
+        // Duplicate canonical keys across leading-zero forms and direct duplicates.
+        for (dupEntries in listOf(
+            listOf("1" to 10, "01" to 20),
+            listOf("01" to 10, "1" to 20),
+            listOf("0" to 10, "00" to 20),
+            listOf("1" to 10, "1" to 20),
+        )) {
+            val block = buildMapBlock(mapType, listOf(dupEntries))
+            assertInvalidMapKey(checker, block, "Duplicate canonical")
+        }
+
+        // Single non-canonical keys must also be rejected because DuckDB alters their value.
+        for (nonCanonical in listOf("01", "00", "00042", "0$maxU128")) {
+            val block = buildMapBlock(mapType, listOf(listOf(nonCanonical to 1)))
+            assertInvalidMapKey(checker, block, "Non-canonical")
+        }
+
+        // Out-of-range keys still fail with NUMERIC_VALUE_OUT_OF_RANGE.
+        for (bad in listOf("-1", "340282366920938463463374607431768211456", "abc", "")) {
+            val block = buildMapBlock(mapType, listOf(listOf(bad to 1)))
+            assertOverflow(checker, block, "uint128", bad, maxU128)
+        }
+
+        // Nested maps inside ROW, ARRAY, and MAP values enforce the same rule.
+        val outerRowType = RowType.from(listOf(RowType.Field(Optional.of("inner"), mapType)))
+        val nestedMapType = MapType(VARCHAR, mapType, TYPE_OPERATORS)
+        val nestedCols = listOf(
+            catalogCol(10L, null, 0L, "r", "struct"),
+            catalogCol(11L, 10L, 0L, "inner", "map"),
+            catalogCol(12L, 11L, 0L, "key", "uint128"),
+            catalogCol(13L, 11L, 1L, "value", "int32"),
+            catalogCol(20L, null, 1L, "nm", "map"),
+            catalogCol(21L, 20L, 0L, "key", "varchar"),
+            catalogCol(22L, 20L, 1L, "value", "map"),
+            catalogCol(23L, 22L, 0L, "key", "uint128"),
+            catalogCol(24L, 22L, 1L, "value", "int32"))
+        val nestedChecker = DucklakeUnsignedRangeChecker.build(
+            listOf(
+                DucklakeColumnHandle(10L, "r", outerRowType, true),
+                DucklakeColumnHandle(20L, "nm", nestedMapType, true)),
+            nestedCols)
+        val okRow = buildRowBlock(outerRowType, listOf(listOf(listOf("0" to 1, maxU128 to 2))))
+        val okNestedMap = buildMapBlock(nestedMapType, listOf(listOf("k" to listOf("0" to 1, "1" to 2))))
+        nestedChecker.validate(Page(1, okRow, okNestedMap))
+
+        val badRow = buildRowBlock(outerRowType, listOf(listOf(listOf("01" to 1))))
+        assertThatThrownBy { nestedChecker.validate(Page(1, badRow, okNestedMap)) }
+            .isInstanceOfSatisfying(TrinoException::class.java) { ex ->
+                assertThat(ex.errorCode).isEqualTo(INVALID_ARGUMENTS.toErrorCode())
+            }
+            .hasMessageContaining("Non-canonical")
+
+        val badNestedMap = buildMapBlock(nestedMapType, listOf(listOf("k" to listOf("1" to 1, "01" to 2))))
+        assertThatThrownBy { nestedChecker.validate(Page(1, okRow, badNestedMap)) }
+            .isInstanceOfSatisfying(TrinoException::class.java) { ex ->
+                assertThat(ex.errorCode).isEqualTo(INVALID_ARGUMENTS.toErrorCode())
+            }
+            .hasMessageContaining("Duplicate canonical")
+
+        // Composite MAP key containing uint128: MAP(ROW(u UHUGEINT, tag VARCHAR), INTEGER).
+        val keyRowType = RowType.from(listOf(
+            RowType.Field(Optional.of("u"), VARCHAR),
+            RowType.Field(Optional.of("tag"), VARCHAR)))
+        val compMapType = MapType(keyRowType, INTEGER, TYPE_OPERATORS)
+        val compCols = listOf(
+            catalogCol(30L, null, 0L, "cm", "map"),
+            catalogCol(31L, 30L, 0L, "key", "struct"),
+            catalogCol(32L, 31L, 0L, "u", "uint128"),
+            catalogCol(33L, 31L, 1L, "tag", "varchar"),
+            catalogCol(34L, 30L, 1L, "value", "int32"))
+        val compChecker = DucklakeUnsignedRangeChecker.build(
+            listOf(DucklakeColumnHandle(30L, "cm", compMapType, true)),
+            compCols)
+        val validComp = buildMapBlock(compMapType, listOf(listOf(
+            listOf("0", "a") to 1,
+            listOf("1", "a") to 2,
+            listOf("1", "b") to 3,
+            listOf(maxU128, "z") to 4)))
+        compChecker.validate(Page(1, validComp))
+
+        val dupComp = buildMapBlock(compMapType, listOf(listOf(
+            listOf("1", "a") to 1,
+            listOf("01", "a") to 2)))
+        assertInvalidMapKey(compChecker, dupComp, "Duplicate canonical")
+
+        val singleNonCanonComp = buildMapBlock(compMapType, listOf(listOf(listOf("01", "a") to 1)))
+        assertInvalidMapKey(compChecker, singleNonCanonComp, "Non-canonical")
+
+        // Non-key uint128 map values still permit leading zeros (e.g. '001') while rejecting invalid values.
+        val valMapType = MapType(VARCHAR, VARCHAR, TYPE_OPERATORS)
+        val valMapCols = listOf(
+            catalogCol(40L, null, 0L, "vm", "map"),
+            catalogCol(41L, 40L, 0L, "key", "varchar"),
+            catalogCol(42L, 40L, 1L, "value", "uint128"))
+        val valMapChecker = DucklakeUnsignedRangeChecker.build(
+            listOf(DucklakeColumnHandle(40L, "vm", valMapType, true)),
+            valMapCols)
+        val okValMap = buildMapBlock(valMapType, listOf(listOf("a" to "001", "b" to "000", "c" to null)))
+        valMapChecker.validate(Page(1, okValMap))
+    }
+
     companion object {
         // Trino read-side widenings for DuckLake unsigned types (see DucklakeTypeConverter).
         private val UINT64_DECIMAL: DecimalType = DecimalType.createDecimalType(20, 0)
@@ -448,6 +570,15 @@ class TestDucklakeUnsignedRangeChecker {
                 .hasMessageContaining(type)
                 .hasMessageContaining("0..$max")
                 .hasMessageContaining("Value $value")
+        }
+
+        private fun assertInvalidMapKey(checker: DucklakeUnsignedRangeChecker, block: Block, expectedFragment: String) {
+            assertThatThrownBy { checker.validate(Page(block.positionCount, block)) }
+                .isInstanceOfSatisfying(TrinoException::class.java) { ex ->
+                    assertThat(ex.errorCode).isEqualTo(INVALID_ARGUMENTS.toErrorCode())
+                }
+                .hasMessageContaining("uint128")
+                .hasMessageContaining(expectedFragment)
         }
     }
 }

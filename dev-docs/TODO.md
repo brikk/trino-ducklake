@@ -83,9 +83,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] RV-X02: worker reads open their own sessions and `rewrite_data_files` selects candidates
   outside its split-planning session; expire/flush/rewrite in between can change representation.
   Reproduce with barriers.
-- [ ] RV-X03: the orphan sweep snapshots known paths, then lists; `add_files` can register an
-  old object in between. Test concurrent registration; needs an ownership protocol (see RV-04
-  in CRUTCHES).
 - [ ] RV-X05: the temporal matcher drops sub-microsecond detail of a p9 exclusive bound
   (`DucklakeTemporalPartitionMatcher.extractEpochMicros`). Add the helper test before enforcing
   p9 predicates.

@@ -247,7 +247,10 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 Pair("s3://my-bucket/lake" to s3Ctx, "s3://my-bucket/" to s3Ctx),
                 Pair("abfs://cont@acct.dfs.core.windows.net/lake" to hadoopCtx,
                         "wasbs://CONT@acct.blob.core.windows.net/lake/sub/" to hadoopCtx),
-                Pair("hdfs://namenode/lake" to hadoopCtx, "hdfs://NAMENODE:8020/lake/sub" to hadoopCtx))
+                Pair("hdfs://namenode/lake" to hadoopCtx, "hdfs://NAMENODE:8020/lake/sub" to hadoopCtx),
+                Pair("hdfs://namenode/lake" to hadoopCtx, "hdfs://namenode.example.com:8020/lake/" to hadoopCtx),
+                Pair("hdfs://namenode.example.com:8020/lake/sub" to hadoopCtx, "hdfs://namenode/lake" to hadoopCtx),
+                Pair("hdfs://namenode/lake" to hadoopCtx, "hdfs://other-namenode:9000/lake" to hadoopCtx))
 
         for ((selfSpec, siblingSpec) in overlappingPairs) {
             val registry = DucklakeStorageRootRegistry()
@@ -289,7 +292,8 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 Pair("local:///lake" to localAtBaseCtx, "local:///lake2" to localAtBaseCtx),
                 Pair("s3://my-bucket/lake" to s3Ctx, "s3://my-bucket/lake2" to s3Ctx),
                 Pair("s3://bucket-a/lake" to s3Ctx, "s3://bucket-b/lake" to s3Ctx),
-                Pair("s3://my-bucket/lake" to s3Ctx, lakeDir.toString() to hadoopCtx))
+                Pair("s3://my-bucket/lake" to s3Ctx, lakeDir.toString() to hadoopCtx),
+                Pair("hdfs://namenode/lake/" to hadoopCtx, "hdfs://namenode.example.com:8020/lake2" to hadoopCtx))
 
         for ((selfSpec, siblingSpec) in disjointPairs) {
             val registry = DucklakeStorageRootRegistry()
@@ -388,6 +392,23 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                     selfContext = hadoopCtx)
         }.hasErrorCode(NOT_SUPPORTED)
                 .hasMessageContaining("cannot verify storage root of sibling DuckLake catalog 'broken_sibling'")
+    }
+
+    @Test
+    fun hdfsDefaultPortProvesScanContainmentButDifferentHostDoesNot() {
+        val registry = DucklakeStorageRootRegistry()
+        val context = StorageRootContext(FileSystemConfig().setHadoopEnabled(true))
+        val registrationId = UUID.randomUUID()
+        assertThatCode {
+            registry.validateIsolation(
+                    "node-1", "cat_a", registrationId,
+                    "hdfs://namenode/lake", "hdfs://NAMENODE:8020/lake/table/", context)
+        }.doesNotThrowAnyException()
+        assertTrinoExceptionThrownBy {
+            registry.validateIsolation(
+                    "node-1", "cat_a", registrationId,
+                    "hdfs://namenode/lake", "hdfs://namenode.example.com:8020/lake/table/", context)
+        }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("outside catalog 'cat_a' dedicated storage root")
     }
 
     @Test

@@ -47,8 +47,9 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   and refuses overlap with each sibling connector instance's warehouse and current schema/table
   locations. It refuses unverifiable locations or a scan root outside the dedicated root. The
   final check serializes registration with deletion; an unpublished connector remains tracked
-  until shutdown. However, Trino's connector SPI does not expose non-DuckLake Trino catalogs,
-  other Trino clusters, or external engines (DuckDB, Spark, DataFusion, etc.).
+  until shutdown. HDFS endpoints do not prove cluster identity, so overlapping paths fail
+  isolation even across different HDFS authorities. Trino's connector SPI does not expose
+  non-DuckLake Trino catalogs, other Trino clusters, or external engines (DuckDB, Spark, DataFusion, etc.).
 - **Cost:** enabling `dedicated` mode on a storage root shared with a non-DuckLake Trino catalog
   or an external engine cannot be detected automatically by the connector; operators must
   maintain external storage-root exclusivity by deployment contract.

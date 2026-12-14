@@ -84,9 +84,9 @@ class DucklakeStorageRootRegistry {
             budget.consumeItem()
             visitSiblingRoots(sibling, budget) { siblingRoot ->
                 // The scan root is already proven to be under the catalog root.
-                if (selfCatalogRoot.overlaps(siblingRoot)) {
+                if (selfCatalogRoot.mayOverlap(siblingRoot)) {
                     failIsolation(
-                            "catalog '$selfCatalogName' storage root overlaps DuckLake catalog " +
+                            "catalog '$selfCatalogName' storage root potentially overlaps DuckLake catalog " +
                                     "'${sibling.catalogName}' on this Trino server; refusing remove_orphan_files")
                 }
             }
@@ -118,8 +118,11 @@ class DucklakeStorageRootRegistry {
     }
 
     internal data class CanonicalRoot(val namespace: String, val path: String) {
-        fun overlaps(other: CanonicalRoot): Boolean {
-            if (namespace != other.namespace) {
+        fun mayOverlap(other: CanonicalRoot): Boolean {
+            // HDFS authorities identify endpoints, not clusters. Different hosts or ports can
+            // reach the same namespace, so only disjoint paths can prove isolation.
+            val bothHdfs = namespace.startsWith("hdfs:") && other.namespace.startsWith("hdfs:")
+            if (namespace != other.namespace && !bothHdfs) {
                 return false
             }
             if (path.isEmpty() || other.path.isEmpty()) {

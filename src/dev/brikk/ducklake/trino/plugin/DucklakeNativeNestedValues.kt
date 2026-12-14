@@ -54,12 +54,18 @@ internal object DucklakeNativeNestedValues {
         if (type.keyType is RowType || type.keyType is ArrayType || type.keyType is MapType) {
             throw UnsupportedOperationException("Inlined map with nested KEY type ${type.keyType.displayName} is not supported")
         }
-        val builder = type.createBlockBuilder(null, 1) as MapBlockBuilder
+        val builder = (type.createBlockBuilder(null, 1) as MapBlockBuilder).strictNotDistinctFrom()
         builder.buildEntry<RuntimeException> { keys, values -> value.forEach { (key, item) ->
             require(key != null) { "Native MAP key is NULL" }
             writeNativeValue(type.keyType, keys, DucklakeInlinedValueConverter.convertJdbcValue(key, type.keyType))
             writeNativeValue(type.valueType, values, DucklakeInlinedValueConverter.convertJdbcValue(item, type.valueType, mapping?.child))
         } }
-        return type.getObject(builder.build(), 0)
+        val block = try {
+            builder.build()
+        }
+        catch (e: io.trino.spi.block.DuplicateMapKeyException) {
+            throw e.withDetailedMessage(type.keyType, null)
+        }
+        return type.getObject(block, 0)
     }
 }

@@ -281,7 +281,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                     ?: return@queryReadSession null
 
             checkLiveRowBudget(schema, table, versionMetadata, snapshotId)
-            val versions = versionMetadata.mapNotNull { loadVersionRows(tableId, snapshotId, it) }
+            val versions = versionMetadata.mapNotNull { loadVersionRows(tableId, snapshotId, it, currentAllColumns) }
             val inlinedFileDeletes = catalog.getInlinedFileDeletesBetween(tableId, 0L, snapshotId)
             if (versions.isEmpty() && inlinedFileDeletes.isEmpty()) {
                 return@queryReadSession null
@@ -304,6 +304,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         } ?: return false
 
         withFileWrite(storageRootHandle) { activity ->
+            val preparedVersions = loaded.versions.map { prepareVersion(it) }
             val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
             val deleteWriter = DucklakeFlushDeleteFileWriter(
                     fileSystem,
@@ -312,7 +313,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                     deleteParquetWriterFactory)
             // Unfinished streams are aborted where supported. Finished unpublished outputs are
             // left for remove_orphan_files (RV-24a).
-            val files = loaded.versions.map { version ->
+            val files = preparedVersions.map { version ->
                 materializeVersion(fileSystem, deleteWriter, loaded.tableDataPath, version)
             }
             val existingFileDeletes = materializeExistingFileDeletes(
@@ -468,6 +469,13 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             val allColumns: List<DucklakeColumn>,
             val changes: List<DucklakeInlinedChangeRow>)
 
+    private data class PreparedVersion(
+            val columns: List<DucklakeColumnHandle>,
+            val allColumns: List<DucklakeColumn>,
+            val types: List<Type>,
+            val rows: List<List<Any?>>,
+            val changes: List<DucklakeInlinedChangeRow>)
+
     /** Resolve one historical schema version's raw columns without type conversion or inline row probes. */
     private fun loadVersionMetadata(
             tableId: Long,
@@ -488,7 +496,8 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
     private fun loadVersionRows(
             tableId: Long,
             readSnapshotId: Long,
-            metadata: VersionMetadata): VersionRows? {
+            metadata: VersionMetadata,
+            currentAllColumns: List<DucklakeColumn>): VersionRows? {
         val changes = translatingCatalogExceptions {
             catalog.getInlinedChangesBetweenDecoded(
                     tableId,
@@ -500,8 +509,14 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         if (changes.isEmpty()) {
             return null
         }
+        val writeAllColumns = DucklakeFlushSchemaPlanner.planWriteColumns(
+                metadata.rawTopLevelColumns,
+                metadata.allColumns,
+                currentAllColumns,
+                changes,
+                typeConverter)
         val (sourceColumns, allColumns) = DucklakeTableColumns.fromAllColumns(
-                metadata.allColumns, catalog::chargePlanningText)
+                writeAllColumns, catalog::chargePlanningText)
         val handles = sourceColumns.map { column ->
             DucklakeColumnHandle(
                     column.columnId,
@@ -513,17 +528,21 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         return VersionRows(handles, allColumns, changes)
     }
 
-    private fun materializeVersion(
-            fileSystem: TrinoFileSystem,
-            deleteWriter: DucklakeFlushDeleteFileWriter,
-            tableDataPath: String,
-            version: VersionRows): FlushedInlinedFile {
+    private fun prepareVersion(version: VersionRows): PreparedVersion {
         val types = version.columns.map { it.columnType }
         val rows = version.changes.map { change ->
             change.values.indices.map { index ->
                 DucklakeDecodedValueConverter.convert(change.values[index], types[index])
             }
         }
+        return PreparedVersion(version.columns, version.allColumns, types, rows, version.changes)
+    }
+
+    private fun materializeVersion(
+            fileSystem: TrinoFileSystem,
+            deleteWriter: DucklakeFlushDeleteFileWriter,
+            tableDataPath: String,
+            version: PreparedVersion): FlushedInlinedFile {
         val rowIds = version.changes.map { it.rowId }
         val beginSnapshots = version.changes.map { it.beginSnapshot }
         val fragment = writeParquetFile(
@@ -531,8 +550,8 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                 tableDataPath,
                 version.columns,
                 version.allColumns,
-                types,
-                rows,
+                version.types,
+                version.rows,
                 rowIds,
                 beginSnapshots)
         val deleted = version.changes.mapIndexedNotNull { position, change ->

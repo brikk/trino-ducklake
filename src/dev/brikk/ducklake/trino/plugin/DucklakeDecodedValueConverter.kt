@@ -19,6 +19,7 @@ import io.airlift.slice.Slices
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import io.trino.spi.block.Block
+import io.trino.spi.block.DuplicateMapKeyException
 import io.trino.spi.block.MapBlockBuilder
 import io.trino.spi.block.RowBlockBuilder
 import io.trino.spi.type.ArrayType
@@ -152,7 +153,7 @@ internal object DucklakeDecodedValueConverter {
     }
 
     private fun map(value: Map<*, *>, type: MapType, mapping: InlinedTextFieldMapping.Container?): Any {
-        val builder = type.createBlockBuilder(null, 1) as MapBlockBuilder
+        val builder = (type.createBlockBuilder(null, 1) as MapBlockBuilder).strictNotDistinctFrom()
         builder.buildEntry<RuntimeException> { keys, values ->
             value.forEach { (key, item) ->
                 require(key != null) { "Decoded MAP key is NULL" }
@@ -160,7 +161,13 @@ internal object DucklakeDecodedValueConverter {
                 writeNativeValue(type.valueType, values, convert(item, type.valueType, mapping?.child))
             }
         }
-        return type.getObject(builder.build(), 0)
+        val block = try {
+            builder.build()
+        }
+        catch (e: DuplicateMapKeyException) {
+            throw e.withDetailedMessage(type.keyType, null)
+        }
+        return type.getObject(block, 0)
     }
 
     private fun array(values: List<*>, type: ArrayType, mapping: InlinedTextFieldMapping.Container?): Block {

@@ -203,7 +203,9 @@ class TestDucklakeDecodedValueConverter {
         val realType = io.trino.spi.type.RealType.REAL
         val doubleType = io.trino.spi.type.DoubleType.DOUBLE
         val maxFiniteFloatInt = java.math.BigInteger("340282356779733661637539395458142568447")
-        val overflowFloatInt = java.math.BigInteger("340282356779733661637539395458142568448")
+        val uhugeintInfThreshold = java.math.BigInteger("340282356779733661637539395458142568448")
+        val uhugeintMax = java.math.BigInteger.ONE.shiftLeft(128).subtract(java.math.BigInteger.ONE)
+        val aboveUhugeintMax = java.math.BigInteger.ONE.shiftLeft(128)
         val u64Max = java.math.BigInteger("18446744073709551615")
         val hugeMax = java.math.BigInteger.ONE.shiftLeft(127).subtract(java.math.BigInteger.ONE)
         val hugeMin = java.math.BigInteger.ONE.shiftLeft(127).negate()
@@ -219,8 +221,14 @@ class TestDucklakeDecodedValueConverter {
             .isEqualTo(DucklakeParquetPromotedCoercion.unsignedLongToDouble(-1L))
         assertThat(DucklakeDecodedValueConverter.convert(hugeMax, doubleType)).isEqualTo(hugeMax.toDouble())
         assertThat(DucklakeDecodedValueConverter.convert(hugeMin, doubleType)).isEqualTo(hugeMin.toDouble())
+        assertThat(DucklakeDecodedValueConverter.convert(uhugeintMax, doubleType)).isEqualTo(uhugeintMax.toDouble())
         assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(maxFiniteFloatInt, realType) as Long).toInt()))
             .isEqualTo(Float.MAX_VALUE)
+        // DuckDB UHUGEINT -> FLOAT promotion returns +Infinity at and above (2 - 2^-24) * 2^127.
+        assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(uhugeintInfThreshold, realType) as Long).toInt()))
+            .isEqualTo(Float.POSITIVE_INFINITY)
+        assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(uhugeintMax, realType) as Long).toInt()))
+            .isEqualTo(Float.POSITIVE_INFINITY)
 
         // Exact IEEE-754 round-to-nearest-even for BigDecimal -> REAL and DOUBLE.
         assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(java.math.BigDecimal("0.100000"), realType) as Long).toInt()))
@@ -232,12 +240,13 @@ class TestDucklakeDecodedValueConverter {
         assertThat(DucklakeDecodedValueConverter.convert(java.math.BigDecimal("9007199254740993.000000"), doubleType))
             .isEqualTo(9007199254740992.0)
 
-        // Finite -> Infinity overflow must fail loudly with NUMERIC_VALUE_OUT_OF_RANGE, never return Infinity.
+        // Out-of-domain overflows (outside UHUGEINT for REAL, any BigDecimal REAL overflow, and any
+        // DOUBLE overflow) must still fail loudly with NUMERIC_VALUE_OUT_OF_RANGE.
         for (badReal in listOf<Any>(
-            overflowFloatInt,
-            overflowFloatInt.negate(),
-            java.math.BigDecimal(overflowFloatInt),
-            java.math.BigDecimal(overflowFloatInt.negate()),
+            aboveUhugeintMax,
+            uhugeintInfThreshold.negate(),
+            java.math.BigDecimal(uhugeintInfThreshold),
+            java.math.BigDecimal(uhugeintInfThreshold.negate()),
         )) {
             assertThatThrownBy { DucklakeDecodedValueConverter.convert(badReal, realType) }
                 .isInstanceOfSatisfying(io.trino.spi.TrinoException::class.java) {
@@ -295,5 +304,104 @@ class TestDucklakeDecodedValueConverter {
         val coercedLong = longToDouble.coerce(longBlock)
         assertThat(doubleType.getDouble(coercedLong, 0)).isEqualTo(9007199254740992.0)
         assertThat(doubleType.getDouble(coercedLong, 1)).isEqualTo(9007199254740996.0)
+    }
+
+    @Test
+    fun decodedMapRejectsDuplicateKeysAfterCoercionIncludingNestedMaps() {
+        val typeOperators = io.trino.spi.type.TypeOperators()
+        val realMap = io.trino.spi.type.MapType(io.trino.spi.type.RealType.REAL, VARCHAR, typeOperators)
+        val collidingDecimals = linkedMapOf(
+            java.math.BigDecimal("16777216") to "a",
+            java.math.BigDecimal("16777217") to "b",
+        )
+        val uhugeMax = java.math.BigInteger.ONE.shiftLeft(128).subtract(java.math.BigInteger.ONE)
+        val collidingUhugeInf = linkedMapOf(
+            uhugeMax to "max",
+            uhugeMax.subtract(java.math.BigInteger.ONE) to "max-1",
+        )
+        val collidingZeroSign = linkedMapOf(-0.0f to "neg", 0.0f to "pos")
+        val collidingNan = java.util.IdentityHashMap<Any, Any>().apply {
+            put(java.lang.Float.valueOf(Float.NaN), "n1")
+            put(java.lang.Float.valueOf(Float.NaN), "n2")
+        }
+
+        for (bad in listOf(collidingDecimals, collidingUhugeInf, collidingZeroSign, collidingNan)) {
+            assertThatThrownBy { DucklakeDecodedValueConverter.convert(bad, realMap) }
+                .isInstanceOf(io.trino.spi.block.DuplicateMapKeyException::class.java)
+                .hasMessageContaining("Duplicate map keys")
+        }
+
+        // Nested maps inside ROW, ARRAY, and outer MAP must also fail loudly before returning.
+        val rowOfMap = RowType.from(listOf(RowType.field("m", realMap)))
+        val arrayOfMap = ArrayType(realMap)
+        val mapOfMap = io.trino.spi.type.MapType(VARCHAR, realMap, typeOperators)
+        assertThatThrownBy { DucklakeDecodedValueConverter.convert(mapOf("m" to collidingDecimals), rowOfMap) }
+            .isInstanceOf(io.trino.spi.block.DuplicateMapKeyException::class.java)
+        assertThatThrownBy { DucklakeDecodedValueConverter.convert(listOf(collidingDecimals), arrayOfMap) }
+            .isInstanceOf(io.trino.spi.block.DuplicateMapKeyException::class.java)
+        assertThatThrownBy { DucklakeDecodedValueConverter.convert(mapOf("outer" to collidingDecimals), mapOfMap) }
+            .isInstanceOf(io.trino.spi.block.DuplicateMapKeyException::class.java)
+
+        // Distinct coerced keys succeed.
+        val distinct = linkedMapOf(
+            java.math.BigDecimal("16777216") to "a",
+            java.math.BigDecimal("16777218") to "b",
+        )
+        assertThat(DucklakeDecodedValueConverter.convert(distinct, realMap)).isNotNull()
+    }
+
+    @Test
+    fun flushSchemaPlannerPromotesUnreadable128BitLeavesPreservesDecimal38AndRefusesUnsupported() {
+        val converter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
+        fun col(id: Long, name: String, type: String, parent: Long? = null) =
+            DucklakeColumn(id, 0L, null, 1L, id, name, type, true, parent, null)
+
+        // 1. uint128 -> float64 & float32 promotes leaf (historical VARCHAR would be unreadable).
+        val uHist = listOf(col(1, "id", "int32"), col(2, "u_d", "uint128"), col(3, "u_f", "uint128"))
+        val uCurr = listOf(col(1, "id", "int32"), col(2, "u_d", "float64"), col(3, "u_f", "float32"))
+        val uPlanned = DucklakeFlushSchemaPlanner.planWriteColumns(
+            uHist,
+            uHist,
+            uCurr,
+            listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(1, java.math.BigInteger.TEN, java.math.BigInteger.ONE))),
+            converter,
+        )
+        assertThat(uPlanned.map { it.columnType }).containsExactly("int32", "float64", "float32")
+
+        // 2. int128 -> float64 preserves historical int128 when <=38 digits, promotes when 39 digits.
+        val hHist = listOf(col(1, "id", "int32"), col(2, "h", "int128"))
+        val hCurr = listOf(col(1, "id", "int32"), col(2, "h", "float64"))
+        val h38 = DucklakeFlushSchemaPlanner.planWriteColumns(
+            hHist,
+            hHist,
+            hCurr,
+            listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(1, java.math.BigInteger("99999999999999999999999999999999999999")))),
+            converter,
+        )
+        assertThat(h38.map { it.columnType }).containsExactly("int32", "int128")
+
+        val h39 = DucklakeFlushSchemaPlanner.planWriteColumns(
+            hHist,
+            hHist,
+            hCurr,
+            listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(1, java.math.BigInteger.ONE.shiftLeft(127).subtract(java.math.BigInteger.ONE)))),
+            converter,
+        )
+        assertThat(h39.map { it.columnType }).containsExactly("int32", "float64")
+
+        // 3. Unsupported promotions whose historical Parquet type cannot be read at current schema are refused.
+        val badHist = listOf(col(1, "id", "int32"), col(2, "v", "int32"))
+        val badCurr = listOf(col(1, "id", "int32"), col(2, "v", "int128"))
+        assertThatThrownBy {
+            DucklakeFlushSchemaPlanner.planWriteColumns(
+                badHist,
+                badHist,
+                badCurr,
+                listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(1, 42))),
+                converter,
+            )
+        }.isInstanceOfSatisfying(io.trino.spi.TrinoException::class.java) {
+            assertThat(it.errorCode).isEqualTo(io.trino.spi.StandardErrorCode.NOT_SUPPORTED.toErrorCode())
+        }
     }
 }

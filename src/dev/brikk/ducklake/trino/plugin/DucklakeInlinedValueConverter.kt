@@ -577,14 +577,20 @@ internal class NestedTextParser(private val text: String) {
             }
         }
         expect('}')
-        val builder = type.createBlockBuilder(null, 1) as io.trino.spi.block.MapBlockBuilder
+        val builder = (type.createBlockBuilder(null, 1) as io.trino.spi.block.MapBlockBuilder).strictNotDistinctFrom()
         builder.buildEntry<RuntimeException> { keyBuilder, valueBuilder ->
             keys.indices.forEach { i ->
                 TypeUtils.writeNativeValue(type.keyType, keyBuilder, keys[i])
                 TypeUtils.writeNativeValue(type.valueType, valueBuilder, vals[i])
             }
         }
-        return type.getObject(builder.build(), 0)
+        val block = try {
+            builder.build()
+        }
+        catch (e: io.trino.spi.block.DuplicateMapKeyException) {
+            throw e.withDetailedMessage(type.keyType, null)
+        }
+        return type.getObject(block, 0)
     }
 
     private fun parseList(type: ArrayType, elementMapping: InlinedTextFieldMapping? = null): Block {

@@ -101,6 +101,7 @@ internal object DucklakeParquetPromotedCoercion {
     private const val UINT16_MAX_DIGITS = 5
     private const val UINT32_MAX_DIGITS = 10
     private const val UINT64_MAX_DIGITS = 20
+    private const val UINT128_BITS = 128
     internal const val INTERVAL_BYTE_LENGTH = 12
     private const val MONTHS_PER_YEAR = 12
     private const val MICROS_PER_MILLI = 1_000L
@@ -439,8 +440,12 @@ internal object DucklakeParquetPromotedCoercion {
         else ((raw ushr 1) or (raw and 1L)).toFloat() * 2.0f
 
     /**
-     * Exact IEEE-754 round-to-nearest-even conversion of arbitrary-precision integer to `REAL`,
-     * rejecting finite values that would overflow to `±Infinity`.
+     * Exact IEEE-754 round-to-nearest-even conversion of arbitrary-precision integer to `REAL`.
+     *
+     * Matches DuckDB's `UHUGEINT -> FLOAT` promotion semantics: unsigned 128-bit values
+     * (`0 <= value < 2^128`) at or above `(2 - 2^-24) * 2^127` round to `+Infinity`, while
+     * out-of-domain values (`< 0` or `>= 2^128`) that overflow `REAL` are rejected with
+     * [NUMERIC_VALUE_OUT_OF_RANGE].
      */
     internal fun bigIntegerToFloat(value: BigInteger): Float {
         val result = if (value.signum() >= 0 && value.bitLength() <= 64) {
@@ -449,7 +454,8 @@ internal object DucklakeParquetPromotedCoercion {
         else {
             value.toFloat()
         }
-        if (!result.isFinite()) {
+        val withinUint128 = value.signum() >= 0 && value.bitLength() <= UINT128_BITS
+        if (!result.isFinite() && !withinUint128) {
             throw TrinoException(
                     NUMERIC_VALUE_OUT_OF_RANGE,
                     "Integer value $value overflows REAL without finite representation")
@@ -791,7 +797,10 @@ internal object DucklakeParquetPromotedCoercion {
             private val keyCoercion: DucklakeBlockCoercion?,
             private val valueCoercion: DucklakeBlockCoercion?) : DucklakeBlockCoercion {
         override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
-            val mapBuilder = builder as MapBlockBuilder
+            // Validate coerced map key uniqueness eagerly during block build (before page return)
+            // using IS NOT DISTINCT FROM semantics matching DuckDB (rejects lossy key collisions,
+            // -0.0/+0.0, duplicate NaN, and duplicate composite keys containing NULL fields).
+            val mapBuilder = (builder as MapBlockBuilder).strictNotDistinctFrom()
             if (source.isNull(position)) {
                 mapBuilder.appendNull()
                 return

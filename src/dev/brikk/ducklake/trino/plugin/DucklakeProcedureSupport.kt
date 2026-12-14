@@ -291,13 +291,18 @@ internal object DucklakeProcedureSupport {
                 .build()
     }
 
+    private val EXPOSED_VIRTUAL_COLUMN_NAMES: Set<String> =
+            VirtualKind.entries.mapTo(HashSet()) { normalizeIdentifier(it.columnName) }
+
     /**
      * Builds Trino [ColumnSchema] descriptors for `getColumnMasks` using O(N) indexed tree
      * conversion. When [includeExposedVirtualColumns] is true (current table schema checks),
      * appends all hidden virtual columns exposed by [DucklakeMetadata] (`$path`, `$snapshot_id`,
      * `$file_row_number`, `$row_id`, `$file_size_bytes`, `$insert_snapshot_id`) with their exact
-     * Trino types so masks on hidden columns match ordinary Trino `UPDATE` denials. Falls back to
-     * [VARCHAR] for an unconvertible historical DuckLake column type (e.g. `time_ns`) so
+     * Trino types so masks on hidden columns match ordinary Trino `UPDATE` denials. Callers must
+     * reject normalized physical/virtual collisions via [requireDistinctNormalizedColumnNames]
+     * beforehand; as defense-in-depth this never drops an exposed virtual descriptor. Falls back
+     * to [VARCHAR] for an unconvertible historical DuckLake column type (e.g. `time_ns`) so
      * column-mask refusal still wins over premature type-conversion errors.
      */
     fun columnSchemasForMaskCheck(
@@ -309,7 +314,6 @@ internal object DucklakeProcedureSupport {
         val treeIndex = typeConverter.indexColumnTree(allColumns)
         val schemas = ArrayList<ColumnSchema>(
                 topLevelColumns.size + if (includeExposedVirtualColumns) EXPOSED_VIRTUAL_COLUMN_SCHEMAS.size else 0)
-        val seenNames = HashSet<String>(topLevelColumns.size + EXPOSED_VIRTUAL_COLUMN_SCHEMAS.size)
         for (column in topLevelColumns) {
             val type = try {
                 typeConverter.toTrinoType(column, treeIndex)
@@ -317,35 +321,39 @@ internal object DucklakeProcedureSupport {
             catch (_: TrinoException) {
                 VARCHAR
             }
-            val schema = ColumnSchema.builder()
-                    .setName(column.columnName)
-                    .setType(type)
-                    .build()
-            if (seenNames.add(schema.name)) {
-                schemas.add(schema)
-            }
+            schemas.add(
+                    ColumnSchema.builder()
+                            .setName(column.columnName)
+                            .setType(type)
+                            .build())
         }
         if (includeExposedVirtualColumns) {
-            for (virtualSchema in EXPOSED_VIRTUAL_COLUMN_SCHEMAS) {
-                if (seenNames.add(virtualSchema.name)) {
-                    schemas.add(virtualSchema)
-                }
-            }
+            schemas.addAll(EXPOSED_VIRTUAL_COLUMN_SCHEMAS)
         }
         return schemas
     }
 
     /**
-     * Returns the first pair of distinct physical column names that fold to the same Trino
-     * `Locale.ENGLISH` lowercase identifier, or `null` if all normalized names are distinct.
+     * Returns an error message when any top-level physical column collides (under Trino's
+     * `Locale.ENGLISH` lowercasing) with an exposed DuckLake virtual column or with another
+     * top-level physical column, or `null` when all normalized names are distinct and unambiguous.
      */
-    fun findNormalizedColumnNameCollision(topLevelColumns: Collection<DucklakeColumn>): Triple<String, String, String>? {
+    fun findNormalizedColumnNameCollisionMessage(
+            topLevelColumns: Collection<DucklakeColumn>,
+            target: SchemaTableName,
+    ): String? {
         val seenByNormalized = HashMap<String, String>(topLevelColumns.size)
         for (column in topLevelColumns) {
             val normalized = normalizeIdentifier(column.columnName)
+            if (normalized in EXPOSED_VIRTUAL_COLUMN_NAMES) {
+                return "Cannot safely authorize table '${target.schemaName}.${target.tableName}': " +
+                        "physical column '${column.columnName}' collides with exposed virtual column '$normalized'"
+            }
             val previous = seenByNormalized.putIfAbsent(normalized, column.columnName)
             if (previous != null) {
-                return Triple(previous, column.columnName, normalized)
+                return "Cannot safely authorize table '${target.schemaName}.${target.tableName}': " +
+                        "physical columns '$previous' and '${column.columnName}' normalize to the same " +
+                        "Trino column name '$normalized'"
             }
         }
         return null
@@ -355,12 +363,8 @@ internal object DucklakeProcedureSupport {
             topLevelColumns: Collection<DucklakeColumn>,
             target: SchemaTableName,
     ) {
-        val collision = findNormalizedColumnNameCollision(topLevelColumns) ?: return
-        val (first, second, normalized) = collision
-        throw TrinoException(
-                NOT_SUPPORTED,
-                "Cannot safely authorize table '${target.schemaName}.${target.tableName}': " +
-                        "physical columns '$first' and '$second' normalize to the same Trino column name '$normalized'")
+        val message = findNormalizedColumnNameCollisionMessage(topLevelColumns, target) ?: return
+        throw TrinoException(NOT_SUPPORTED, message)
     }
 
     /**

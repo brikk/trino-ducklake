@@ -30,6 +30,7 @@ import io.trino.spi.connector.ConnectorSecurityContext
 import io.trino.spi.connector.SchemaTableName
 import io.trino.spi.security.ConnectorIdentity
 import io.trino.spi.security.ViewExpression
+import io.trino.spi.type.BigintType.BIGINT
 import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import io.trino.testing.connector.TestingConnectorSession.SESSION
 import io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER
@@ -265,6 +266,98 @@ class TestDucklakeProcedurePolicyGateUnit {
                 assertThat(descriptor!!.isHidden).isTrue()
                 assertThat(descriptor.type).isEqualTo(kind.columnType)
             }
+        }
+    }
+
+    @Test
+    fun physicalColumnCollidingWithExposedVirtualNameIsRejectedBeforeMaskLookupRegistryOrFileWork() {
+        val schema = DucklakeSchema(1L, UUID(0, 1), 1L, null, "main", "main/", true)
+        val table = DucklakeTable(10L, UUID(0, 2), 1L, null, 1L, "t_virt_collide", "t_virt_collide/", true)
+
+        for (physicalVirtual in listOf(
+                DucklakeColumn(2L, 1L, null, 10L, 1L, "\$ROW_ID", "varchar", true, null) to "\$row_id",
+                DucklakeColumn(2L, 1L, null, 10L, 1L, "\$Path", "int32", true, null) to "\$path")) {
+            val (collidingCol, expectedVirtualName) = physicalVirtual
+            val columns = listOf(
+                    DucklakeColumn(1L, 1L, null, 10L, 0L, "id", "int32", true, null),
+                    collidingCol)
+            val catalog = Proxy.newProxyInstance(
+                    DucklakeCatalog::class.java.classLoader,
+                    arrayOf(DucklakeCatalog::class.java, DucklakeInlineRegistrationSource::class.java)) { _, method, args ->
+                val result: Any? = when (method.name) {
+                    "readSession" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        (args[0] as Supplier<Any?>).get()
+                    }
+                    "isEncrypted" -> false
+                    "getCurrentSnapshotId" -> 1L
+                    "getSchema" -> schema
+                    "getTable" -> table
+                    "getAllColumnsWithParentage" -> columns
+                    else -> throw AssertionError("Physical/virtual collision must fail before catalog.${method.name}")
+                }
+                result
+            } as DucklakeCatalog
+            val failFs = object : DucklakeFileSystemFactory {
+                override fun create(identity: ConnectorIdentity): TrinoFileSystem =
+                    throw AssertionError("Physical/virtual collision must not touch filesystem")
+            }
+
+            // Policy matches hidden BIGINT $row_id (or hidden $path) — a naive dedup by name would let
+            // the non-hidden VARCHAR $ROW_ID replace the hidden descriptor and miss this mask entirely.
+            val maskLookupCalls = AtomicInteger(0)
+            val hiddenTypeSpecificMaskPolicy = object : AllowAllAccessControl() {
+                override fun getColumnMasks(
+                        context: ConnectorSecurityContext?,
+                        tableName: SchemaTableName,
+                        columns: List<ColumnSchema>,
+                ): Map<ColumnSchema, ViewExpression> {
+                    maskLookupCalls.incrementAndGet()
+                    return columns
+                            .filter { it.name == expectedVirtualName && it.isHidden &&
+                                    (expectedVirtualName != VirtualKind.ROW_ID.columnName || it.type == BIGINT) }
+                            .associateWith { ViewExpression.builder().expression("NULL").build() }
+                }
+            }
+
+            val config = DucklakeConfig().setDataPath("memory:///warehouse")
+            val typeConverter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
+            val pathResolver = DucklakePathResolver(catalog, config)
+            val splitManager = DucklakeSplitManager(catalog, config, pathResolver, NoopSplitAffinityProvider())
+            val pageSourceFactory = DucklakePageSourceProviderFactory(
+                    failFs, FileFormatDataSourceStats(), ParquetReaderConfig(), catalog, config, typeConverter)
+
+            val addProc = DucklakeAddFilesProcedure(
+                    catalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig())
+            val rewriteProc = DucklakeRewriteDataFilesProcedure(
+                    catalog, failFs, typeConverter, pathResolver, splitManager, pageSourceFactory, NodeVersion.UNKNOWN)
+            val flushProc = DucklakeFlushInlinedDataProcedure(
+                    catalog, failFs, typeConverter, pathResolver, ParquetReaderConfig(),
+                    FileFormatDataSourceStats(), NodeVersion.UNKNOWN, config)
+
+            assertTrinoExceptionThrownBy {
+                addProc.addFiles(SESSION, hiddenTypeSpecificMaskPolicy, "main", "t_virt_collide",
+                        listOf("/nonexistent.parquet"), false, false, false, "parquet")
+            }
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("collides with exposed virtual column '$expectedVirtualName'")
+
+            assertTrinoExceptionThrownBy {
+                rewriteProc.rewriteDataFiles(SESSION, hiddenTypeSpecificMaskPolicy, "main", "t_virt_collide",
+                        "100MB", "512MB", false, 0L)
+            }
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("collides with exposed virtual column '$expectedVirtualName'")
+
+            assertTrinoExceptionThrownBy {
+                flushProc.flushInlinedData(SESSION, hiddenTypeSpecificMaskPolicy, "main", "t_virt_collide")
+            }
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("collides with exposed virtual column '$expectedVirtualName'")
+
+            assertThat(maskLookupCalls.get())
+                    .`as`("collision with %s must fail before getColumnMasks lookup", expectedVirtualName)
+                    .isZero()
         }
     }
 }

@@ -40,6 +40,7 @@ import io.trino.spi.security.AccessDeniedException
 import io.trino.spi.security.ConnectorIdentity
 import io.trino.spi.security.Identity
 import io.trino.spi.security.ViewExpression
+import io.trino.spi.type.BigintType.BIGINT
 import io.trino.testing.QueryRunner
 import io.trino.testing.TestingSession.testSessionBuilder
 import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
@@ -784,6 +785,159 @@ class TestDucklakeProcedureRowFilterAndColumnMaskAccessControl : AbstractDucklak
         finally {
             tryDropAsAdmin("test_schema.$firstPeer")
             tryDropAsAdmin("test_schema.$deniedMid")
+            tryDropAsAdmin("test_schema.$lastPeer")
+        }
+    }
+
+    @Test
+    fun physicalRowIdColumnCollisionFailsClosedExplicitlyAndSkipsInBulkContinuingLaterPeers() {
+        val admin = sessionFor("admin")
+        val firstPeer = "a_virt_peer_first"
+        val collideMid = "b_virt_collide_mid"
+        val lastPeer = "c_virt_peer_last"
+        try {
+            computeActual(admin, "CREATE TABLE test_schema.$firstPeer (id INTEGER, label VARCHAR)")
+            computeActual(admin, "CREATE TABLE test_schema.$lastPeer (id INTEGER, label VARCHAR)")
+
+            // Create physical "$ROW_ID" VARCHAR (non-hidden, different type from virtual hidden BIGINT $row_id)
+            // directly in DuckDB so the catalog stores the colliding physical column.
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { st ->
+                    st.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 1000)")
+                    st.execute("CREATE TABLE ducklake_db.test_schema.$collideMid (id INTEGER, \"\$ROW_ID\" VARCHAR)")
+                    st.execute("INSERT INTO ducklake_db.test_schema.$collideMid VALUES (10, 'x1'), (20, 'x2'), (30, 'x3')")
+                }
+            }
+            writeInlinedRows(firstPeer, "(1, 'f1'), (2, 'f2')")
+            writeInlinedRows(lastPeer, "(100, 'l1'), (200, 'l2')")
+
+            val isolated = getIsolatedCatalog()
+            val config = DucklakeConfig()
+                    .setCatalogDatabaseUrl(isolated.jdbcUrl)
+                    .setCatalogDatabaseUser(isolated.user)
+                    .setCatalogDatabasePassword(isolated.password)
+                    .setDataPath(isolated.dataDir.toAbsolutePath().toString())
+                    .setReadMaxRows(2)
+
+            val tracedSql = Collections.synchronizedList(mutableListOf<String>())
+            val registryCalls = ConcurrentHashMap<Long, AtomicInteger>()
+            val countCalls = ConcurrentHashMap<Long, AtomicInteger>()
+            val changeCalls = ConcurrentHashMap<Long, AtomicInteger>()
+            val deleteCalls = ConcurrentHashMap<Long, AtomicInteger>()
+
+            JdbcDucklakeCatalog(config.toCatalogConfig()).use { rawCatalog ->
+                attachJooqStatementTracer(rawCatalog, tracedSql)
+                val snap = rawCatalog.currentSnapshotId
+                val collideMidId = rawCatalog.getTable("test_schema", collideMid, snap)!!.tableId
+
+                val spyCatalog = object : DucklakeCatalog by rawCatalog, DucklakeInlineRegistrationSource {
+                    override fun listTables(schemaId: Long, snapshotId: Long): List<DucklakeTable> =
+                        rawCatalog.listTables(schemaId, snapshotId).sortedBy { it.tableName }
+
+                    override fun listInlinedDataTableRegistrationsPage(
+                            tableId: Long,
+                            snapshotId: Long,
+                            afterSchemaVersion: Long?,
+                            limit: Int,
+                    ): List<DucklakeInlinedDataTableRegistration> {
+                        registryCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
+                        return rawCatalog.listInlinedDataTableRegistrationsPage(tableId, snapshotId, afterSchemaVersion, limit)
+                    }
+
+                    override fun countInlinedRows(tableId: Long, schemaVersion: Long, snapshotId: Long): Long {
+                        countCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
+                        return rawCatalog.countInlinedRows(tableId, schemaVersion, snapshotId)
+                    }
+
+                    override fun getInlinedChangesBetween(
+                            tableId: Long,
+                            schemaVersion: Long,
+                            startSnapshot: Long,
+                            endSnapshot: Long,
+                            columnIds: List<Long>,
+                    ): List<DucklakeInlinedChangeRow> {
+                        changeCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
+                        return rawCatalog.getInlinedChangesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
+                    }
+
+                    override fun getInlinedFileDeletesBetween(
+                            tableId: Long,
+                            startSnapshot: Long,
+                            endSnapshot: Long,
+                    ): List<DucklakeInlinedFileDelete> {
+                        deleteCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
+                        return rawCatalog.getInlinedFileDeletesBetween(tableId, startSnapshot, endSnapshot)
+                    }
+                }
+
+                val scopedTables = setOf(firstPeer, collideMid, lastPeer)
+                val maskCallsOnCollide = AtomicInteger(0)
+                val hiddenRowIdMaskPolicy = object : AllowAllAccessControl() {
+                    override fun filterTables(
+                            context: ConnectorSecurityContext?,
+                            tableNames: Set<SchemaTableName>,
+                    ): Set<SchemaTableName> = tableNames.filterTo(mutableSetOf()) { it.tableName in scopedTables }
+
+                    override fun getColumnMasks(
+                            context: ConnectorSecurityContext?,
+                            tableName: SchemaTableName,
+                            columns: List<ColumnSchema>,
+                    ): Map<ColumnSchema, ViewExpression> {
+                        if (tableName.tableName == collideMid) {
+                            maskCallsOnCollide.incrementAndGet()
+                            return columns
+                                    .filter { it.name == VirtualKind.ROW_ID.columnName && it.isHidden && it.type == BIGINT }
+                                    .associateWith { ViewExpression.builder().expression("CAST(0 AS BIGINT)").build() }
+                        }
+                        return emptyMap()
+                    }
+                }
+
+                val noStorage = object : DucklakeFileSystemFactory {
+                    override fun create(identity: ConnectorIdentity): TrinoFileSystem =
+                        throw AssertionError("colliding explicit flush must not touch storage")
+                }
+                val explicitProc = DucklakeFlushInlinedDataProcedure(
+                        spyCatalog, noStorage, DucklakeTypeConverter(TESTING_TYPE_MANAGER),
+                        DucklakePathResolver(spyCatalog, config), ParquetReaderConfig(),
+                        FileFormatDataSourceStats(), NodeVersion("test"), config)
+
+                // Explicit flush on collideMid fails closed with NOT_SUPPORTED before mask/registry/physical probes.
+                tracedSql.clear()
+                assertTrinoExceptionThrownBy {
+                    explicitProc.flushInlinedData(SESSION, hiddenRowIdMaskPolicy, "test_schema", collideMid)
+                }
+                        .hasErrorCode(NOT_SUPPORTED)
+                        .hasMessageContaining("collides with exposed virtual column '\$row_id'")
+                assertThat(maskCallsOnCollide.get()).isZero()
+                assertThat(registryCalls[collideMidId]?.get() ?: 0).isZero()
+                assertThat(tracedSql.filter { it.contains("ducklake_inlined_data_", ignoreCase = true) }).isEmpty()
+
+                // Bulk schema flush skips collideMid (zero mask/registry/count/physical probes) and flushes BOTH
+                // earlier firstPeer AND later lastPeer.
+                tracedSql.clear()
+                val bulkProc = DucklakeFlushInlinedDataProcedure(
+                        spyCatalog, localFsFactory(isolated), DucklakeTypeConverter(TESTING_TYPE_MANAGER),
+                        DucklakePathResolver(spyCatalog, config), ParquetReaderConfig(),
+                        FileFormatDataSourceStats(), NodeVersion("test"), config)
+                bulkProc.flushInlinedData(SESSION, hiddenRowIdMaskPolicy, "test_schema", null)
+
+                assertThat(maskCallsOnCollide.get()).isZero()
+                assertThat(registryCalls[collideMidId]?.get() ?: 0).isZero()
+                assertThat(countCalls[collideMidId]?.get() ?: 0).isZero()
+                assertThat(changeCalls[collideMidId]?.get() ?: 0).isZero()
+                assertThat(deleteCalls[collideMidId]?.get() ?: 0).isZero()
+                assertThat(tracedSql.filter { it.contains("ducklake_inlined_data_${collideMidId}_", ignoreCase = true) })
+                        .isEmpty()
+            }
+
+            assertRowsWrittenToParquet(firstPeer)
+            assertRowsStayedInlined(collideMid, 3L)
+            assertRowsWrittenToParquet(lastPeer)
+        }
+        finally {
+            tryDropAsAdmin("test_schema.$firstPeer")
+            tryDropAsAdmin("test_schema.$collideMid")
             tryDropAsAdmin("test_schema.$lastPeer")
         }
     }

@@ -36,7 +36,7 @@ import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkNoRowFilter
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableRewrite
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableUpdateColumns
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.columnSchemasForMaskCheck
-import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.findNormalizedColumnNameCollision
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.findNormalizedColumnNameCollisionMessage
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.hasNoColumnMasks
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.hasNoRowFilters
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.matchesAuthorizedSchemaIdentity
@@ -394,7 +394,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             requireDistinctNormalizedColumnNames(topLevelColumns, targetRef)
             return true
         }
-        return findNormalizedColumnNameCollision(topLevelColumns) == null
+        return findNormalizedColumnNameCollisionMessage(topLevelColumns, targetRef) == null
     }
 
     private fun authorizeColumnUpdate(

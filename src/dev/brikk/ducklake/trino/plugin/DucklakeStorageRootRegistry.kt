@@ -21,7 +21,6 @@ import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import io.trino.spi.security.ConnectorIdentity
 import java.io.IOException
-import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Locale
@@ -66,11 +65,12 @@ class DucklakeStorageRootRegistry {
             selfRegistrationId: UUID,
             selfCatalogRootRaw: String?,
             selfScanRootRaw: String?,
-            selfContext: StorageRootContext,
+            selfContext: () -> StorageRootContext,
             budget: Budget = Budget(DucklakeCleanupLimits.MAX_BATCH_SIZE, 1000, 1_000_000) {},
     ) = withStableRegistrations {
-        val selfCatalogRoot = canonicalizeRoot(selfCatalogRootRaw, selfContext, "catalog '$selfCatalogName' data_path")
-        val selfScanRoot = canonicalizeRoot(selfScanRootRaw, selfContext, "catalog '$selfCatalogName' scan root")
+        val context by lazy(LazyThreadSafetyMode.NONE, selfContext)
+        val selfCatalogRoot = canonicalizeRoot(selfCatalogRootRaw, "catalog '$selfCatalogName' data_path") { context }
+        val selfScanRoot = canonicalizeRoot(selfScanRootRaw, "catalog '$selfCatalogName' scan root") { context }
         if (!selfScanRoot.isEqualOrUnder(selfCatalogRoot)) {
             failIsolation(
                     "scan root '$selfScanRootRaw' is outside catalog '$selfCatalogName' dedicated storage root " +
@@ -84,7 +84,7 @@ class DucklakeStorageRootRegistry {
             budget.consumeItem()
             visitSiblingRoots(sibling, budget) { siblingRoot ->
                 // The scan root is already proven to be under the catalog root.
-                if (selfCatalogRoot.mayOverlap(siblingRoot)) {
+                if (selfCatalogRoot.overlaps(siblingRoot)) {
                     failIsolation(
                             "catalog '$selfCatalogName' storage root potentially overlaps DuckLake catalog " +
                                     "'${sibling.catalogName}' on this Trino server; refusing remove_orphan_files")
@@ -100,10 +100,10 @@ class DucklakeStorageRootRegistry {
     ) {
         @Suppress("TooGenericExceptionCaught") // Any sibling catalog lookup failure must fail closed.
         try {
-            val context = sibling.contextSupplier()
+            val context by lazy(LazyThreadSafetyMode.NONE, sibling.contextSupplier)
             sibling.visitRoots(budget) { raw ->
                 budget.chargePath(raw)
-                checkRoot(canonicalizeRoot(raw, context, "sibling catalog '${sibling.catalogName}' location"))
+                checkRoot(canonicalizeRoot(raw, "sibling catalog '${sibling.catalogName}' location") { context })
             }
         }
         catch (e: TrinoException) {
@@ -118,11 +118,8 @@ class DucklakeStorageRootRegistry {
     }
 
     internal data class CanonicalRoot(val namespace: String, val path: String) {
-        fun mayOverlap(other: CanonicalRoot): Boolean {
-            // HDFS authorities identify endpoints, not clusters. Different hosts or ports can
-            // reach the same namespace, so only disjoint paths can prove isolation.
-            val bothHdfs = namespace.startsWith("hdfs:") && other.namespace.startsWith("hdfs:")
-            if (namespace != other.namespace && !bothHdfs) {
+        fun overlaps(other: CanonicalRoot): Boolean {
+            if (namespace != other.namespace) {
                 return false
             }
             if (path.isEmpty() || other.path.isEmpty()) {
@@ -194,10 +191,10 @@ class DucklakeStorageRootRegistry {
     )
 
     companion object {
-        internal fun canonicalizeRoot(
+        private fun canonicalizeRoot(
                 rawRoot: String?,
-                context: StorageRootContext,
                 label: String,
+                context: () -> StorageRootContext,
         ): CanonicalRoot {
             if (rawRoot.isNullOrBlank() || rawRoot.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
                 failIsolation("cannot resolve a bounded storage root for $label")
@@ -214,12 +211,12 @@ class DucklakeStorageRootRegistry {
             val scheme = location.scheme().orElse("").lowercase(Locale.ENGLISH)
             return when (scheme) {
                 "s3", "s3a", "s3n" -> canonicalizeS3(location, label)
-                "local" -> canonicalizeNativeLocal(location, context, label)
-                "file" -> canonicalizeFile(location, context, label)
-                "" -> canonicalizeBarePath(rawRoot, context, label)
+                "local" -> canonicalizeNativeLocal(location, context(), label)
+                "file" -> canonicalizeFile(location, context(), label)
+                "" -> canonicalizeBarePath(rawRoot, context(), label)
                 "gs" -> canonicalizeGcs(location, label)
                 "abfs", "abfss", "wasb", "wasbs" -> canonicalizeAzure(location, label)
-                "hdfs" -> canonicalizeHdfs(location, context, label)
+                "hdfs" -> unsupportedHdfsRoot(label)
                 "memory" -> canonicalizeMemory(location, label)
                 else -> failIsolation("unsupported storage root scheme '$scheme' for $label")
             }
@@ -301,32 +298,9 @@ class DucklakeStorageRootRegistry {
             return CanonicalRoot("azure:$container@$account", cleanPath)
         }
 
-        private fun canonicalizeHdfs(
-                location: Location,
-                context: StorageRootContext,
-                label: String,
-        ): CanonicalRoot {
-            if (!context.fileSystemConfig.isHadoopEnabled || context.hasHadoopConfigResources) {
-                failIsolation("cannot verify the effective HDFS authority for $label")
-            }
-            val uri = try {
-                URI.create(location.toString())
-            }
-            catch (e: IllegalArgumentException) {
-                failIsolation("invalid HDFS storage root URI for $label", e)
-            }
-            if (uri.rawQuery != null || uri.rawFragment != null || uri.userInfo != null) {
-                failIsolation("HDFS storage root cannot contain a query, fragment, or user info for $label")
-            }
-            val host = uri.host?.lowercase(Locale.ENGLISH)?.removeSuffix(".")
-            // Hadoop HdfsClientConfigKeys.DFS_NAMENODE_RPC_PORT_DEFAULT.
-            val port = if (uri.port == -1) 8020 else uri.port
-            if (host.isNullOrEmpty() || port !in 1..65535 || uri.rawAuthority.endsWith(':')) {
-                failIsolation("HDFS storage root requires a valid explicit authority for $label")
-            }
-            val cleanPath = cleanCanonicalRelativePath(location.path(), allowLeadingSlash = false, label = label)
-            return CanonicalRoot("hdfs:$host:$port", cleanPath)
-        }
+        internal fun unsupportedHdfsRoot(label: String): Nothing =
+            failIsolation(
+                    "HDFS storage roots are unsupported for $label because namespace and inode identity cannot be verified")
 
         private fun canonicalizeMemory(location: Location, label: String): CanonicalRoot {
             if (location.userInfo().isPresent || location.host().isPresent || location.port().isPresent) {
@@ -462,6 +436,7 @@ class DucklakeCatalogStorageRootHandle internal constructor(
         private val fileSystemFactory: DucklakeFileSystemFactory,
         private val localRootOverride: Path? = null,
 ) {
+    private val configuredDataPath = config.getDataPath()
     private val registrationId = UUID.randomUUID()
     private val entry = DucklakeStorageRootRegistry.RegisteredCatalogRoot(
             nodeId = nodeId,
@@ -482,13 +457,16 @@ class DucklakeCatalogStorageRootHandle internal constructor(
             identity: ConnectorIdentity,
             budget: Budget,
     ) {
+        if (configuredDataPath?.startsWith("hdfs:", ignoreCase = true) == true) {
+            DucklakeStorageRootRegistry.unsupportedHdfsRoot("catalog '$catalogName' configured data_path")
+        }
         registry.validateIsolation(
                 nodeId = nodeId,
                 selfCatalogName = catalogName,
                 selfRegistrationId = registrationId,
                 selfCatalogRootRaw = catalogRootRaw,
                 selfScanRootRaw = scanRootRaw,
-                selfContext = resolveContext(identity),
+                selfContext = { resolveContext(identity) },
                 budget = budget)
     }
 

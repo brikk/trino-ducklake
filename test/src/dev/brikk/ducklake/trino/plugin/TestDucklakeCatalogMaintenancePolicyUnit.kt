@@ -57,8 +57,7 @@ import java.util.function.Supplier
  * - EXECUTE-not-admin denial makes zero catalog or filesystem calls (default empty and non-empty allowlists).
  * - Admin-not-EXECUTE denial makes zero catalog or filesystem calls.
  * - Default-disabled `remove_orphan_files` fails closed with zero catalog or filesystem calls.
- * - Canonical storage-root normalization and overlap checks across local/file/bare/symlink/S3/Azure/HDFS,
- *   including unverified/unreadable sibling catalogs and custom scan roots outside catalog data_path.
+ * - Canonical storage-root normalization, sibling isolation, HDFS root refusal, and scan containment.
  */
 class TestDucklakeCatalogMaintenancePolicyUnit {
     @TempDir
@@ -246,11 +245,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 Pair("s3://my-bucket/" to s3Ctx, "s3://my-bucket/lake" to s3Ctx),
                 Pair("s3://my-bucket/lake" to s3Ctx, "s3://my-bucket/" to s3Ctx),
                 Pair("abfs://cont@acct.dfs.core.windows.net/lake" to hadoopCtx,
-                        "wasbs://CONT@acct.blob.core.windows.net/lake/sub/" to hadoopCtx),
-                Pair("hdfs://namenode/lake" to hadoopCtx, "hdfs://NAMENODE:8020/lake/sub" to hadoopCtx),
-                Pair("hdfs://namenode/lake" to hadoopCtx, "hdfs://namenode.example.com:8020/lake/" to hadoopCtx),
-                Pair("hdfs://namenode.example.com:8020/lake/sub" to hadoopCtx, "hdfs://namenode/lake" to hadoopCtx),
-                Pair("hdfs://namenode/lake" to hadoopCtx, "hdfs://other-namenode:9000/lake" to hadoopCtx))
+                        "wasbs://CONT@acct.blob.core.windows.net/lake/sub/" to hadoopCtx))
 
         for ((selfSpec, siblingSpec) in overlappingPairs) {
             val registry = DucklakeStorageRootRegistry()
@@ -269,7 +264,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                         selfRegistrationId = UUID.randomUUID(),
                         selfCatalogRootRaw = selfSpec.first,
                         selfScanRootRaw = selfSpec.first,
-                        selfContext = selfSpec.second)
+                        selfContext = { selfSpec.second })
             }.hasErrorCode(NOT_SUPPORTED)
                     .hasMessageContaining("overlaps DuckLake catalog 'cat_b'")
 
@@ -282,7 +277,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                         selfRegistrationId = UUID.randomUUID(),
                         selfCatalogRootRaw = selfSpec.first,
                         selfScanRootRaw = selfSpec.first,
-                        selfContext = selfSpec.second)
+                        selfContext = { selfSpec.second })
             }.doesNotThrowAnyException()
         }
 
@@ -292,8 +287,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 Pair("local:///lake" to localAtBaseCtx, "local:///lake2" to localAtBaseCtx),
                 Pair("s3://my-bucket/lake" to s3Ctx, "s3://my-bucket/lake2" to s3Ctx),
                 Pair("s3://bucket-a/lake" to s3Ctx, "s3://bucket-b/lake" to s3Ctx),
-                Pair("s3://my-bucket/lake" to s3Ctx, lakeDir.toString() to hadoopCtx),
-                Pair("hdfs://namenode/lake/" to hadoopCtx, "hdfs://namenode.example.com:8020/lake2" to hadoopCtx))
+                Pair("s3://my-bucket/lake" to s3Ctx, lakeDir.toString() to hadoopCtx))
 
         for ((selfSpec, siblingSpec) in disjointPairs) {
             val registry = DucklakeStorageRootRegistry()
@@ -310,7 +304,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                         selfRegistrationId = UUID.randomUUID(),
                         selfCatalogRootRaw = selfSpec.first,
                         selfScanRootRaw = selfSpec.first,
-                        selfContext = selfSpec.second)
+                        selfContext = { selfSpec.second })
             }.doesNotThrowAnyException()
         }
 
@@ -329,7 +323,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                     selfRegistrationId = UUID.randomUUID(),
                     selfCatalogRootRaw = lakeDir.toString(),
                     selfScanRootRaw = lakeDir.toString(),
-                    selfContext = hadoopCtx)
+                    selfContext = { hadoopCtx })
         }.doesNotThrowAnyException()
 
         // Fail-closed cases when root isolation cannot be established.
@@ -358,7 +352,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                         selfRegistrationId = UUID.randomUUID(),
                         selfCatalogRootRaw = badRoot,
                         selfScanRootRaw = badRoot,
-                        selfContext = badCtx)
+                        selfContext = { badCtx })
             }.hasErrorCode(NOT_SUPPORTED)
                     .hasMessageContaining("cannot establish dedicated non-overlapping storage-root isolation")
         }
@@ -371,7 +365,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                     selfRegistrationId = UUID.randomUUID(),
                     selfCatalogRootRaw = lakeDir.toString(),
                     selfScanRootRaw = siblingPrefixDir.toString(),
-                    selfContext = hadoopCtx)
+                    selfContext = { hadoopCtx })
         }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("outside catalog 'cat_a' dedicated storage root")
 
         // Unreadable sibling catalog metadata root fails closed.
@@ -389,26 +383,80 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                     selfRegistrationId = UUID.randomUUID(),
                     selfCatalogRootRaw = lakeDir.toString(),
                     selfScanRootRaw = lakeDir.toString(),
-                    selfContext = hadoopCtx)
+                    selfContext = { hadoopCtx })
         }.hasErrorCode(NOT_SUPPORTED)
                 .hasMessageContaining("cannot verify storage root of sibling DuckLake catalog 'broken_sibling'")
     }
 
     @Test
-    fun hdfsDefaultPortProvesScanContainmentButDifferentHostDoesNot() {
+    fun hdfsCatalogAndSiblingRootsRefuseSweepBeforeAnyFilesystemWork() {
+        val roots = listOf(
+                "hdfs://namenode/warehouse",
+                "hdfs://namenode.example.com:8020/warehouse/",
+                "hdfs://namenode/.reserved",
+                "hdfs://namenode/.reserved/raw/warehouse",
+                "hdfs://namenode/.reserved/.inodes/16386")
+        val fsCalls = AtomicInteger()
+        val caller = sessionFor("maint_user")
+        for (root in roots) {
+            val siblingRegistry = DucklakeStorageRootRegistry()
+            siblingRegistry.register(registration(root).copy(
+                    contextSupplier = { throw AssertionError("An HDFS root must not need filesystem context") }))
+            val cases = listOf(
+                    sweepProcedure(DucklakeStorageRootRegistry(), catalogRoot = root,
+                            onCreate = { fsCalls.incrementAndGet() }, onDelete = {}) to "catalog 'self_cat' data_path",
+                    sweepProcedure(DucklakeStorageRootRegistry(), configuredRoot = root,
+                            onCreate = { fsCalls.incrementAndGet() }, onDelete = {}) to "configured data_path",
+                    sweepProcedure(siblingRegistry,
+                            onCreate = { fsCalls.incrementAndGet() }, onDelete = {}) to "sibling catalog 'sibling_cat'")
+            for ((procedure, label) in cases) {
+                for (dryRun in listOf(false, true)) {
+                    assertTrinoExceptionThrownBy {
+                        procedure.removeOrphanFiles(caller, AllowAllAccessControl(), null, null, "7d", dryRun)
+                    }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("HDFS storage roots are unsupported", label)
+                }
+            }
+        }
+        assertThat(fsCalls.get()).isZero()
+    }
+
+    @Test
+    fun hdfsScanRootAndConfiguredSiblingRootAreRefused() {
         val registry = DucklakeStorageRootRegistry()
-        val context = StorageRootContext(FileSystemConfig().setHadoopEnabled(true))
-        val registrationId = UUID.randomUUID()
-        assertThatCode {
-            registry.validateIsolation(
-                    "node-1", "cat_a", registrationId,
-                    "hdfs://namenode/lake", "hdfs://NAMENODE:8020/lake/table/", context)
-        }.doesNotThrowAnyException()
+        val fsCalls = AtomicInteger()
+        val fsConfig = FileSystemConfig().setHadoopEnabled(true)
+        val root = "hdfs://namenode/.reserved/raw/warehouse"
         assertTrinoExceptionThrownBy {
             registry.validateIsolation(
-                    "node-1", "cat_a", registrationId,
-                    "hdfs://namenode/lake", "hdfs://namenode.example.com:8020/lake/table/", context)
-        }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("outside catalog 'cat_a' dedicated storage root")
+                    "node-1", "self_cat", UUID.randomUUID(), "memory:///warehouse", root,
+                    { throw AssertionError("An HDFS scan root must not need filesystem context") })
+        }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("HDFS storage roots are unsupported", "scan root")
+
+        val sibling = DucklakeCatalogStorageRootHandle(
+                registry, "node-1", "configured_sibling", DucklakeConfig().setDataPath(root),
+                emptyMap(), fsConfig, failOnAnyFsCall(fsCalls))
+        sibling.register()
+        try {
+            val procedure = sweepProcedure(registry, onCreate = { fsCalls.incrementAndGet() }, onDelete = {})
+            assertTrinoExceptionThrownBy {
+                procedure.removeOrphanFiles(sessionFor("maint_user"), AllowAllAccessControl(), null, null, "7d", false)
+            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining(
+                    "HDFS storage roots are unsupported", "sibling catalog 'configured_sibling'")
+        }
+        finally {
+            sibling.unregister()
+        }
+        assertThat(fsCalls.get()).isZero()
+    }
+
+    @Test
+    fun isolatedNonHdfsRootStillDeletesOrphansWithDisjointSibling() {
+        val registry = DucklakeStorageRootRegistry()
+        registry.register(registration("memory:///other_warehouse"))
+        val deletes = AtomicInteger()
+        val procedure = sweepProcedure(registry, onDelete = { deletes.incrementAndGet() })
+        procedure.removeOrphanFiles(sessionFor("maint_user"), AllowAllAccessControl(), null, null, "7d", false)
+        assertThat(deletes.get()).isEqualTo(1)
     }
 
     @Test
@@ -500,19 +548,19 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
         assertTrinoExceptionThrownBy {
             registry.validateIsolation(
                     "node-1", "self_cat", replacement.registrationId,
-                    "memory:///warehouse", "memory:///warehouse", StorageRootContext(FileSystemConfig()))
+                    "memory:///warehouse", "memory:///warehouse", { StorageRootContext(FileSystemConfig()) })
         }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("overlaps DuckLake catalog 'self_cat'")
 
         registry.unregister(olderInstance)
         assertThatCode {
             registry.validateIsolation(
                     "node-1", "self_cat", replacement.registrationId,
-                    "memory:///warehouse", "memory:///warehouse", StorageRootContext(FileSystemConfig()))
+                    "memory:///warehouse", "memory:///warehouse", { StorageRootContext(FileSystemConfig()) })
         }.doesNotThrowAnyException()
         assertTrinoExceptionThrownBy {
             registry.validateIsolation(
                     "node-1", "other_cat", UUID.randomUUID(),
-                    "memory:///another", "memory:///another", StorageRootContext(FileSystemConfig()))
+                    "memory:///another", "memory:///another", { StorageRootContext(FileSystemConfig()) })
         }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("overlaps DuckLake catalog 'self_cat'")
     }
 
@@ -571,6 +619,9 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
 
     private fun sweepProcedure(
             registry: DucklakeStorageRootRegistry,
+            catalogRoot: String = "memory:///warehouse",
+            configuredRoot: String? = null,
+            onCreate: () -> Unit = {},
             onList: () -> Unit = {},
             onDelete: () -> Unit,
     ): DucklakeRemoveOrphanFilesProcedure {
@@ -581,7 +632,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 "readSession" -> (args[0] as Supplier<*>).get()
                 "isEncrypted" -> false
                 "getCurrentSnapshotId" -> 1L
-                "getCleanupDataPath" -> "memory:///warehouse"
+                "getCleanupDataPath" -> catalogRoot
                 "listRetainedFileReferencePage", "listScheduledFileReferencePage" -> emptyList<Any>()
                 else -> throw AssertionError("Unexpected catalog.${method.name}")
             }
@@ -607,12 +658,16 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
             }
         } as TrinoFileSystem
         val fsFactory = object : DucklakeFileSystemFactory {
-            override fun create(identity: ConnectorIdentity) = fileSystem
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem {
+                onCreate()
+                return fileSystem
+            }
         }
         val config = DucklakeConfig()
+                .setDataPath(configuredRoot)
                 .setMaintenanceAdminUsers("maint_user")
                 .setRemoveOrphanFilesStorageRootOwnership("dedicated")
-        val fsConfig = FileSystemConfig()
+        val fsConfig = FileSystemConfig().setHadoopEnabled(true)
         val handle = DucklakeCatalogStorageRootHandle(registry, "node-1", "self_cat", config, emptyMap(), fsConfig, fsFactory)
         return DucklakeRemoveOrphanFilesProcedure(catalog, fsFactory, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle)
     }

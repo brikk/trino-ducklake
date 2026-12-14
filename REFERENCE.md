@@ -298,9 +298,9 @@ outcomes rather than returning structured result tables.
   DuckLake connector instance on the same Trino server. It rejects a scan root outside the
   catalog's dedicated root and fails closed if bounded verification cannot prove isolation.
   Sibling metadata checks support direct PostgreSQL, MySQL, and file-backed DuckDB catalogs.
-  HDFS authorities with custom Hadoop resources are unverifiable for this purpose.
-  Sibling HDFS roots must have disjoint normalized paths even when their hosts or ports differ,
-  because different authorities can reach the same namespace.
+  `remove_orphan_files` refuses any HDFS location found during isolation checks, including
+  configured warehouse roots and sibling locations. Supporting HDFS requires an API that
+  verifies namespace and inode identity across endpoint aliases and reserved paths.
   Because Trino's connector SPI cannot inspect
   non-DuckLake catalogs or external engines (DuckDB, Spark, other Trino clusters), operators
   must still guarantee externally that no other writer shares the storage root before enabling

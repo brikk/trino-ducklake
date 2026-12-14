@@ -19,6 +19,7 @@ import io.trino.filesystem.TrinoOutputFile
 import io.trino.filesystem.memory.MemoryFileSystem
 import org.assertj.core.api.Assertions.assertThat
 import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class FailureTrackingFileSystem(private val delegate: TrinoFileSystem = MemoryFileSystem()) : TrinoFileSystem by delegate {
     var readFailure: Throwable? = null
@@ -35,6 +36,10 @@ internal class FailureTrackingFileSystem(private val delegate: TrinoFileSystem =
     val closedOutputs = mutableListOf<Location>()
     val abortedOutputs = mutableListOf<Location>()
     val deleted = mutableListOf<Location>()
+    var currentOpenOutputs: Int = 0
+        private set
+    var peakOpenOutputs: Int = 0
+        private set
 
     override fun newInputFile(location: Location): TrinoInputFile {
         val input = delegate.newInputFile(location)
@@ -78,15 +83,23 @@ internal class FailureTrackingFileSystem(private val delegate: TrinoFileSystem =
 
     override fun newOutputFile(location: Location): TrinoOutputFile {
         val output = delegate.newOutputFile(location)
+        val released = AtomicBoolean(false)
         return trackingOutputFile(
             output,
             beforeCreate = { outputCreateFailureFor?.invoke(location)?.let { throw it } },
             onAbort = {
+                if (released.compareAndSet(false, true)) {
+                    currentOpenOutputs--
+                }
                 abortedOutputs.add(location)
                 (outputCloseFailureFor?.invoke(location) ?: outputCloseFailure)?.let { throw it }
             },
         ) { stream ->
             openedOutputs.add(location)
+            currentOpenOutputs++
+            if (currentOpenOutputs > peakOpenOutputs) {
+                peakOpenOutputs = currentOpenOutputs
+            }
             object : OutputStream() {
                 override fun write(value: Int) {
                     (writeFailureFor?.invoke(location) ?: writeFailure)?.let { throw it }
@@ -98,6 +111,9 @@ internal class FailureTrackingFileSystem(private val delegate: TrinoFileSystem =
                 }
                 override fun flush() = stream.flush()
                 override fun close() {
+                    if (released.compareAndSet(false, true)) {
+                        currentOpenOutputs--
+                    }
                     closedOutputs.add(location)
                     stream.close()
                     (outputCloseFailureFor?.invoke(location) ?: outputCloseFailure)?.let { throw it }

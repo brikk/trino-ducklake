@@ -28,15 +28,16 @@ import io.trino.spi.type.Type
  * Uses Trino's [PageIndexerFactory] for efficient partition-to-index mapping.
  */
 open class DucklakePagePartitioner(
-        pageIndexerFactory: PageIndexerFactory,
+        private val pageIndexerFactory: PageIndexerFactory,
         private val partitionSpec: DucklakePartitionSpec,
         allColumns: List<DucklakeColumnHandle>,
         private val encoding: DucklakeTemporalPartitionEncoding,
         catalogColumnTypesById: Map<Long, String> = emptyMap()) {
     private val allColumns: List<DucklakeColumnHandle> = allColumns.toList()
-    private val pageIndexer: PageIndexer
     private val partitionColumnMappings: List<PartitionColumnMapping>
     private val partitionKeyNames: Map<Int, String>
+    private val partitionTypes: List<Type>
+    private var lastMaxIndex: Int = -1
 
     init {
         val mappings: MutableList<PartitionColumnMapping> = mutableListOf()
@@ -89,22 +90,28 @@ open class DucklakePagePartitioner(
             names[mapping.field.partitionKeyIndex] = name
         }
         this.partitionKeyNames = names
-
-        val partitionTypes: List<Type> = partitionColumnMappings.map { it.indexerType }
-        this.pageIndexer = pageIndexerFactory.createPageIndexer(partitionTypes)
+        this.partitionTypes = partitionColumnMappings.map { it.indexerType }
     }
 
     /**
-     * Partition a page into writer indexes. Returns an array where element[i] is the writer index
-     * for row position i.
+     * Partition a single page into page-local group indexes. A fresh [PageIndexer] is used per
+     * page so internal hash-table memory stays bounded by the distinct partitions in the current
+     * page rather than growing with historical partition count across the sink's lifetime.
      */
     open fun partitionPage(page: Page): IntArray {
+        if (page.positionCount == 0) {
+            lastMaxIndex = -1
+            return IntArray(0)
+        }
         val partitionPage = buildPartitionPage(page)
-        return pageIndexer.indexPage(partitionPage)
+        val pageIndexer = pageIndexerFactory.createPageIndexer(partitionTypes)
+        val indexes = pageIndexer.indexPage(partitionPage)
+        lastMaxIndex = pageIndexer.maxIndex
+        return indexes
     }
 
     open fun getMaxIndex(): Int {
-        return pageIndexer.maxIndex
+        return lastMaxIndex
     }
 
     /**

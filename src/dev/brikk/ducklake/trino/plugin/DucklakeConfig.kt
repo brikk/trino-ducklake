@@ -53,6 +53,7 @@ class DucklakeConfig {
     private var maintenanceMinRetention: Duration = Duration.valueOf("7d")
     private var cleanupBatchSize: Int = 256
     private var cleanupMaxReferenceFiles: Long = 1_000_000L
+    private var writeMaxOpenPartitionWriters: Int = DucklakePageSink.DEFAULT_MAX_OPEN_PARTITION_WRITERS
     private var enableFinal11Reads: Boolean = false
     private var catalogFormatVersion: String? = null
     private var readMaxFiles = 10_000
@@ -366,6 +367,19 @@ class DucklakeConfig {
             "exceeding it fails before deletion or queue cancellation (1..10000000).")
     fun setCleanupMaxReferenceFiles(cleanupMaxReferenceFiles: Long): DucklakeConfig {
         this.cleanupMaxReferenceFiles = cleanupMaxReferenceFiles
+        return this
+    }
+
+    @Min(1)
+    @Max(DucklakePageSink.MAX_CONFIGURABLE_OPEN_PARTITION_WRITERS.toLong())
+    fun getWriteMaxOpenPartitionWriters(): Int = writeMaxOpenPartitionWriters
+
+    @Config("ducklake.write.max-open-partition-writers")
+    @ConfigDescription("Maximum simultaneously open partition writers per page sink (1..1024, default 64). " +
+            "When full, the least-recently-used active writer is finalized and closed before opening a new partition writer; " +
+            "later pages for that partition roll into a new data file.")
+    fun setWriteMaxOpenPartitionWriters(writeMaxOpenPartitionWriters: Int): DucklakeConfig {
+        this.writeMaxOpenPartitionWriters = writeMaxOpenPartitionWriters
         return this
     }
 

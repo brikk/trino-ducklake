@@ -127,7 +127,8 @@ class DucklakePageSinkProvider @Inject constructor(
                     trinoVersion,
                     pageIndexerFactory,
                     pageSorter,
-                    writeRowLineage)
+                    writeRowLineage,
+                    config.getWriteMaxOpenPartitionWriters())
     }
 
     private fun requireWritesAllowed(session: ConnectorSession) {

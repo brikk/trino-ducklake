@@ -282,4 +282,31 @@ class TestDucklakeConfig {
             }
         }
     }
+
+    @Test
+    fun testWriteMaxOpenPartitionWritersDefaultAndBounds() {
+        ConfigurationFactory(mapOf(
+                "ducklake.catalog.database-url" to "jdbc:postgresql://example.invalid/ducklake")).use { factory ->
+            assertThat(factory.build(DucklakeConfig::class.java).getWriteMaxOpenPartitionWriters())
+                    .isEqualTo(DucklakePageSink.DEFAULT_MAX_OPEN_PARTITION_WRITERS)
+        }
+        for (value in listOf(1, DucklakePageSink.MAX_CONFIGURABLE_OPEN_PARTITION_WRITERS)) {
+            ConfigurationFactory(mapOf(
+                    "ducklake.catalog.database-url" to "jdbc:postgresql://example.invalid/ducklake",
+                    "ducklake.write.max-open-partition-writers" to value.toString())).use { factory ->
+                assertThat(factory.build(DucklakeConfig::class.java).getWriteMaxOpenPartitionWriters())
+                        .isEqualTo(value)
+            }
+        }
+        for (value in listOf(0, -1, DucklakePageSink.MAX_CONFIGURABLE_OPEN_PARTITION_WRITERS + 1)) {
+            ConfigurationFactory(mapOf(
+                    "ducklake.catalog.database-url" to "jdbc:postgresql://example.invalid/ducklake",
+                    "ducklake.write.max-open-partition-writers" to value.toString())).use { factory ->
+                assertThatThrownBy { factory.build(DucklakeConfig::class.java) }
+                        .`as`("max open partition writers %s is invalid", value)
+                        .isInstanceOf(ConfigurationException::class.java)
+                        .hasMessageContaining("ducklake.write.max-open-partition-writers")
+            }
+        }
+    }
 }

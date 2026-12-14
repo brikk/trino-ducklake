@@ -49,7 +49,8 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   or a scan root outside the dedicated root. The
   final check and deletion take exclusive access against connector registration and `add_files`.
   `add_files` takes shared access before testing file existence and holds it through commit.
-  Native local ownership and listing keys resolve symlink aliases through real paths.
+  Native local ownership and listing checks use filesystem file keys in addition to real paths.
+  Missing references use the nearest existing parent's file key and the unresolved suffix.
   An unpublished connector remains tracked
   until shutdown. The procedure refuses unqualified paths because Trino routes them through
   Hadoop's default filesystem, which can come from classpath resources. `local:///` and `file:///`
@@ -72,8 +73,9 @@ The pinned catalog library exposes bounded schema/table location pages only for 
 format 1.1 reader. `DucklakeSiblingStorageLocations.kt` pages format 1.0 owner history in a
 consistent JDBC transaction and checks that its warehouse and head match the catalog read
 session used for retained data/delete references and scheduled-deletion paths. It refuses
-changed owner locations across history because the library resolves relative references using
-the latest owner row. SQL pages and reference pages share page, item, and path-size budgets
+changed resolved owner locations across history because the library resolves relative
+references using the latest owner row. Renames that preserve the resolved directories are allowed.
+SQL pages and reference pages share page, item, and path-size budgets
 across both isolation checks. Replace the SQL when the shared catalog publishes bounded
 owner history and version-specific path resolution for format 1.0.
 

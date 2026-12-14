@@ -14,6 +14,9 @@
 package dev.brikk.ducklake.trino.plugin
 
 import com.google.inject.Inject
+import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Existing
+import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Missing
+import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Resolved
 import io.trino.filesystem.Location
 import io.trino.filesystem.manager.FileSystemConfig
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
@@ -58,12 +61,22 @@ class DucklakeFilePathIdentity @Inject constructor(private val config: FileSyste
         return Key("opaque:$scheme://$container$host$port", relativePath)
     }
 
-    internal fun orphanKey(path: String, localRoot: Lazy<Path?>): Key {
+    internal data class OrphanKey(val path: Key, val local: Resolved? = null)
+
+    internal fun orphanKey(path: String, localRoot: Lazy<Path?>): OrphanKey {
         val key = key(path)
-        if (key.namespace != "local") return key
+        if (key.namespace != "local") return OrphanKey(key)
         val root = localRoot.value ?: unsupported("native local paths without a verified filesystem root")
-        val canonical = try {
-            DucklakeLocalPathIdentity.key(root, key.path)
+        val canonical = verifyLocalIdentity(path) { DucklakeLocalPathIdentity.resolve(root, key.path) }
+        return OrphanKey(key.copy(path = canonical.path), canonical)
+    }
+
+    internal fun hasOwnedLocalAncestor(local: Resolved, directories: Set<Existing>, missing: Set<Missing>): Boolean =
+        verifyLocalIdentity(local.path) { DucklakeLocalPathIdentity.hasOwnedAncestor(local.realPath, directories, missing) }
+
+    private inline fun <T> verifyLocalIdentity(path: String, resolve: () -> T): T =
+        try {
+            resolve()
         }
         catch (e: IOException) {
             unverifiedLocalPath(path, e)
@@ -74,9 +87,6 @@ class DucklakeFilePathIdentity @Inject constructor(private val config: FileSyste
         catch (e: SecurityException) {
             unverifiedLocalPath(path, e)
         }
-        return key.copy(path = canonical)
-    }
-
     private fun unverifiedLocalPath(path: String, cause: Exception): Nothing =
         throw TrinoException(NOT_SUPPORTED, "Cannot verify native local path identity for '$path'; no files were deleted", cause)
 

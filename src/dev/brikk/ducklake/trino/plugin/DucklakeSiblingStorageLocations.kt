@@ -77,13 +77,13 @@ internal class DucklakeSiblingStorageLocations(
                 visitRetainedFiles(root, budget, visit)
                 visitScheduledFiles(root, budget, visit)
             }
-            visitPages(connection, SCHEMA_PAGE, snapshot, budget) { row ->
-                visit(resolveScope(root, row, 3))
+            visitPages(connection, SCHEMA_PAGE, snapshot, budget, visit) { row ->
+                resolveScope(root, row, 3)
             }
-            visitPages(connection, TABLE_PAGE, snapshot, budget) { row ->
+            visitPages(connection, TABLE_PAGE, snapshot, budget, visit) { row ->
                 check(row.getObject(5) != null) { "Sibling table version has no discoverable schema" }
                 val schemaRoot = resolveScope(root, row, 6)
-                visit(resolveScope(schemaRoot, row, 3))
+                resolveScope(schemaRoot, row, 3)
             }
             connection.rollback()
         }
@@ -156,12 +156,13 @@ internal class DucklakeSiblingStorageLocations(
             sql: String,
             snapshot: Long,
             budget: Budget,
-            visitRow: (ResultSet) -> Unit,
+            visit: (String) -> Unit,
+            resolveRow: (ResultSet) -> String,
     ) {
         connection.prepareStatement(sql).use { statement ->
             statement.setLong(1, snapshot)
             var cursor = ScopeVersion(-1, -1)
-            var previousLocation: ScopeLocation? = null
+            var previousPath: String? = null
             while (true) {
                 val limit = budget.nextPageLimit()
                 statement.setLong(2, cursor.id)
@@ -175,17 +176,16 @@ internal class DucklakeSiblingStorageLocations(
                         budget.consumeItem()
                         val version = ScopeVersion(rows.getLong(1), rows.getLong(2))
                         check(version > cursor) { "Sibling storage location cursor did not advance" }
-                        val relative = rows.getBoolean(4).takeUnless { rows.wasNull() }
-                        val schemaId = rows.getLong(5).takeUnless { rows.wasNull() }
-                        val location = ScopeLocation(rows.getString(3), relative, schemaId)
+                        val path = resolveRow(rows)
+                        val directory = path.removeSuffix("/")
                         // Relative file references use the last owner row in catalog 0.20.0.
-                        // Refuse ambiguous history instead of assuming older files used that row.
-                        check(version.id != cursor.id || location == previousLocation) {
+                        // A schema rename can change a table version's parent ID without moving it.
+                        check(version.id != cursor.id || directory == previousPath) {
                             "Sibling storage location changed across retained owner versions"
                         }
-                        visitRow(rows)
+                        visit(path)
                         cursor = version
-                        previousLocation = location
+                        previousPath = directory
                     }
                     if (!rows.next()) return
                     check(ScopeVersion(rows.getLong(1), rows.getLong(2)) > cursor) {
@@ -209,8 +209,6 @@ internal class DucklakeSiblingStorageLocations(
         override fun compareTo(other: ScopeVersion): Int =
             if (id == other.id) beginSnapshot.compareTo(other.beginSnapshot) else id.compareTo(other.id)
     }
-
-    private data class ScopeLocation(val path: String?, val relative: Boolean?, val schemaId: Long?)
 
     internal class Budget(
             private val batchSize: Int,
@@ -246,7 +244,7 @@ internal class DucklakeSiblingStorageLocations(
         const val PATH_PROBE_LENGTH = MAX_PATH_LENGTH + 1
         const val SCHEMA_PAGE = """
             WITH head(id) AS (SELECT CAST(? AS DECIMAL(19, 0)))
-            SELECT s.schema_id, s.begin_snapshot, substr(s.path, 1, $PATH_PROBE_LENGTH), s.path_is_relative, NULL
+            SELECT s.schema_id, s.begin_snapshot, substr(s.path, 1, $PATH_PROBE_LENGTH), s.path_is_relative
             FROM ducklake_schema s CROSS JOIN head
             WHERE s.begin_snapshot <= head.id
               AND (s.schema_id > ? OR (s.schema_id = ? AND s.begin_snapshot > ?))

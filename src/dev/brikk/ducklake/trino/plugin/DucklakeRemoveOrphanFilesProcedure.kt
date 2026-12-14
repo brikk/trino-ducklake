@@ -20,6 +20,9 @@ import dev.brikk.ducklake.catalog.DucklakeCleanupLimits
 import dev.brikk.ducklake.catalog.DucklakeFileKind
 import dev.brikk.ducklake.catalog.DucklakeScheduledFileReference
 import dev.brikk.ducklake.trino.plugin.DucklakeFilePathIdentity.Key
+import dev.brikk.ducklake.trino.plugin.DucklakeFilePathIdentity.OrphanKey
+import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Existing
+import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Missing
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.DEFAULT_RETENTION
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.authorizedSystemProcedure
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkCatalogMaintenanceAuthorization
@@ -222,7 +225,8 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         storageRootHandle.withExclusiveStorageAccess {
             checkNotCancelled()
             // Catalogs may mount and sibling locations may change while the filesystem is listed.
-            storageRootHandle.validateOrphanSweepIsolation(plan.catalogRoot, plan.scanRoot, session.identity, isolationBudget)
+            storageRootHandle.validateOrphanSweepIsolation(
+                    plan.catalogRoot, plan.scanRoot, session.identity, isolationBudget, batch.localFiles)
             applyBatch(fileSystem, plan, batch, dryRun)
         }
     }
@@ -259,12 +263,12 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         }
         storageRootHandle.validateOrphanSweepIsolation(root, scanRoot, session.identity, isolationBudget)
         val localRoot = lazy(LazyThreadSafetyMode.NONE) { storageRootHandle.localRootForComparison(session.identity) }
-        val knownPaths = mutableSetOf<Key>()
+        val known = KnownOwnership()
         val budget = TraversalBudget(maxReferenceFiles, options.maxResolvedPathChars)
-        val rootKey = cleanupKey(scanRoot, localRoot, budget)
-        val plan = OwnershipPlan(snapshotId, root, scanRoot, rootKey, scopeLabel, localRoot, knownPaths, budget)
-        collectRetainedReferences(plan, knownPaths)
-        collectScheduledReferences(plan, knownPaths)
+        val rootKey = cleanupKey(scanRoot, localRoot, budget).path
+        val plan = OwnershipPlan(snapshotId, root, scanRoot, rootKey, scopeLabel, localRoot, known, budget)
+        collectRetainedReferences(plan)
+        collectScheduledReferences(plan)
         plan
     }
 
@@ -287,10 +291,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             else -> root to "catalog"
         }
 
-    private fun collectRetainedReferences(
-            plan: OwnershipPlan,
-            knownPaths: MutableSet<Key>,
-    ) {
+    private fun collectRetainedReferences(plan: OwnershipPlan) {
         val budget = plan.budget
         for (kind in DucklakeFileKind.entries) {
             var afterId: Long? = null
@@ -303,8 +304,8 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                 for (reference in page) {
                     val key = cleanupKey(resolveCleanupReference(reference.pathRef, plan.catalogRoot), plan.localRoot, budget)
                     // One representative suffices: opaque namespaces cannot mix with any other.
-                    pathIdentity.validateNamespaces(listOf(plan.rootKey, key))
-                    knownPaths.add(key)
+                    pathIdentity.validateNamespaces(listOf(plan.rootKey, key.path))
+                    plan.known.add(key)
                 }
                 budget.chargeItems(page.size)
                 if (page.size < limit) break
@@ -318,10 +319,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         }
     }
 
-    private fun collectScheduledReferences(
-            plan: OwnershipPlan,
-            knownPaths: MutableSet<Key>,
-    ) {
+    private fun collectScheduledReferences(plan: OwnershipPlan) {
         val budget = plan.budget
         var after: DucklakeScheduledFileReference? = null
         while (true) {
@@ -333,8 +331,8 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             for (reference in page) {
                 val resolved = resolveCleanupFilePath(reference.path, reference.pathIsRelative, plan.catalogRoot)
                 val key = cleanupKey(resolved, plan.localRoot, budget)
-                pathIdentity.validateNamespaces(listOf(plan.rootKey, key))
-                knownPaths.add(key)
+                pathIdentity.validateNamespaces(listOf(plan.rootKey, key.path))
+                plan.known.add(key)
             }
             budget.chargeItems(page.size)
             if (page.size < limit) break
@@ -642,6 +640,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             private val cutoff: Instant,
     ) {
         private val orphans = mutableListOf<Location>()
+        private val localFiles = mutableSetOf<Existing>()
         private var limitReached = false
 
         fun inspect(entry: FileEntry) {
@@ -654,10 +653,12 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         fun inspectPrecharged(entry: FileEntry, boundedPath: String) {
             val key = pathIdentity.orphanKey(boundedPath, plan.localRoot)
             chargeCanonicalPath(boundedPath, key, plan.budget)
-            pathIdentity.validateListing(plan.rootKey, key)
-            if (isDeletableOrphan(entry, key, plan.knownPaths, cutoff)) {
+            pathIdentity.validateListing(plan.rootKey, key.path)
+            if (isDucklakeManagedResidue(entry.location()) && entry.lastModified().isBefore(cutoff) &&
+                    !plan.known.protects(key)) {
                 if (orphans.size < MAX_ORPHANS_PER_CALL) {
                     orphans.add(entry.location())
+                    (key.local?.identity as? Existing)?.let { localFiles.add(it) }
                 }
                 else {
                     limitReached = true
@@ -665,7 +666,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             }
         }
 
-        fun toBatch(): OrphanBatch = OrphanBatch(orphans, limitReached)
+        fun toBatch(): OrphanBatch = OrphanBatch(orphans, limitReached, localFiles)
     }
 
     private fun isProvenMissingRoot(
@@ -689,16 +690,32 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
     private fun isNotFoundException(error: IOException): Boolean =
             error is FileNotFoundException || error is NoSuchFileException
 
-    /**
-     * An entry is a deletable orphan iff it is (a) not a known catalog path, (b) not inside a
-     * referenced directory (a dataset registered as a directory owns its member files),
-     * (c) recognizably DuckLake-managed residue, and (d) older than the cutoff.
-     */
-    private fun isDeletableOrphan(entry: FileEntry, key: Key, knownPaths: Set<Key>, cutoff: Instant): Boolean =
-        key !in knownPaths &&
-                !isInsideKnownDirectory(key, knownPaths) &&
-                isDucklakeManagedResidue(entry.location()) &&
-                entry.lastModified().isBefore(cutoff)
+    private inner class KnownOwnership {
+        private val paths = mutableSetOf<Key>()
+        private val files = mutableSetOf<Existing>()
+        private val directories = mutableSetOf<Existing>()
+        private val missing = mutableSetOf<Missing>()
+
+        fun add(key: OrphanKey) {
+            paths.add(key.path)
+            when (val identity = key.local?.identity) {
+                is Existing -> if (identity.directory) directories.add(identity) else files.add(identity)
+                is Missing -> missing.add(identity)
+                null -> Unit
+            }
+        }
+
+        fun protects(key: OrphanKey): Boolean {
+            if (key.path in paths || isInsideKnownDirectory(key.path, paths)) return true
+            val local = key.local ?: return false
+            // A vanished listing entry is never a deletion candidate.
+            return when (val identity = local.identity) {
+                is Missing -> true
+                is Existing -> identity in files || identity in directories ||
+                        pathIdentity.hasOwnedLocalAncestor(local, directories, missing)
+            }
+        }
+    }
 
     /**
      * Whether some known path is a directory ancestor of [key], i.e. `key.isUnder(known.directoryPrefix())`,
@@ -720,15 +737,16 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         return false
     }
 
-    private fun cleanupKey(path: String?, localRoot: Lazy<Path?>, budget: TraversalBudget): Key {
+    private fun cleanupKey(path: String?, localRoot: Lazy<Path?>, budget: TraversalBudget): OrphanKey {
         val bounded = requireBoundedPath(path)
         budget.chargePath(bounded)
         return pathIdentity.orphanKey(bounded, localRoot).also { chargeCanonicalPath(bounded, it, budget) }
     }
 
-    private fun chargeCanonicalPath(path: String, key: Key, budget: TraversalBudget) {
-        requireBoundedPath(key.path)
-        budget.chargePathChars(maxOf(0, key.path.length - path.length))
+    private fun chargeCanonicalPath(path: String, key: OrphanKey, budget: TraversalBudget) {
+        requireBoundedPath(key.path.path)
+        val suffixLength = (key.local?.identity as? Missing)?.suffix?.length ?: 0
+        budget.chargePathChars(maxOf(0, key.path.path.length - path.length) + suffixLength)
     }
 
     private fun requireBoundedPath(path: String?): String {
@@ -815,11 +833,15 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             val rootKey: Key,
             val scopeLabel: String,
             val localRoot: Lazy<Path?>,
-            val knownPaths: Set<Key>,
+            val known: KnownOwnership,
             val budget: TraversalBudget,
     )
 
-    private data class OrphanBatch(val orphans: List<Location>, val limitReached: Boolean)
+    private data class OrphanBatch(
+            val orphans: List<Location>,
+            val limitReached: Boolean,
+            val localFiles: Set<Existing> = emptySet(),
+    )
 
     companion object {
         private val log: Logger = Logger.get(DucklakeRemoveOrphanFilesProcedure::class.java)

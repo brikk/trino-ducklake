@@ -22,32 +22,70 @@ import java.nio.file.attribute.BasicFileAttributes
 
 /** Resolves comparison keys on the host without changing catalog or filesystem operation paths. */
 internal object DucklakeLocalPathIdentity {
-    fun key(baseRoot: Path, relativePath: String): String {
+    sealed interface Identity
+
+    data class Existing(val fileKey: Any, val directory: Boolean) : Identity
+
+    data class Missing(val parentKey: Any, val suffix: String) : Identity
+
+    data class Resolved(val path: String, val realPath: Path, val identity: Identity)
+
+    fun resolve(baseRoot: Path, relativePath: String): Resolved {
         val base = baseRoot.toAbsolutePath().normalize()
         val target = base.resolve(relativePath).normalize()
         require(target.startsWith(base)) { "Path escapes the native local root" }
-        val real = resolveThroughExistingParent(target)
-        val root = requireNotNull(real.root) { "Canonical local path is not absolute" }
-        val key = root.relativize(real).toString()
-        require(!key.contains('\\')) { "Canonical local path contains backslashes" }
-        return key
+        return resolveThroughExistingParent(target)
     }
 
-    private fun resolveThroughExistingParent(target: Path): Path {
+    /**
+     * Directory references own their members, including through another view of the same
+     * directory. A missing reference records its nearest existing directory plus the suffix.
+     */
+    fun hasOwnedAncestor(path: Path, existing: Set<Existing>, missing: Set<Missing>): Boolean {
+        if (existing.isEmpty() && missing.isEmpty()) return false
+        var parent = path.parent
+        while (parent != null) {
+            val directory = readIdentity(parent)
+            if (!directory.directory) throw IOException("Native local ancestor is not a directory: $parent")
+            if (directory in existing ||
+                    (missing.isNotEmpty() && Missing(directory.fileKey, parent.relativize(path).toString()) in missing)) {
+                return true
+            }
+            parent = parent.parent
+        }
+        return false
+    }
+
+    private fun resolveThroughExistingParent(target: Path): Resolved {
         val missing = ArrayDeque<Path>()
         var current = target
         while (true) {
             val real = realPathIfPresent(current)
-            if (real != null) {
-                if (missing.isNotEmpty() && !Files.readAttributes(real, BasicFileAttributes::class.java).isDirectory) {
-                    throw IOException("Canonical local parent is not a directory: $real")
-                }
-                return missing.fold(real) { parent, segment -> parent.resolve(segment) }
-            }
+            if (real != null) return resolveFromExistingPath(real, missing)
             val parent = current.parent ?: throw IOException("Cannot resolve local parent: $target")
             missing.addFirst(current.fileName)
             current = parent
         }
+    }
+
+    private fun resolveFromExistingPath(real: Path, missing: Collection<Path>): Resolved {
+        val existing = readIdentity(real)
+        if (missing.isNotEmpty() && !existing.directory) {
+            throw IOException("Canonical local parent is not a directory: $real")
+        }
+        val path = missing.fold(real) { parent, segment -> parent.resolve(segment) }
+        val root = requireNotNull(path.root) { "Canonical local path is not absolute" }
+        val key = root.relativize(path).toString()
+        require(!key.contains('\\')) { "Canonical local path contains backslashes" }
+        val identity = if (missing.isEmpty()) existing else Missing(existing.fileKey, real.relativize(path).toString())
+        return Resolved(key, path, identity)
+    }
+
+    private fun readIdentity(path: Path): Existing {
+        val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        val key = attributes.fileKey()
+        if (attributes.isSymbolicLink || key == null) throw IOException("No stable native local file key for $path")
+        return Existing(key, attributes.isDirectory)
     }
 
     private fun realPathIfPresent(path: Path): Path? =

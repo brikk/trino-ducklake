@@ -17,6 +17,7 @@ import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeFileKind
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakeRetainedFileReference
+import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.catalog.TableColumnSpec
 import dev.brikk.ducklake.catalog.TableLocationSpec
@@ -88,6 +89,81 @@ class TestDucklakeCatalogMaintenanceImports {
                 sweep.removeOrphanFiles(session, accessControl, "s", "t", "7d", false)
             }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("Cannot verify native local path identity")
             assertThat(laterOrphan).exists()
+        }
+    }
+
+    @Test
+    fun nativeSweepProtectsHardlinksToRetainedAndScheduledFiles() {
+        val config = catalogConfig("warehouse")
+        JdbcDucklakeCatalog(config.toCatalogConfig()).use { catalog ->
+            createTable(catalog)
+            val dir = Files.createDirectories(tempDir.resolve("warehouse/s/t"))
+            val retained = agedParquet(tempDir.resolve("retained.parquet"))
+            val scheduled = agedParquet(tempDir.resolve("scheduled.parquet"))
+            val retainedAlias = Files.createLink(dir.resolve("ducklake-retained-alias.parquet"), retained)
+            val scheduledAlias = Files.createLink(dir.resolve("ducklake-scheduled-alias.parquet"), scheduled)
+            val orphan = agedParquet(dir.resolve("ducklake-orphan.parquet"))
+            assertThat(retainedAlias.toRealPath()).isNotEqualTo(retained.toRealPath())
+            assertThat(Files.isSameFile(retainedAlias, retained)).isTrue()
+            addFiles(catalog, config, "local:///retained.parquet")
+            schedule(config, 7001, "file:///scheduled.parquet")
+
+            sweepProcedure("self_cat", catalog, config).removeOrphanFiles(session, accessControl, "s", "t", "7d", false)
+
+            assertThat(retainedAlias).exists()
+            assertThat(scheduledAlias).exists()
+            assertThat(orphan).doesNotExist()
+        }
+    }
+
+    @Test
+    fun siblingSchemaRenameKeepsIsolationButMovingAnOwnersPathRefusesSweep() {
+        val sweepDir = Files.createDirectory(tempDir.resolve("warehouse"))
+        val orphan = agedParquet(sweepDir.resolve("ducklake-orphan.parquet"))
+        val siblingConfig = catalogConfig("sibling")
+        JdbcDucklakeCatalog(siblingConfig.toCatalogConfig()).use { sibling ->
+            val tableId = createTable(sibling)
+            val before = checkNotNull(sibling.getSchema("s", sibling.currentSnapshotId))
+            val dir = Files.createDirectories(tempDir.resolve("sibling/s/t"))
+            val retained = agedParquet(dir.resolve("ducklake-retained.parquet"))
+            sibling.commitInsert(tableId, listOf(DucklakeWriteFragment(retained.fileName.toString(),
+                    true, "parquet", Files.size(retained), 0L, 1L, emptyList(), emptyMap(), null, null)))
+            sibling.renameSchema("s", "renamed")
+            val after = checkNotNull(sibling.getSchema("renamed", sibling.currentSnapshotId))
+            assertThat(after.schemaId).isNotEqualTo(before.schemaId)
+            assertThat(after.path).isEqualTo(before.path)
+
+            val handle = handle("sibling_cat", sibling, siblingConfig)
+            handle.register()
+            try {
+                val sweepRoot = "local:///warehouse/"
+                val sweep = sweepProcedure("self_cat", stubOrphanSweepCatalog(sweepRoot), sweepConfig().setDataPath(sweepRoot))
+                sweep.removeOrphanFiles(session, accessControl, null, null, "7d", false)
+                assertThat(orphan).doesNotExist()
+                assertThat(retained).exists()
+
+                changeSchemaLocation(siblingConfig, after.schemaId)
+                val laterOrphan = agedParquet(sweepDir.resolve("ducklake-later-orphan.parquet"))
+                assertThatThrownBy {
+                    sweep.removeOrphanFiles(session, accessControl, null, null, "7d", false)
+                }.isInstanceOfSatisfying(TrinoException::class.java) {
+                    assertThat(it.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                    assertThat(it.cause).hasMessageContaining("storage location changed across retained owner versions")
+                }
+                assertThat(laterOrphan).exists()
+            }
+            finally {
+                handle.unregister()
+            }
+        }
+    }
+
+    private fun changeSchemaLocation(config: DucklakeConfig, schemaId: Long) {
+        DriverManager.getConnection(config.getCatalogDatabaseUrl()).use { connection ->
+            connection.prepareStatement("UPDATE ducklake_schema SET path = 'moved/' WHERE schema_id = ?").use {
+                it.setLong(1, schemaId)
+                check(it.executeUpdate() == 1)
+            }
         }
     }
 

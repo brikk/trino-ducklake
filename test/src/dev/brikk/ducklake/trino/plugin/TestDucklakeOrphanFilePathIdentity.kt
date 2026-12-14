@@ -206,6 +206,7 @@ class TestDucklakeOrphanFilePathIdentity {
     fun deletesAtMostTheOrphanLimitPerCall() {
         val aged = Instant.now().minus(8, ChronoUnit.DAYS)
         val listed = DucklakeRemoveOrphanFilesProcedure.MAX_ORPHANS_PER_CALL + 5
+        repeat(listed) { plantOrphan("ducklake-orphan-$it.parquet") }
         var consumed = 0
         val deleted = mutableListOf<Location>()
         val manyOrphans = object : TrinoFileSystem by fileSystem {
@@ -230,6 +231,7 @@ class TestDucklakeOrphanFilePathIdentity {
     fun budgetExhaustionAtOrphanCapRejectsBeforeApplyingCap() {
         val aged = Instant.now().minus(8, ChronoUnit.DAYS)
         val listed = DucklakeRemoveOrphanFilesProcedure.MAX_ORPHANS_PER_CALL + 1
+        repeat(listed) { plantOrphan("ducklake-orphan-$it.parquet") }
         var consumed = 0
         val deleted = mutableListOf<Location>()
         val manyOrphans = object : TrinoFileSystem by fileSystem {

@@ -520,6 +520,7 @@ class TestDucklakeColumnTreeCache {
                 arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
             when (method.name) {
                 "readSession" -> (args[0] as Supplier<*>).get()
+                "isEncrypted" -> false
                 "getCurrentSnapshotId" -> 2L
                 "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(args[0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
                 "getSpecVersion" -> "1.0"

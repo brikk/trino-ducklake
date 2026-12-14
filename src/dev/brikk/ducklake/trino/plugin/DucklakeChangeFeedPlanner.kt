@@ -61,6 +61,7 @@ internal class DucklakeChangeFeedPlanner(
             table: ChangeFeedTableHandle,
             columns: List<ColumnHandle>): ConnectorPageSource
     {
+        DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
         DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.startSnapshot)
         if (table.endSnapshot != table.startSnapshot) {
             DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.endSnapshot)

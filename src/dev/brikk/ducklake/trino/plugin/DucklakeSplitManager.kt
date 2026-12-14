@@ -331,6 +331,7 @@ class DucklakeSplitManager private constructor(
                     table.metadataTableType)))
         }
         is ChangeFeedTableHandle -> {
+            DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
             DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.startSnapshot)
             if (table.endSnapshot != table.startSnapshot) {
                 DucklakeSnapshotResolver.requireActiveSnapshot(catalog, table.endSnapshot)

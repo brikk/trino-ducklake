@@ -118,6 +118,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
         val tableArg = requireArg(tableName, "table_name")
         val filePaths = extractStringArray(requireFiles(fileList, fileFormat))
         val target = catalog.queryReadSession(session.queryId) {
+            DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
             val snapshotId = catalog.currentSnapshotId
             val tableId = resolveTable(catalog, schemaArg, tableArg, snapshotId).second.tableId
 

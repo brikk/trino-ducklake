@@ -76,7 +76,7 @@ class DucklakeExpireSnapshotsProcedure @Inject constructor(
 
     @Suppress("unused") // invoked via MethodHandle
     fun expireSnapshots(
-            @Suppress("UNUSED_PARAMETER") session: ConnectorSession,
+            session: ConnectorSession,
             retentionThreshold: String?,
             snapshotIds: List<Long>?,
             dryRun: Boolean,
@@ -85,23 +85,38 @@ class DucklakeExpireSnapshotsProcedure @Inject constructor(
         // resulting set is non-empty: an explicit empty array means "expire nothing", and must NOT
         // silently widen into retention-threshold expiry (which would drop every old non-latest
         // snapshot). NULL members are rejected rather than discarded.
-        val expirable: List<Long> = if (snapshotIds != null) {
-            val explicit: List<Long> = snapshotIds.filterNotNull()
-            if (explicit.size != snapshotIds.size) {
+        val explicit: List<Long>? = if (snapshotIds != null) {
+            val nonNull: List<Long> = snapshotIds.filterNotNull()
+            if (nonNull.size != snapshotIds.size) {
                 throw TrinoException(INVALID_PROCEDURE_ARGUMENT, "snapshot_ids must not contain NULL")
             }
-            if (explicit.isEmpty()) {
-                log.info("expire_snapshots: explicit snapshot_ids is empty; nothing to expire")
-                return
-            }
-            // Explicit ids: intersected with non-latest inside the catalog (the latest is dropped).
-            catalog.listExpirableSnapshots(null, explicit.toSet())
+            nonNull
         }
         else {
-            val retention = parseRetention(retentionThreshold, minRetention, "ducklake.maintenance.min-retention",
+            null
+        }
+        val retention: Duration? = if (explicit == null) {
+            parseRetention(retentionThreshold, minRetention, "ducklake.maintenance.min-retention",
                     "refusing to expire recent snapshots. Pass an explicit snapshot_ids array to override.")
-            val cutoff: Instant = Instant.now().minusMillis(retention.toMillis())
-            catalog.listExpirableSnapshots(cutoff, null)
+        }
+        else {
+            null
+        }
+
+        val expirable: List<Long> = catalog.queryReadSession(session.queryId) {
+            DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
+            if (explicit != null) {
+                if (explicit.isEmpty()) {
+                    log.info("expire_snapshots: explicit snapshot_ids is empty; nothing to expire")
+                    return@queryReadSession emptyList()
+                }
+                // Explicit ids: intersected with non-latest inside the catalog (the latest is dropped).
+                catalog.listExpirableSnapshots(null, explicit.toSet())
+            }
+            else {
+                val cutoff: Instant = Instant.now().minusMillis(checkNotNull(retention).toMillis())
+                catalog.listExpirableSnapshots(cutoff, null)
+            }
         }
 
         if (expirable.isEmpty()) {

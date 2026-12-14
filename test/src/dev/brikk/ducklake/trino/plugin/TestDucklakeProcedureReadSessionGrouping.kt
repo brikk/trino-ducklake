@@ -354,6 +354,10 @@ class TestDucklakeProcedureReadSessionGrouping {
                         sessionDepth--
                     }
                 }
+                "isEncrypted" -> {
+                    recordRead(method.name)
+                    false
+                }
                 "getCurrentSnapshotId" -> {
                     recordRead(method.name)
                     5L

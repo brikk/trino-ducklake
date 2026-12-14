@@ -425,6 +425,7 @@ class TestChangeFeedAccessControlCollisions {
                 arrayOf(DucklakeCatalog::class.java, DucklakeVersionHistoryReader::class.java)) { _, method, args ->
             when (method.name) {
                 "readSession" -> (args[0] as Supplier<*>).get()
+                "isEncrypted" -> false
                 "getCurrentSnapshotId" -> currentSnapshot
                 "getSnapshot" -> snapshots[args[0] as Long]
                 "getSchema" -> schema

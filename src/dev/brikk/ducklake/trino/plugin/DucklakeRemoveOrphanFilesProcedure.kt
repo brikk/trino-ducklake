@@ -174,16 +174,18 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         val retention = parseRetention(retentionThreshold, minRetention, "ducklake.remove-orphan-files.min-retention",
                 "refusing to delete recently-written files")
         checkNotCancelled()
-        val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
         val cutoff: Instant = Instant.now().minusMillis(retention.toMillis())
 
-        val plan = planKnownOwnership(schemaName, tableName)
+        val plan = planKnownOwnership(session, schemaName, tableName)
+        val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
         val batch = findOrphans(session, fileSystem, plan, cutoff)
         applyBatch(fileSystem, plan, batch, dryRun)
     }
 
-    private fun planKnownOwnership(schemaName: String?, tableName: String?): OwnershipPlan = catalog.readSession {
+    private fun planKnownOwnership(session: ConnectorSession, schemaName: String?, tableName: String?): OwnershipPlan =
+            catalog.queryReadSession(session.queryId) {
         checkNotCancelled()
+        DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
         val snapshotId = catalog.currentSnapshotId
         val root = catalog.getCleanupDataPath() ?: configuredDataPath
         if (root != null && root.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {

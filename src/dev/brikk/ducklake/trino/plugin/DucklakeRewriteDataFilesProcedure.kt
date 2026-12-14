@@ -152,6 +152,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         val targetSize: Long = parseDataSize(targetFileSize, "target_file_size", "512MB")
 
         val plan = catalog.queryReadSession(session.queryId) {
+            DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
             val snapshotId = catalog.currentSnapshotId
             val (schema, table) = resolveTable(catalog, schemaArg, tableArg, snapshotId)
             val tableId = table.tableId

@@ -144,10 +144,8 @@ class DucklakeMetadata(
         // encrypted Parquet reaches Trino's reader and surfaces as an opaque "not a parquet file"
         // error (or, worse, an inlined split returns only part of the table). Metadata tables remain
         // available so an operator can diagnose the catalog.
-        if (metadataTable == null && catalog.isEncrypted()) {
-            throw TrinoException(
-                    NOT_SUPPORTED,
-                    "DuckLake catalog is encrypted; this connector cannot read encrypted data files")
+        if (metadataTable == null) {
+            DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
         }
 
         validateDataFileFormatIsParquet(catalog.getTableDataFileFormat(table.tableId), baseTableName)

@@ -304,6 +304,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
         val cleanupIncomplete = DucklakeExpiryCleanupIncompleteException(4, 2, sqlCause)
         val expireCatalog = proxyCatalog { method, _ ->
             when (method) {
+                "isEncrypted" -> false
                 "listExpirableSnapshots" -> listOf(1L, 2L)
                 "expireSnapshots" -> throw cleanupIncomplete
                 else -> error("Unexpected catalog call: $method")
@@ -368,6 +369,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
     private fun createAddFilesProcedure(fs: TrinoFileSystem): DucklakeAddFilesProcedure {
         val catalog = proxyCatalog { method, _ ->
             when (method) {
+                "isEncrypted" -> false
                 "getCurrentSnapshotId" -> 1L
                 "getSchema" -> schema
                 "getTable" -> table
@@ -391,6 +393,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
     private fun flushCatalog(changes: List<DucklakeInlinedChangeRow>): DucklakeCatalog =
         proxyCatalog { method, _ ->
             when (method) {
+                "isEncrypted" -> false
                 "getCurrentSnapshotId" -> 2L
                 "getSchema" -> schema
                 "getTable" -> table
@@ -411,6 +414,7 @@ class TestDucklakeProcedureResourceAndErrorHandling {
         proxyCatalog { method, args ->
             when (method) {
                 "readSession" -> (args!![0] as java.util.function.Supplier<*>).get()
+                "isEncrypted" -> false
                 "getCurrentSnapshotId" -> 2L
                 "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(args!![0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
                 "getSchema" -> schema

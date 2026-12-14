@@ -117,6 +117,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         requireSchemaForTable(schemaName, tableName)
         val explicitSingle = !schemaName.isNullOrEmpty() && !tableName.isNullOrEmpty()
         val (snapshotId, targets) = catalog.queryReadSession(session.queryId) {
+            DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
             val resolvedSnapshot = catalog.currentSnapshotId
             val resolvedTargets: List<Pair<DucklakeSchema, DucklakeTable>> = when {
                 explicitSingle -> listOf(resolveTable(catalog, schemaName, tableName, resolvedSnapshot))

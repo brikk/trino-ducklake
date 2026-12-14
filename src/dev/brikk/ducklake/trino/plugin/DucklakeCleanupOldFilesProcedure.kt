@@ -96,9 +96,12 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
         val retention = parseRetention(retentionThreshold, minRetention, "ducklake.maintenance.min-retention",
                 "refusing to delete recently-scheduled files")
         val cutoff: Instant = Instant.now().minusMillis(retention.toMillis())
-        val fileSystem = fileSystemFactory.create(session)
+        var resolvedFileSystem: TrinoFileSystem? = null
+        val fileSystemProvider: () -> TrinoFileSystem = {
+            resolvedFileSystem ?: fileSystemFactory.create(session).also { resolvedFileSystem = it }
+        }
         val plan = try {
-            planCleanup(fileSystem, cutoff)
+            planCleanup(session, fileSystemProvider, cutoff)
         }
         catch (e: IOException) {
             throw TrinoException(GENERIC_INTERNAL_ERROR, "Could not plan cleanup_old_files; no files or queue entries were changed", e)
@@ -118,6 +121,7 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
 
         // Do not leave a known-obsolete deletion request for another engine to consume later.
         catalog.removeSelectedScheduledFiles(protected)
+        val fileSystem = fileSystemProvider()
         val reclaimed = mutableListOf<DucklakeScheduledFileEntry>()
         val failures = mutableListOf<DeleteFailure>()
         for (candidate in deletable) {
@@ -177,23 +181,26 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
         }
     }
 
-    private fun planCleanup(fileSystem: TrinoFileSystem, cutoff: Instant): CleanupPlan = catalog.readSession {
-        val entries = catalog.listScheduledFileBatch(cutoff, batchSize)
-        if (entries.isEmpty()) return@readSession CleanupPlan(emptyList(), false)
-        val root = catalog.getCleanupDataPath() ?: configuredDataPath
-        if (root != null && root.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
-            throw TrinoException(GENERIC_USER_ERROR, "cleanup_old_files data_path exceeds the path-length limit; no files or queue entries were changed")
+    private fun planCleanup(session: ConnectorSession, fileSystem: () -> TrinoFileSystem, cutoff: Instant): CleanupPlan =
+        catalog.queryReadSession(session.queryId) {
+            DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
+            val entries = catalog.listScheduledFileBatch(cutoff, batchSize)
+            if (entries.isEmpty()) return@queryReadSession CleanupPlan(emptyList(), false)
+            val root = catalog.getCleanupDataPath() ?: configuredDataPath
+            if (root != null && root.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
+                throw TrinoException(GENERIC_USER_ERROR, "cleanup_old_files data_path exceeds the path-length limit; no files or queue entries were changed")
+            }
+            val fs = fileSystem()
+            val candidates = entries.distinct().map { entry ->
+                val path = resolveFileAbsolute(entry.path, entry.pathIsRelative, root)
+                val key = cleanupKey(path)
+                val location = Location.of(checkNotNull(path))
+                CleanupCandidate(entry, location, key, fs.directoryExists(location).orElse(false))
+            }
+            pathIdentity.validateNamespaces(candidates.map { it.key })
+            classifyOwners(candidates, root, cutoff)
+            CleanupPlan(candidates, entries.size == batchSize)
         }
-        val candidates = entries.distinct().map { entry ->
-            val path = resolveFileAbsolute(entry.path, entry.pathIsRelative, root)
-            val key = cleanupKey(path)
-            val location = Location.of(checkNotNull(path))
-            CleanupCandidate(entry, location, key, fileSystem.directoryExists(location).orElse(false))
-        }
-        pathIdentity.validateNamespaces(candidates.map { it.key })
-        classifyOwners(candidates, root, cutoff)
-        CleanupPlan(candidates, entries.size == batchSize)
-    }
 
     private fun classifyOwners(candidates: List<CleanupCandidate>, root: String?, cutoff: Instant) {
         val byKey = TreeMap<Key, List<CleanupCandidate>>(compareBy({ it.namespace }, { it.path }))

@@ -406,6 +406,7 @@ class TestDucklakeChangeFeedPartitionMetadata : AbstractDucklakeIntegrationTest(
                 arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
             when (method.name) {
                 "readSession" -> (args[0] as Supplier<*>).get()
+                "isEncrypted" -> false
                 "getSnapshot" -> DucklakeSnapshot(args[0] as Long, java.time.Instant.EPOCH, 0L, 0L, 0L)
                 "getSpecVersion" -> "1.0"
                 "getDataPath" -> "memory:///"

@@ -78,6 +78,7 @@ abstract class AbstractChangeFeedTableFunction(
             accessControl: ConnectorAccessControl): TableFunctionAnalysis = catalog.queryReadSession(session.queryId) {
         val schemaName: String = stringArgument(arguments, ARG_SCHEMA_NAME)
         val tableName: String = stringArgument(arguments, ARG_TABLE_NAME)
+        DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
 
         val startSnapshot: Long = resolveBound(arguments, ARG_START_SNAPSHOT, ARG_START_TIMESTAMP)
                 ?: invalidArgument("A start bound is required: pass $ARG_START_SNAPSHOT or $ARG_START_TIMESTAMP")

@@ -73,6 +73,7 @@ import java.util.Locale
  *  - signed/unsigned `INT32` / `INT64` -> `REAL` / `DOUBLE`
  *  - UTF-8 wide-integer storage -> `REAL` / `DOUBLE`
  *  - `INT32 (DATE)` -> `TIMESTAMP(p)` (all short and long precisions)
+ *  - `INT64 (TIMESTAMP(MILLIS/MICROS))` -> `TIMESTAMP(9)` with the DuckDB nanosecond range check
  *  - `INT64 (TIMESTAMP(MILLIS))` -> long `TIMESTAMP(p) WITH TIME ZONE` (e.g. DuckLake `timestamptz`)
  *  - `FIXED_LEN_BYTE_ARRAY(12) (INTERVAL)` -> `VARCHAR` (decoded into DuckDB interval text rather
  *    than leaking raw 12-byte binary payloads)
@@ -167,6 +168,7 @@ internal object DucklakeParquetPromotedCoercion {
             REAL -> numericToFloatingCoercion(REAL, primitiveName, annotation)
             DOUBLE -> numericToFloatingCoercion(DOUBLE, primitiveName, annotation)
             is TimestampType -> dateToTimestampCoercion(targetType, primitiveName, annotation)
+                    ?: timestampToNanosCoercion(targetType, primitiveName, annotation)
             is TimestampWithTimeZoneType -> timestampMillisToLongTimestampTzCoercion(targetType, primitiveName, annotation)
             is VarcharType -> varcharTargetCoercion(targetType, physicalType)
             else -> null
@@ -327,6 +329,23 @@ internal object DucklakeParquetPromotedCoercion {
             return null
         }
         return TimestampMillisToLongTimestampTz(targetType)
+    }
+
+    private fun timestampToNanosCoercion(
+            targetType: TimestampType,
+            primitiveName: PrimitiveTypeName,
+            annotation: org.apache.parquet.schema.LogicalTypeAnnotation?): DucklakeBlockCoercion? {
+        if (targetType.precision != 9 || primitiveName != PrimitiveTypeName.INT64) {
+            return null
+        }
+        if (annotation !is TimestampLogicalTypeAnnotation || annotation.isAdjustedToUTC) {
+            return null
+        }
+        return when (annotation.unit) {
+            TimeUnit.MILLIS -> TimestampToNanos(targetType, MICROS_PER_MILLI)
+            TimeUnit.MICROS -> TimestampToNanos(targetType, 1)
+            else -> null
+        }
     }
 
     private fun intervalCoercion(targetType: Type, physicalType: PrimitiveType): DucklakeBlockCoercion {
@@ -746,7 +765,28 @@ internal object DucklakeParquetPromotedCoercion {
             if (source.isNull(position)) builder.appendNull()
             else targetType.writeObject(
                     builder,
-                LongTimestamp(dateDaysToNanoTimestampEpochMicros(DATE.getLong(source, position)), 0))
+                    LongTimestamp(dateDaysToNanoTimestampEpochMicros(DATE.getLong(source, position)), 0))
+        }
+    }
+
+    private class TimestampToNanos(
+            override val targetType: TimestampType,
+            private val microsPerUnit: Long) : DucklakeBlockCoercion {
+        override val readType: Type = BIGINT
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+                return
+            }
+            val micros = try {
+                Math.multiplyExact(BIGINT.getLong(source, position), microsPerUnit)
+            }
+            catch (e: ArithmeticException) {
+                throw TrinoException(
+                        NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp value is out of INT64 nanosecond range for $targetType", e)
+            }
+            targetType.writeObject(builder, DucklakeTimestampValues.requireTimestampNsRange(LongTimestamp(micros, 0)))
         }
     }
 

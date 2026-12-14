@@ -322,7 +322,8 @@ object DucklakeStatsExtractor {
     private fun hasUnsafePhysicalPromotion(leaf: PrimitiveType, targetType: Type): Boolean = when (targetType) {
         is DoubleType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.DOUBLE
         is RealType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.FLOAT
-        is TimestampType -> isNonTimestampPhysicalLeaf(leaf)
+        is TimestampType -> isNonTimestampPhysicalLeaf(leaf) ||
+                DucklakeParquetPromotedCoercion.primitiveCoercion(targetType, leaf) != null
         is TimestampWithTimeZoneType -> isUnsafeTimestampTzPromotion(leaf, targetType)
         is DecimalType -> {
             val annotation = leaf.logicalTypeAnnotation as? DecimalLogicalTypeAnnotation

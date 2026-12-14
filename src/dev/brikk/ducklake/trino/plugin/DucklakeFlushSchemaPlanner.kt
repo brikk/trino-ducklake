@@ -58,6 +58,7 @@ import java.util.Locale
  */
 internal object DucklakeFlushSchemaPlanner {
     private val FLOATING_TYPES: Set<String> = setOf("float32", "float64")
+    private val TIMESTAMP_NS_PROMOTION_SOURCES = setOf("date", "timestamp_s", "timestamp_ms", "timestamp")
     private val TEN_POW_38: BigInteger = BigInteger.TEN.pow(Decimals.MAX_PRECISION)
 
     private sealed interface LeafStep {
@@ -88,11 +89,12 @@ internal object DucklakeFlushSchemaPlanner {
             requireCurrentReadable(historical, current, typeConverter)
             val currentType = normalizeType(current.columnType)
             val promotesToFloat = currentType in FLOATING_TYPES
-            val promotesDateToNanos = currentType == "timestamp_ns" && normalizeType(historical.columnType) == "date"
-            if (promotesDateToNanos || (promotesToFloat && LeafStep.MapKey in location.steps)) {
+            val promotesToNanos = currentType == "timestamp_ns" &&
+                    normalizeType(historical.columnType) in TIMESTAMP_NS_PROMOTION_SOURCES
+            if (promotesToNanos || (promotesToFloat && LeafStep.MapKey in location.steps)) {
                 rootsToValidate.add(location.topLevelIndex)
             }
-            if (promotesToFloat || promotesDateToNanos) historical.copy(columnType = current.columnType) else historical
+            if (promotesToFloat || promotesToNanos) historical.copy(columnType = current.columnType) else historical
         }
         val projectedById = projectedColumns.associateBy { it.columnId }
         for (index in rootsToValidate) {
@@ -183,6 +185,8 @@ internal object DucklakeFlushSchemaPlanner {
         is TimeLogicalTypeAnnotation -> targetType is TimeType && targetType.precision == 6
         is TimestampLogicalTypeAnnotation -> when {
             annotation.isAdjustedToUTC -> targetType is TimestampWithTimeZoneType
+            // trino-parquet reads the unadjusted MICROS payload as an exact UTC instant.
+            targetType is TimestampWithTimeZoneType -> annotation.unit == TimeUnit.MICROS && targetType.precision == 6
             targetType is TimestampType -> when (annotation.unit) {
                 TimeUnit.MILLIS -> targetType.precision in setOf(3, 6, 9)
                 TimeUnit.MICROS -> targetType.precision in setOf(6, 9)

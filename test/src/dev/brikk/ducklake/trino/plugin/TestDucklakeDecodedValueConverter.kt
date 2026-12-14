@@ -26,11 +26,15 @@ import io.trino.plugin.base.metrics.FileFormatDataSourceStats
 import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.NodeVersion
+import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
+import io.trino.spi.TrinoException
 import io.trino.spi.type.ArrayType
 import io.trino.spi.type.BigintType.BIGINT
+import io.trino.spi.type.LongTimestamp
 import io.trino.spi.type.RowType
 import io.trino.spi.type.TimeType.TIME_MICROS
 import io.trino.spi.type.TimeWithTimeZoneType.TIME_TZ_MICROS
+import io.trino.spi.type.TimestampType.TIMESTAMP_NANOS
 import io.trino.spi.type.VarbinaryType.VARBINARY
 import io.trino.spi.type.VarcharType.VARCHAR
 import io.trino.testing.connector.TestingConnectorSession.SESSION
@@ -39,11 +43,36 @@ import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
+import java.sql.Timestamp
+import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.OffsetTime
 import java.util.function.Supplier
 
 class TestDucklakeDecodedValueConverter {
+    @Test
+    fun timestampNanosChecksDecodedMicrosAndPreservesFractionAtEachBoundary() {
+        val lower = LocalDateTime.parse("1677-09-21T00:12:43.145224194")
+        val upper = LocalDateTime.parse("2262-04-11T23:47:16.854775806")
+        assertThat(DucklakeDecodedValueConverter.convert(lower, TIMESTAMP_NANOS))
+            .isEqualTo(LongTimestamp(-9_223_372_036_854_776L, 194_000))
+        assertThat(DucklakeDecodedValueConverter.convert(Timestamp.valueOf(upper), TIMESTAMP_NANOS))
+            .isEqualTo(LongTimestamp(9_223_372_036_854_775L, 806_000))
+        for (micros in listOf(-9_223_372_036_854_775L, 9_223_372_036_854_775L)) {
+            assertThat(DucklakeDecodedValueConverter.convert(micros, TIMESTAMP_NANOS)).isEqualTo(LongTimestamp(micros, 0))
+        }
+        val invalid = listOf(
+            -9_223_372_036_854_776L, 9_223_372_036_854_776L,
+            lower.minusNanos(3), Timestamp.valueOf(upper.plusNanos(2)), LocalDateTime.parse("2500-01-01T00:00:00"),
+        )
+        for (value in invalid) {
+            assertThatThrownBy { DucklakeDecodedValueConverter.convert(value, TIMESTAMP_NANOS) }
+                .isInstanceOfSatisfying(TrinoException::class.java) {
+                    assertThat(it.errorCode).isEqualTo(NUMERIC_VALUE_OUT_OF_RANGE.toErrorCode())
+                }
+        }
+    }
+
     @Test
     fun decimal38DoesNotSilentlyAcceptTheLargerSignedInt128Domain() {
         val type = io.trino.spi.type.DecimalType.createDecimalType(38, 0)

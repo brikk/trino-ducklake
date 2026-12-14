@@ -28,56 +28,46 @@ import java.nio.file.Path
 import java.sql.DriverManager
 import java.sql.SQLException
 
-/**
- * End-to-end cross-engine verification for decoded inline reads, CDC, and `flush_inlined_data`
- * covering:
- *  - `UHUGEINT -> DOUBLE/FLOAT` (including `+Infinity` matching DuckDB) and 38-digit
- *    `HUGEINT -> DOUBLE/FLOAT` promotions across ordinary read, CDC, flush, post-flush current
- *    (Trino + DuckDB), and post-flush time-travel;
- *  - Duplicate map key detection on current reads, CDC, and flush preflight;
- *  - Refusal of flush when an evolved column cannot be written for both readers, including
- *    39-digit HUGEINT values outside Trino's historical DECIMAL(38, 0) range;
- *  - Catalog 0.21 fixes (`-nan`, binary32 `REAL`, malformed quoted `BLOB`) end-to-end.
- */
-@Execution(ExecutionMode.SAME_THREAD)
-class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossEngineTest() {
-    override fun isolatedCatalogName(): String = "decoded-inline-flush-edge"
-
-    private fun latestSnapshot(): Long {
+internal abstract class AbstractDucklakeDecodedInlineFlushTest : AbstractDucklakeCrossEngineTest() {
+    protected fun latestSnapshot(): Long {
         val catalog = getIsolatedCatalog()
         DriverManager.getConnection(catalog.jdbcUrl, catalog.user, catalog.password).use { conn ->
             return CatalogQueries.latestSnapshotId(CatalogTestSupport.dsl(conn))
         }
     }
 
-    private fun inlinedTableName(bareTable: String): String {
-        val catalog = getIsolatedCatalog()
-        DriverManager.getConnection(catalog.jdbcUrl, catalog.user, catalog.password).use { conn ->
-            conn.prepareStatement(
-                "SELECT i.table_name FROM ducklake_inlined_data_tables i " +
-                    "JOIN ducklake_table t ON t.table_id = i.table_id " +
-                    "WHERE t.table_name = ? AND t.end_snapshot IS NULL ORDER BY i.schema_version LIMIT 1",
-            ).use { ps ->
-                ps.setString(1, bareTable)
-                ps.executeQuery().use { rs -> check(rs.next()); return rs.getString(1) }
-            }
-        }
-    }
-
-    private fun parquetFiles(): Set<Path> = Files.walk(getIsolatedCatalog().dataDir).use { paths ->
+    protected fun parquetFiles(): Set<Path> = Files.walk(getIsolatedCatalog().dataDir).use { paths ->
         paths.filter { it.fileName.toString().endsWith(".parquet") }.toList().toSet()
     }
 
-    private fun promoteInlinedDates(bare: String, vararg dates: String): Long {
+    protected fun duckdbRows(sql: String): List<List<Any?>> {
+        createDuckdbConnection().use { conn ->
+            conn.createStatement().use { st ->
+                st.executeQuery(sql).use { rs ->
+                    val cols = rs.metaData.columnCount
+                    return buildList {
+                        while (rs.next()) add((1..cols).map { idx -> rs.getObject(idx) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Execution(ExecutionMode.SAME_THREAD)
+internal class TestDucklakeDecodedInlinedTemporalFlushCrossEngine : AbstractDucklakeDecodedInlineFlushTest() {
+    override fun isolatedCatalogName(): String = "decoded-inline-temporal-flush"
+
+    private fun promoteInlinedToTimestampNs(bare: String, sourceType: String, values: List<String>): Long {
         val table = "ducklake_db.test_schema.$bare"
         createDuckdbConnection().use { conn ->
             conn.createStatement().use { st ->
-                st.execute("CREATE TABLE $table (d DATE)")
+                st.execute("CREATE TABLE $table (d $sourceType)")
                 st.execute(
                     "CALL ducklake_db.set_option('data_inlining_row_limit', 100, " +
                         "schema => 'test_schema', table_name => '$bare')",
                 )
-                st.execute("INSERT INTO $table VALUES ${dates.joinToString { "(DATE '$it')" }}")
+                st.execute("INSERT INTO $table VALUES ${values.joinToString { "($sourceType '$it')" }}")
                 val insertedAt = latestSnapshot()
                 st.execute("ALTER TABLE $table ALTER d TYPE TIMESTAMP_NS")
                 return insertedAt
@@ -86,33 +76,41 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
     }
 
     @Test
-    fun dateToTimestampNsAcceptsBothBoundaryDatesAcrossInlineAndParquet() {
-        val bare = "inline_date_ns_boundaries"
+    fun dateToTimestampNsAcceptsBothBoundaryDatesAcrossInlineAndParquet() = assertTimestampNsBoundaries(
+        "inline_date_ns_boundaries", "DATE", listOf("1677-09-22", "2262-04-11"), "%Y-%m-%d",
+    )
+
+    @Test
+    fun timestampToTimestampNsAcceptsBothMicrosecondBoundariesAcrossInlineAndParquet() = assertTimestampNsBoundaries(
+        "inline_ts_ns_boundaries", "TIMESTAMP",
+        listOf("1677-09-21 00:12:43.145225", "2262-04-11 23:47:16.854775"), "%Y-%m-%d %H:%M:%S.%f",
+    )
+
+    private fun assertTimestampNsBoundaries(bare: String, sourceType: String, values: List<String>, duckdbFormat: String) {
         val table = "test_schema.$bare"
         try {
-            val dates = listOf("1677-09-22", "2262-04-11")
-            val insertedAt = promoteInlinedDates(bare, *dates.toTypedArray())
+            val insertedAt = promoteInlinedToTimestampNs(bare, sourceType, values)
             val promotedAt = latestSnapshot()
             val current = "SELECT CAST(d AS VARCHAR) FROM $table ORDER BY d"
             val cdc = "SELECT CAST(d AS VARCHAR) FROM " +
                 "TABLE(ducklake.system.table_insertions('test_schema', '$bare', $insertedAt, $promotedAt)) ORDER BY d"
             val historical = "SELECT CAST(d AS VARCHAR) FROM $table FOR VERSION AS OF $insertedAt ORDER BY d"
-            val expected = dates.map { listOf("$it 00:00:00.000000000") }
-            val expectedDates = dates.map { listOf(it) }
-            val duckdb = "SELECT strftime(d, '%Y-%m-%d') FROM ducklake_db.$table ORDER BY d"
+            val expected = values.map { listOf(if (sourceType == "DATE") "$it 00:00:00.000000000" else "${it}000") }
+            val historicalValues = values.map { listOf(it) }
+            val duckdb = "SELECT strftime(d, '$duckdbFormat') FROM ducklake_db.$table ORDER BY d"
 
             assertRowsStayedInlined(bare, 2L)
-            assertThat(duckdbRows(duckdb)).containsExactlyElementsOf(expectedDates)
+            assertThat(duckdbRows(duckdb)).containsExactlyElementsOf(historicalValues)
             assertThat(computeActual(current).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
             assertThat(computeActual(cdc).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
-            assertThat(computeActual(historical).materializedRows.map { it.fields }).containsExactlyElementsOf(expectedDates)
+            assertThat(computeActual(historical).materializedRows.map { it.fields }).containsExactlyElementsOf(historicalValues)
 
             computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bare')")
             assertRowsWrittenToParquet(bare)
-            assertThat(duckdbRows(duckdb)).containsExactlyElementsOf(expectedDates)
+            assertThat(duckdbRows(duckdb)).containsExactlyElementsOf(historicalValues)
             assertThat(computeActual(current).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
             assertThat(computeActual(cdc).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
-            assertThat(computeActual(historical).materializedRows.map { it.fields }).containsExactlyElementsOf(expectedDates)
+            assertThat(computeActual(historical).materializedRows.map { it.fields }).containsExactlyElementsOf(historicalValues)
         }
         finally {
             tryDropTable(table)
@@ -120,23 +118,36 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
     }
 
     @Test
-    fun dateToTimestampNsRejectsDayBeforeLowerBound() = assertDateToTimestampNsRefusesFlush("1677-09-21")
+    fun dateToTimestampNsRejectsDayBeforeLowerBound() =
+        assertTimestampNsRefusesFlush("inline_date_ns_low", "DATE", "1677-09-21")
 
     @Test
-    fun dateToTimestampNsRejectsDayAfterUpperBound() = assertDateToTimestampNsRefusesFlush("2262-04-12")
+    fun dateToTimestampNsRejectsDayAfterUpperBound() =
+        assertTimestampNsRefusesFlush("inline_date_ns_high", "DATE", "2262-04-12")
 
     @Test
-    fun dateToTimestampNsRejectsYear2500() = assertDateToTimestampNsRefusesFlush("2500-01-01")
+    fun dateToTimestampNsRejectsYear2500() = assertTimestampNsRefusesFlush("inline_date_ns_2500", "DATE", "2500-01-01")
 
-    private fun assertDateToTimestampNsRefusesFlush(date: String) {
-        val bare = "inline_date_ns_${date.replace("-", "")}"
+    @Test
+    fun timestampToTimestampNsRejectsMicrosecondBeforeLowerBound() =
+        assertTimestampNsRefusesFlush("inline_ts_ns_low", "TIMESTAMP", "1677-09-21 00:12:43.145224")
+
+    @Test
+    fun timestampToTimestampNsRejectsMicrosecondAfterUpperBound() =
+        assertTimestampNsRefusesFlush("inline_ts_ns_high", "TIMESTAMP", "2262-04-11 23:47:16.854776")
+
+    @Test
+    fun timestampToTimestampNsRejectsYear2500() =
+        assertTimestampNsRefusesFlush("inline_ts_ns_2500", "TIMESTAMP", "2500-01-01 01:02:03.123456")
+
+    private fun assertTimestampNsRefusesFlush(bare: String, sourceType: String, value: String) {
         val table = "test_schema.$bare"
         try {
-            val insertedAt = promoteInlinedDates(bare, date)
+            val insertedAt = promoteInlinedToTimestampNs(bare, sourceType, listOf(value))
             val promotedAt = latestSnapshot()
             val historical = "SELECT CAST(d AS VARCHAR) FROM $table FOR VERSION AS OF $insertedAt"
             assertRowsStayedInlined(bare, 1L)
-            assertThat(computeScalar(historical)).isEqualTo(date)
+            assertThat(computeScalar(historical)).isEqualTo(value)
             assertThatThrownBy { duckdbRows("SELECT d FROM ducklake_db.$table") }.isInstanceOf(SQLException::class.java)
             assertTrinoExceptionThrownBy { computeActual("SELECT d FROM $table") }.hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
             assertTrinoExceptionThrownBy {
@@ -152,22 +163,78 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
             assertRowsStayedInlined(bare, 1L)
             assertThat(parquetFiles()).isEqualTo(before)
             assertThat(latestSnapshot()).isEqualTo(promotedAt)
-            assertThat(computeScalar(historical)).isEqualTo(date)
+            assertThat(computeScalar(historical)).isEqualTo(value)
         }
         finally {
             tryDropTable(table)
         }
     }
 
-    private fun duckdbRows(sql: String): List<List<Any?>> {
-        createDuckdbConnection().use { conn ->
-            conn.createStatement().use { st ->
-                st.executeQuery(sql).use { rs ->
-                    val cols = rs.metaData.columnCount
-                    return buildList {
-                        while (rs.next()) add((1..cols).map { idx -> rs.getObject(idx) })
-                    }
+    @Test
+    fun timestampMicrosToTimestampTzFlushPreservesUtcInstantsAndHistoricalMicros() {
+        val bare = "inline_ts_to_tz"
+        val table = "test_schema.$bare"
+        val old = "1969-12-31 23:59:59.999999"
+        val newUtc = "2024-06-15 10:34:56.123456"
+        try {
+            val insertedAt: Long
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { st ->
+                    st.execute("SET TimeZone = 'UTC'")
+                    st.execute("CREATE TABLE ducklake_db.$table (d TIMESTAMP)")
+                    st.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 100, " +
+                        "schema => 'test_schema', table_name => '$bare')")
+                    st.execute("INSERT INTO ducklake_db.$table VALUES (TIMESTAMP '$old')")
+                    insertedAt = latestSnapshot()
+                    st.execute("ALTER TABLE ducklake_db.$table ALTER d TYPE TIMESTAMPTZ")
+                    st.execute("INSERT INTO ducklake_db.$table VALUES (TIMESTAMPTZ '2024-06-15 12:34:56.123456+02')")
                 }
+            }
+            val latest = latestSnapshot()
+            val current = "SELECT CAST(d AT TIME ZONE 'UTC' AS VARCHAR) FROM $table ORDER BY d"
+            val cdc = "SELECT CAST(d AT TIME ZONE 'UTC' AS VARCHAR) FROM " +
+                "TABLE(ducklake.system.table_insertions('test_schema', '$bare', $insertedAt, $latest)) ORDER BY d"
+            val historical = "SELECT CAST(d AS VARCHAR) FROM $table FOR VERSION AS OF $insertedAt"
+            val duckdb = "SELECT strftime(timezone('UTC', d), '%Y-%m-%d %H:%M:%S.%f') FROM ducklake_db.$table ORDER BY d"
+            val expected = listOf(listOf("$old UTC"), listOf("$newUtc UTC"))
+            assertRowsStayedInlined(bare, 2L)
+            assertThat(computeActual(current).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
+            assertThat(computeActual(cdc).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
+            assertThat(computeScalar(historical)).isEqualTo(old)
+
+            computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bare')")
+            assertRowsWrittenToParquet(bare)
+            assertThat(computeActual(current).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
+            assertThat(computeActual(cdc).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
+            assertThat(computeScalar(historical)).isEqualTo(old)
+            assertThat(duckdbRows(duckdb)).containsExactly(listOf(old), listOf(newUtc))
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+}
+
+/**
+ * End-to-end cross-engine verification for decoded inline reads, CDC, and `flush_inlined_data`
+ * covering wide integers, promoted map keys, and the catalog 0.21 fixes for `-nan`, binary32
+ * `REAL`, and malformed quoted `BLOB` values.
+ */
+@Execution(ExecutionMode.SAME_THREAD)
+internal class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeDecodedInlineFlushTest() {
+    override fun isolatedCatalogName(): String = "decoded-inline-flush-edge"
+
+    private fun inlinedTableName(bareTable: String): String {
+        val catalog = getIsolatedCatalog()
+        DriverManager.getConnection(catalog.jdbcUrl, catalog.user, catalog.password).use { conn ->
+            conn.prepareStatement(
+                "SELECT i.table_name FROM ducklake_inlined_data_tables i " +
+                    "JOIN ducklake_table t ON t.table_id = i.table_id " +
+                    "WHERE t.table_name = ? AND t.end_snapshot IS NULL ORDER BY i.schema_version LIMIT 1",
+            ).use { ps ->
+                ps.setString(1, bareTable)
+                ps.executeQuery().use { rs -> check(rs.next()); return rs.getString(1) }
             }
         }
     }

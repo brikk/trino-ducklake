@@ -17,6 +17,7 @@ import dev.brikk.ducklake.catalog.DucklakeInterval
 import io.airlift.slice.Slice
 import io.airlift.slice.Slices
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.spi.TrinoException
 import io.trino.spi.block.Block
 import io.trino.spi.block.DuplicateMapKeyException
@@ -51,6 +52,7 @@ import java.math.BigInteger
 import java.math.RoundingMode
 import java.sql.Blob
 import java.sql.SQLException
+import java.sql.Timestamp
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.OffsetTime
@@ -215,10 +217,25 @@ internal object DucklakeDecodedValueConverter {
     }
 
     private fun toTimestamp(value: Any, type: TimestampType): Any {
-        if (value is LocalDate && type.precision == 9) {
+        if (type.precision != 9) {
+            return DucklakeTimestampValues.timestamp(if (value is LocalDate) value.atStartOfDay() else value, type)
+        }
+        if (value is LocalDate) {
             return LongTimestamp(DucklakeParquetPromotedCoercion.dateDaysToNanoTimestampEpochMicros(value.toEpochDay()), 0)
         }
-        return DucklakeTimestampValues.timestamp(if (value is LocalDate) value.atStartOfDay() else value, type)
+        val timestamp = try {
+            val source = when (value) {
+                is Timestamp -> value.toLocalDateTime()
+                is BigInteger -> value.longValueExact()
+                is BigDecimal -> value.longValueExact()
+                else -> value
+            }
+            DucklakeTimestampValues.timestamp(source, type) as LongTimestamp
+        }
+        catch (e: ArithmeticException) {
+            throw TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp value is out of INT64 nanosecond range for $type", e)
+        }
+        return DucklakeTimestampValues.requireTimestampNsRange(timestamp)
     }
 
     private fun toUuidSlice(value: Any): Slice = when (value) {

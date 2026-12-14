@@ -23,7 +23,7 @@ import java.util.concurrent.ConcurrentHashMap
  * Catalog writes are not deferred to [commit]: the catalog library has no transaction spanning
  * several calls, so every metadata write publishes its own catalog snapshot when it runs. Trino
  * only runs writes in autocommit transactions here ([DucklakeConnector.isSingleStatementWritesOnly]),
- * so [commit] just releases the transaction. [rollback] undoes the one thing a failed statement
+ * so [commit] just releases the transaction and its write lease. [rollback] undoes the one thing a failed statement
  * can leave half done: a CTAS table whose data never published.
  */
 open class DucklakeTransactionManager @Inject constructor(private val metadataFactory: DucklakeMetadataFactory)
@@ -72,12 +72,18 @@ open class DucklakeTransactionManager @Inject constructor(private val metadataFa
 
     open fun commit(transaction: DucklakeTransactionHandle)
     {
-        release(transaction)
+        release(transaction).closeWriteActivity()
     }
 
     open fun rollback(transaction: DucklakeTransactionHandle)
     {
-        release(transaction).dropUnpublishedCreatedTables()
+        val metadata = release(transaction)
+        try {
+            metadata.dropUnpublishedCreatedTables()
+        }
+        finally {
+            metadata.closeWriteActivity()
+        }
     }
 
     private fun release(transaction: DucklakeTransactionHandle): DucklakeMetadata =

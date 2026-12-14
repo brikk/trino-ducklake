@@ -26,7 +26,8 @@ open class DucklakeMetadataFactory @Inject constructor(
     private val fragmentCodec: JsonCodec<DucklakeWriteFragment>,
     private val deleteFragmentCodec: JsonCodec<DucklakeDeleteFragment>,
     private val pathResolver: DucklakePathResolver,
-    config: DucklakeConfig)
+    config: DucklakeConfig,
+    private val storageRootHandle: DucklakeCatalogStorageRootHandle? = null)
 {
     private val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding = config.getTemporalPartitionEncoding()
 
@@ -39,6 +40,7 @@ open class DucklakeMetadataFactory @Inject constructor(
                 fragmentCodec,
                 deleteFragmentCodec,
                 pathResolver,
-                temporalPartitionEncoding)
+                temporalPartitionEncoding,
+                storageRootHandle?.newWriteActivity())
     }
 }

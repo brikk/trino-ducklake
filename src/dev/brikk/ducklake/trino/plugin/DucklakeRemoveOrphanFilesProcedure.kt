@@ -115,6 +115,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    mounted subtrees and mounts at or below the native sweep root, and rechecks mount
  *    information before deletion. Unknown local wrappers fail closed without invoking eager
  *    `LocalFileIterator`.
+ *  - Refuses active DuckLake writes on the coordinator before listing and under the same
+ *    exclusive lock used to admit writes before deleting. Unknown commit outcomes latch refusal.
  *  - Before live deletion, rechecks a fresh catalog head snapshot and aborts with
  *    [TRANSACTION_CONFLICT] if the head advanced during enumeration (closing the window where an
  *    already-aged file was committed via `add_files` while listing). This is not a cross-engine
@@ -231,6 +233,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         val isolationBudget = Budget(
                 batchSize, maxReferenceFiles, options.maxResolvedPathChars, ::checkNotCancelled)
         val plan = storageRootHandle.withSharedStorageAccess {
+            storageRootHandle.requireWriteQuiescence()
             planKnownOwnership(session, schemaName, tableName, isolationBudget)
         }
         requireVerifiedS3SweepRoute(plan.scanRoot)
@@ -238,6 +241,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         val batch = findOrphans(session, fileSystem, plan, cutoff)
         storageRootHandle.withExclusiveStorageAccess {
             checkNotCancelled()
+            storageRootHandle.requireWriteQuiescence()
             val directoryKeys = pathIdentity.candidateDirectoryKeys(batch.localParents) {
                 checkNotCancelled()
                 plan.budget.chargePath(requireBoundedPath(it.toString()))

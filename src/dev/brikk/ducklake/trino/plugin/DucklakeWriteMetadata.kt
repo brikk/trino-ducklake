@@ -63,7 +63,8 @@ internal class DucklakeWriteMetadata(
         private val fragmentCodec: JsonCodec<DucklakeWriteFragment>,
         private val deleteFragmentCodec: JsonCodec<DucklakeDeleteFragment>,
         private val pathResolver: DucklakePathResolver,
-        private val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding)
+        private val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding,
+        private val writeActivity: DucklakeWriteActivity? = null)
 {
     /**
      * Tables created by [beginCreateTable] in this transaction whose CTAS data is not known to be
@@ -101,15 +102,11 @@ internal class DucklakeWriteMetadata(
                     tableMetadata.columns.map(ColumnMetadata::getName))
         }
 
+        val ctasActivity = writeActivity.takeIf { validateParquetWriteSchema }
         translateCatalogExceptions {
-            catalog.createTable(
-                tableName.schemaName,
-                tableName.tableName,
-                columnSpecs,
-                partitionSpec,
-                location,
-                declaredFormat
-            )
+            ctasActivity.publishFiles {
+                catalog.createTable(tableName.schemaName, tableName.tableName, columnSpecs, partitionSpec, location, declaredFormat)
+            }
         }
     }
 
@@ -240,7 +237,7 @@ internal class DucklakeWriteMetadata(
         // Finished worker outputs are not deleted on rejection (RV-24a OPEN: no fragment ownership
         // proof matched to the writer route). Accepted, unknown, and post-commit outputs are preserved.
         if (writeFragments.isNotEmpty()) {
-            translateCatalogExceptions { catalog.commitInsert(handle.tableId, writeFragments) }
+            translateCatalogExceptions { writeActivity.publishFiles { catalog.commitInsert(handle.tableId, writeFragments) } }
         }
     }
 
@@ -302,7 +299,7 @@ internal class DucklakeWriteMetadata(
         var mayHavePublished = true
         try {
             if (writeFragments.isNotEmpty()) {
-                catalog.commitInsert(handle.tableId, writeFragments)
+                writeActivity.publishFiles { catalog.commitInsert(handle.tableId, writeFragments) }
             }
         }
         catch (e: DucklakeException) {
@@ -481,17 +478,19 @@ internal class DucklakeWriteMetadata(
         // Commit atomically in a single snapshot — critical for UPDATE (delete+insert must be atomic).
         // Finished worker outputs are not deleted on rejection (RV-24a OPEN: no fragment ownership
         // proof matched to the writer route). Accepted, unknown, and post-commit outputs are preserved.
-        if (deleteFragments.isNotEmpty() && insertFragments.isNotEmpty()) {
-            // The planning snapshot lets the catalog abort (non-retryably) if another writer
-            // committed a delete file for one of our data files after we planned — otherwise our
-            // replacement delete file would supersede theirs without its positions.
-            translateCatalogExceptions { catalog.commitMerge(tableHandle.tableId, deleteFragments, insertFragments, tableHandle.snapshotId) }
-        }
-        else if (deleteFragments.isNotEmpty()) {
-            translateCatalogExceptions { catalog.commitDelete(tableHandle.tableId, deleteFragments, tableHandle.snapshotId) }
-        }
-        else if (insertFragments.isNotEmpty()) {
-            translateCatalogExceptions { catalog.commitInsert(tableHandle.tableId, insertFragments) }
+        translateCatalogExceptions {
+            writeActivity.publishFiles {
+                if (deleteFragments.isNotEmpty() && insertFragments.isNotEmpty()) {
+                    // The planning snapshot makes a different writer's newer deletes conflict.
+                    catalog.commitMerge(tableHandle.tableId, deleteFragments, insertFragments, tableHandle.snapshotId)
+                }
+                else if (deleteFragments.isNotEmpty()) {
+                    catalog.commitDelete(tableHandle.tableId, deleteFragments, tableHandle.snapshotId)
+                }
+                else if (insertFragments.isNotEmpty()) {
+                    catalog.commitInsert(tableHandle.tableId, insertFragments)
+                }
+            }
         }
     }
 

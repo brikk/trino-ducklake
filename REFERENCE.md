@@ -330,13 +330,17 @@ outcomes rather than returning structured result tables.
   verifiably separate coverage do not block the sweep.
   On the same Trino server, `add_files` holds shared storage access from file validation
   through commit; orphan deletion holds exclusive access across the final isolation check.
+  Orphan sweeps refuse active DuckLake writes on the coordinator before listing and again
+  before deletion. INSERT, CTAS, and MERGE hold a lease through commit or rollback;
+  rewrite and flush hold one from output creation through publication. An unknown write
+  outcome blocks sweeps on that coordinator until it is reconciled and the coordinator restarted.
   `remove_orphan_files` refuses any HDFS location found during isolation checks, including
   configured warehouse roots and sibling locations. Supporting HDFS requires an API that
   verifies namespace and inode identity across endpoint aliases and reserved paths.
   Because Trino's connector SPI cannot inspect
   non-DuckLake catalogs or external engines (DuckDB, Spark, other Trino clusters), operators
-  must still guarantee externally that no other writer shares the storage root before enabling
-  `dedicated` mode.
+  must still guarantee exclusive storage ownership before enabling `dedicated` mode.
+  Keep external writers and writers on other coordinators quiescent throughout the sweep.
 - Flush inlined rows before DELETE/UPDATE/MERGE. Explicit flush of an unsupported
   partitioned table errors; wider flush scopes skip partitioned tables. A table whose
   live inlined rows exceed `ducklake.read.max-physical-rows` is refused before anything

@@ -15,12 +15,14 @@ package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeCleanupLimits
+import dev.brikk.ducklake.catalog.DucklakePostCommitException
 import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Existing
 import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Resolved
 import dev.brikk.ducklake.trino.plugin.DucklakeStorageLocations.Budget
 import io.trino.filesystem.Location
 import io.trino.filesystem.manager.FileSystemConfig
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT
 import io.trino.spi.StandardErrorCode.USER_CANCELED
 import io.trino.spi.TrinoException
 import io.trino.spi.security.ConnectorIdentity
@@ -29,6 +31,7 @@ import java.net.URI
 import java.nio.file.Path
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.withLock
 
@@ -44,6 +47,11 @@ import kotlin.concurrent.withLock
 class DucklakeStorageRootRegistry {
     private val registrationsLock = ReentrantReadWriteLock(true)
     private val catalogsByNode = mutableMapOf<String, MutableMap<UUID, RegisteredCatalogRoot>>()
+    private val activeWrites = mutableMapOf<String, MutableMap<UUID, Long>>()
+
+    // One latch per coordinator, not one retained lease per failure. Do not clear it when a
+    // connector is dropped: another catalog could sweep the same storage after re-registration.
+    private val uncertainWrites = ConcurrentHashMap.newKeySet<String>()
 
     internal fun <T> withExclusiveStorageAccess(action: () -> T): T = registrationsLock.writeLock().withLock(action)
 
@@ -72,10 +80,56 @@ class DucklakeStorageRootRegistry {
 
     internal fun unregister(entry: RegisteredCatalogRoot) {
         withExclusiveStorageAccess {
+            val writes = activeWrites[entry.nodeId]
+            if (writes?.remove(entry.registrationId) != null) {
+                uncertainWrites.add(entry.nodeId)
+                if (writes.isEmpty()) activeWrites.remove(entry.nodeId)
+            }
             val nodeMap = catalogsByNode[entry.nodeId] ?: return@withExclusiveStorageAccess
             nodeMap.remove(entry.registrationId, entry)
             if (nodeMap.isEmpty()) {
                 catalogsByNode.remove(entry.nodeId)
+            }
+        }
+    }
+
+    internal fun beginWrite(entry: RegisteredCatalogRoot) {
+        withExclusiveStorageAccess {
+            check(catalogsByNode[entry.nodeId]?.get(entry.registrationId) == entry) { "DuckLake connector is no longer registered" }
+            val writes = activeWrites.getOrPut(entry.nodeId) { mutableMapOf() }
+            writes.merge(entry.registrationId, 1L, Long::plus)
+        }
+    }
+
+    internal fun endWrite(entry: RegisteredCatalogRoot) {
+        withExclusiveStorageAccess {
+            val writes = activeWrites[entry.nodeId] ?: return@withExclusiveStorageAccess
+            writes.computeIfPresent(entry.registrationId) { _, count -> (count - 1).takeIf { it > 0 } }
+            if (writes.isEmpty()) activeWrites.remove(entry.nodeId)
+        }
+    }
+
+    @Suppress("TooGenericExceptionCaught") // A thrown error during publication can leave its commit outcome unknown.
+    internal fun observeWriteOutcome(nodeId: String, action: () -> Unit) {
+        try {
+            action()
+        }
+        catch (failure: Throwable) {
+            if (failure !is DucklakePostCommitException && !DucklakeOutputLifecycle.isDefiniteUnpublishedCatalogFailure(failure)) {
+                uncertainWrites.add(nodeId)
+            }
+            throw failure
+        }
+    }
+
+    internal fun requireWriteQuiescence(nodeId: String) {
+        withSharedStorageAccess {
+            if (nodeId in uncertainWrites) {
+                failIsolation("a DuckLake write has an unknown outcome on this coordinator")
+            }
+            if (activeWrites[nodeId]?.isNotEmpty() == true) {
+                throw TrinoException(TRANSACTION_CONFLICT,
+                        "remove_orphan_files refused because a DuckLake write is active on this coordinator; no files were deleted")
             }
         }
     }
@@ -434,6 +488,16 @@ class DucklakeCatalogStorageRootHandle internal constructor(
     internal fun <T> withExclusiveStorageAccess(action: () -> T): T = registry.withExclusiveStorageAccess(action)
 
     internal fun <T> withSharedStorageAccess(action: () -> T): T = registry.withSharedStorageAccess(action)
+
+    internal fun newWriteActivity(): DucklakeWriteActivity = DucklakeWriteActivity(this)
+
+    internal fun beginWriteActivity() = registry.beginWrite(entry)
+
+    internal fun endWriteActivity() = registry.endWrite(entry)
+
+    internal fun observeWriteOutcome(action: () -> Unit) = registry.observeWriteOutcome(nodeId, action)
+
+    internal fun requireWriteQuiescence() = registry.requireWriteQuiescence(nodeId)
 
     internal fun requireStaticS3Configuration() {
         if (s3RouteVerification != DucklakeOrphanS3RouteVerification.ISOLATED) {

@@ -57,6 +57,12 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   to inspect them. The endpoint must serve a single backing store for both operations; keep
   routing isolation in place from catalog startup until shutdown.
   `add_files` takes shared access before testing file existence and holds it through commit.
+  Coordinator-local write leases cover INSERT, CTAS, and MERGE through transaction completion and
+  cover rewrite/flush through publication. Orphan sweeps refuse active leases at admission and
+  before deletion; a write cannot start while deletion owns exclusive access. An unknown commit
+  outcome latches refusal for that coordinator without retaining completed transaction leases.
+  Reconcile the outcome before restarting it. External writers and other coordinators are not
+  tracked and must be quiescent throughout a sweep.
   Native local ownership and listing checks use filesystem file keys in addition to real paths.
   Missing references use the nearest existing parent's file key and the unresolved suffix.
   Final sibling isolation checks a bounded set of candidate file keys and ancestor directory

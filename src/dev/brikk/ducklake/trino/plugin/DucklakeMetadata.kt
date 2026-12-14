@@ -81,14 +81,15 @@ internal fun activePartitionSpecOf(specs: List<DucklakePartitionSpec>): Optional
  * Metadata implementation for Ducklake connector: tables, columns and DDL here; views,
  * statistics, filter pushdown and the write paths in their own classes.
  */
-class DucklakeMetadata(
+class DucklakeMetadata internal constructor(
         private val catalog: DucklakeCatalog,
         private val typeConverter: DucklakeTypeConverter,
         private val snapshotResolver: DucklakeSnapshotResolver,
         fragmentCodec: JsonCodec<DucklakeWriteFragment>,
         deleteFragmentCodec: JsonCodec<DucklakeDeleteFragment>,
         pathResolver: DucklakePathResolver,
-        temporalPartitionEncoding: DucklakeTemporalPartitionEncoding)
+        temporalPartitionEncoding: DucklakeTemporalPartitionEncoding,
+        private val writeActivity: DucklakeWriteActivity? = null)
         : DucklakeMetadataSpi()
 {
     private val views = DucklakeViewMetadata(catalog, snapshotResolver)
@@ -100,7 +101,10 @@ class DucklakeMetadata(
             fragmentCodec,
             deleteFragmentCodec,
             pathResolver,
-            temporalPartitionEncoding)
+            temporalPartitionEncoding,
+            writeActivity)
+
+    internal fun closeWriteActivity() = writeActivity?.close()
 
     internal fun resolveSnapshotId(session: ConnectorSession): Long = snapshotResolver.resolveSnapshotId(session)
 
@@ -600,6 +604,7 @@ class DucklakeMetadata(
 
         rejectVirtualColumnWrites(columns)
 
+        writeActivity?.begin()
         return writes.beginInsert(handle, columns.map { it as DucklakeColumnHandle }, session.queryId)
     }
 
@@ -629,6 +634,7 @@ class DucklakeMetadata(
         if (replace) {
             throw TrinoException(NOT_SUPPORTED, "This connector does not support replacing tables")
         }
+        writeActivity?.begin()
         return writes.beginCreateTable(tableMetadata, session.queryId)
     }
 
@@ -702,6 +708,7 @@ class DucklakeMetadata(
 
         updateCaseColumns.values.forEach { rejectVirtualColumnWrites(it) }
 
+        writeActivity?.begin()
         return writes.beginMerge(handle, session.queryId)
     }
 

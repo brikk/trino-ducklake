@@ -86,6 +86,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
         private val fileFormatDataSourceStats: FileFormatDataSourceStats,
         parquetReaderConfig: ParquetReaderConfig,
         private val storageRootRegistry: DucklakeStorageRootRegistry,
+        private val storageRootHandle: DucklakeCatalogStorageRootHandle? = null,
 ) : Provider<Procedure> {
     private val parquetReaderOptions: ParquetReaderOptions = parquetReaderConfig.toParquetReaderOptions()
     internal var newMemoryContext: () -> AggregatedMemoryContext = ::newSimpleAggregatedMemoryContext
@@ -180,7 +181,10 @@ class DucklakeAddFilesProcedure @Inject constructor(
                         ignoreExtraColumns,
                         hivePartitioning))
             }
-            translatingCatalogExceptions { catalog.commitAddFiles(target.tableId, fragments) }
+            translatingCatalogExceptions {
+                if (storageRootHandle == null) catalog.commitAddFiles(target.tableId, fragments)
+                else storageRootHandle.observeWriteOutcome { catalog.commitAddFiles(target.tableId, fragments) }
+            }
         }
     }
 

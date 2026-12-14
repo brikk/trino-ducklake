@@ -106,6 +106,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         private val splitManager: DucklakeSplitManager,
         private val pageSourceProviderFactory: DucklakePageSourceProviderFactory,
         nodeVersion: NodeVersion,
+        private val storageRootHandle: DucklakeCatalogStorageRootHandle? = null,
 ) : Provider<Procedure> {
     private val trinoVersion: String = nodeVersion.toString()
     private val writerOptions: ParquetWriterOptions = ParquetWriterOptions.builder().build()
@@ -275,6 +276,18 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                     selection)
         } ?: return
 
+        withFileWrite(storageRootHandle) { activity ->
+            rewritePlannedFiles(session, plan, targetSize, reclaimSourcesImmediately, activity)
+        }
+    }
+
+    private fun rewritePlannedFiles(
+            session: ConnectorSession,
+            plan: RewritePlan,
+            targetSize: Long,
+            reclaimSourcesImmediately: Boolean,
+            activity: DucklakeWriteActivity?,
+    ) {
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
         val pageSourceProvider: DucklakePageSourceProvider = pageSourceProviderFactory.createPageSourceProvider()
         val outputs = mutableListOf<MergedOutput>()
@@ -307,17 +320,11 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         val nonEmpty = outputs.filter { it.fragment.recordCount > 0L }
         if (nonEmpty.isEmpty()) {
             plan.selection.cursorSnapshot?.let { discoveryCursors.advanceIfUnchanged(plan.tableId, it, plan.selection.nextCursor) }
-            log.info("rewrite_data_files: %s.%s merged to 0 live rows — skipping (no file written)", schemaArg, tableArg)
+            log.info("rewrite_data_files: %s.%s merged to 0 live rows — skipping (no file written)",
+                    plan.tableHandle.schemaName, plan.tableHandle.tableName)
             return
         }
-        commitRewrite(
-                plan.tableId,
-                sourceIds,
-                nonEmpty,
-                plan.snapshotId,
-                reclaimSourcesImmediately,
-                schemaArg,
-                tableArg)
+        commitRewrite(plan, sourceIds, nonEmpty, reclaimSourcesImmediately, activity)
         discoveryCursors.updateAfterCompaction(plan.tableId, plan.selection.nextCursor)
     }
 
@@ -596,24 +603,26 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
     @Suppress("LongParameterList")
     private fun commitRewrite(
-            tableId: Long,
+            plan: RewritePlan,
             sourceIds: Set<Long>,
             outputs: List<MergedOutput>,
-            snapshotId: Long,
             partial: Boolean,
-            schemaArg: String,
-            tableArg: String) {
+            activity: DucklakeWriteActivity?,
+    ) {
         translatingCatalogExceptions {
-            if (partial) {
-                catalog.rewriteDataFilesPartial(tableId, sourceIds,
-                        outputs.map { PartialMergedFile(it.fragment, it.beginSnapshot, it.partialMax) }, snapshotId)
-            }
-            else {
-                catalog.rewriteDataFiles(tableId, sourceIds, outputs.map { it.fragment }, snapshotId)
+            activity.publishFiles {
+                if (partial) {
+                    catalog.rewriteDataFilesPartial(plan.tableId, sourceIds,
+                            outputs.map { PartialMergedFile(it.fragment, it.beginSnapshot, it.partialMax) }, plan.snapshotId)
+                }
+                else {
+                    catalog.rewriteDataFiles(plan.tableId, sourceIds, outputs.map { it.fragment }, plan.snapshotId)
+                }
             }
         }
         log.info("rewrite_data_files: %s.%s compacted %d files into %d (%d rows, partial=%b)",
-                schemaArg, tableArg, sourceIds.size, outputs.size, outputs.sumOf { it.fragment.recordCount }, partial)
+                plan.tableHandle.schemaName, plan.tableHandle.tableName, sourceIds.size, outputs.size,
+                outputs.sumOf { it.fragment.recordCount }, partial)
     }
 
     /** Drain the table's splits and keep the ones whose file matches a compaction candidate. */

@@ -29,10 +29,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 - [ ] Q-06 upgrade verification: connector decoding, footer validation and worker guards
   landed in 1448b0f, and catalog 0.20.0 contains range-pruning guard 3337069. Run the legacy
   contradictory-statistics upgrade regression against the adopted release before closing.
-- [ ] RV-18f: Parquet INTERVAL bytes reach VARCHAR undecoded. Decode months/days/millis or refuse.
-  Silently wrong in the corpus: `add_files/add_files_legacy_parquet_types.test:86`
-  `SELECT iv FROM intervals ORDER BY iv` gives oracle `[1 day], [3 months]`, Trino two
-  12-byte zero strings.
 - [ ] RV-G08: 1.0 inline reads and `flush_inlined_data` still parse raw JDBC values, which is
   backend-sensitive (typed CAST strings); only 1.1 catalogs use the decoded API
   (`DucklakeInlinedRowCodec`). Move both to decoded catalog values.

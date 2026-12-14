@@ -411,14 +411,25 @@ object DucklakePartitionComputer {
     internal fun tryCanonicalizeUint128(raw: String): String? =
         tryCanonicalizeUnsignedDecimal(raw, UINT128_MAX_LITERAL)
 
+    /** Bit width (`8`, `16`, `32`, `64`, or `128`) for a DuckLake unsigned integer catalog type, or `null`. */
+    internal fun unsignedCatalogBitWidth(catalogColumnType: String?): Int? =
+        when (catalogColumnType?.trim()?.lowercase(Locale.ROOT)) {
+            "uint8" -> 8
+            "uint16" -> 16
+            "uint32" -> 32
+            "uint64" -> 64
+            "uint128" -> 128
+            else -> null
+        }
+
     /** Maximum decimal literal for a DuckLake unsigned integer catalog type, or `null` for signed/other types. */
     internal fun unsignedMaxLiteral(catalogColumnType: String?): String? =
-        when (catalogColumnType?.trim()?.lowercase(Locale.ROOT)) {
-            "uint8" -> UINT8_MAX_LITERAL
-            "uint16" -> UINT16_MAX_LITERAL
-            "uint32" -> UINT32_MAX_LITERAL
-            "uint64" -> UINT64_MAX_LITERAL
-            "uint128" -> UINT128_MAX_LITERAL
+        when (unsignedCatalogBitWidth(catalogColumnType)) {
+            8 -> UINT8_MAX_LITERAL
+            16 -> UINT16_MAX_LITERAL
+            32 -> UINT32_MAX_LITERAL
+            64 -> UINT64_MAX_LITERAL
+            128 -> UINT128_MAX_LITERAL
             else -> null
         }
 

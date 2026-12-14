@@ -109,26 +109,34 @@ internal object DucklakeParquetPromotedCoercion {
         physicalType?.logicalTypeAnnotation is IntervalLogicalTypeAnnotation
 
     /**
-     * Minimum decimal integer digits (`precision - scale`) required to represent every value of an
-     * unsigned Parquet integer leaf losslessly, or `null` when [physicalType] is not a supported
-     * unsigned integer leaf (`INT32` 8/16/32-bit or `INT64` 64-bit).
+     * Returns the unsigned bit width (`8`, `16`, `32`, or `64`) when [physicalType] is a valid
+     * unsigned Parquet integer leaf (`INT32` 8/16/32-bit or `INT64` 64-bit), or `null` otherwise.
      */
-    internal fun unsignedDecimalMinIntegerDigits(physicalType: PrimitiveType): Int? {
+    internal fun unsignedIntBitWidth(physicalType: PrimitiveType): Int? {
         val intAnnotation = physicalType.logicalTypeAnnotation as? IntLogicalTypeAnnotation ?: return null
         if (intAnnotation.isSigned) {
             return null
         }
         return when (physicalType.primitiveTypeName) {
-            PrimitiveTypeName.INT32 -> when (intAnnotation.bitWidth) {
-                8 -> UINT8_MAX_DIGITS
-                16 -> UINT16_MAX_DIGITS
-                32 -> UINT32_MAX_DIGITS
-                else -> null
-            }
-            PrimitiveTypeName.INT64 -> if (intAnnotation.bitWidth == 64) UINT64_MAX_DIGITS else null
+            PrimitiveTypeName.INT32 -> intAnnotation.bitWidth.takeIf { it == 8 || it == 16 || it == 32 }
+            PrimitiveTypeName.INT64 -> intAnnotation.bitWidth.takeIf { it == 64 }
             else -> null
         }
     }
+
+    /**
+     * Minimum decimal integer digits (`precision - scale`) required to represent every value of an
+     * unsigned Parquet integer leaf losslessly, or `null` when [physicalType] is not a supported
+     * unsigned integer leaf (`INT32` 8/16/32-bit or `INT64` 64-bit).
+     */
+    internal fun unsignedDecimalMinIntegerDigits(physicalType: PrimitiveType): Int? =
+        when (unsignedIntBitWidth(physicalType)) {
+            8 -> UINT8_MAX_DIGITS
+            16 -> UINT16_MAX_DIGITS
+            32 -> UINT32_MAX_DIGITS
+            64 -> UINT64_MAX_DIGITS
+            else -> null
+        }
 
     /**
      * Returns a [DucklakeBlockCoercion] when [physicalType] requires reader-side coercion to
@@ -181,16 +189,14 @@ internal object DucklakeParquetPromotedCoercion {
         if (intAnnotation.isSigned) {
             return null
         }
-        val bitWidth = intAnnotation.bitWidth
-        if (physicalType.primitiveTypeName == PrimitiveTypeName.INT32) {
-            return when {
-                targetType == BIGINT && bitWidth in setOf(8, 16, 32) -> UnsignedInt32ToBigint(bitWidth)
-                targetType == INTEGER && bitWidth in setOf(8, 16) -> null
-                targetType == SMALLINT && bitWidth == 8 -> null
-                else -> throw unsupportedUnsignedTarget(physicalType, targetType, null)
-            }
+        val bitWidth = unsignedIntBitWidth(physicalType)
+            ?: throw unsupportedUnsignedTarget(physicalType, targetType, null)
+        return when {
+            targetType == BIGINT && bitWidth in setOf(8, 16, 32) -> UnsignedInt32ToBigint(bitWidth)
+            targetType == INTEGER && bitWidth in setOf(8, 16) -> null
+            targetType == SMALLINT && bitWidth == 8 -> null
+            else -> throw unsupportedUnsignedTarget(physicalType, targetType, null)
         }
-        throw unsupportedUnsignedTarget(physicalType, targetType, null)
     }
 
     private fun unsignedIntToDecimalCoercion(

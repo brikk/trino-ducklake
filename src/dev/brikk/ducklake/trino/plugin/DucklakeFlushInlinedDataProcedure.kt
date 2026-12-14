@@ -658,24 +658,34 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             row + rowIds[i] + beginSnapshots[i]
         }
 
+        val unsignedRangeChecker = DucklakeUnsignedRangeChecker.build(columnHandles, allCatalogColumns)
+
         val fileName = "ducklake-${UUID.randomUUID()}.parquet"
         val filePath: Location = Location.of(tableDataPath).appendPath(fileName)
         var outputStream: java.io.OutputStream? = null
         var parquetWriter: ParquetWriter? = null
+        var fileWriter: ParquetFileWriter? = null
         var fragment: DucklakeWriteFragment? = null
         try {
-            val stream = fileSystem.newOutputFile(filePath).create()
-            outputStream = stream
-            val rawWriter = parquetWriterFactory(stream, messageType, writeSchema.primitiveTypes)
-            parquetWriter = rawWriter
-            val writer = ParquetFileWriter(rawWriter, stream, fileSystem, filePath, fileName,
-                    emptyMap(), null, columnHandles, allCatalogColumns, messageType)
+            fun openWriter(): ParquetFileWriter {
+                val stream = fileSystem.newOutputFile(filePath).create()
+                outputStream = stream
+                val rawWriter = parquetWriterFactory(stream, messageType, writeSchema.primitiveTypes)
+                parquetWriter = rawWriter
+                return ParquetFileWriter(rawWriter, stream, fileSystem, filePath, fileName,
+                        emptyMap(), null, columnHandles, allCatalogColumns, messageType).also {
+                    fileWriter = it
+                }
+            }
 
-            // Use the same native-row → bounded-page path as inlined reads (including 484 JSON).
+            // Validate unsigned ranges before opening the output stream on the first page; any
+            // failure on a later page closes and deletes the partial file in finally.
             DucklakePageSourceDrains.drain(DucklakeNativeRowsPageSource(writeTypes, rowsWithLineage)) { sourcePage ->
+                unsignedRangeChecker.validate(sourcePage.page)
+                val writer = fileWriter ?: openWriter()
                 writer.write(sourcePage.page)
             }
-            fragment = writer.finishAndBuildFragment()
+            fragment = (fileWriter ?: openWriter()).finishAndBuildFragment()
         }
         finally {
             if (fragment == null) {

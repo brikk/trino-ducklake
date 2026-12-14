@@ -34,6 +34,9 @@ import io.trino.spi.type.Type
 import io.trino.spi.type.UuidType
 import io.trino.spi.type.VarbinaryType
 import io.trino.spi.type.VarcharType
+import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
+import org.apache.parquet.schema.PrimitiveType
+import java.util.Locale
 
 /**
  * Verifies that a parquet column's logical type is compatible with the target
@@ -49,6 +52,97 @@ import io.trino.spi.type.VarcharType
  */
 class DucklakeAddFilesTypeChecker private constructor() {
     companion object {
+        /**
+         * Validates primitive leaf compatibility while preserving both physical Parquet unsigned
+         * integer constraints (`INTEGER(8/16/32/64, false)`) and DuckLake catalog unsigned target
+         * constraints (`uint8`..`uint128`) rather than comparing only widened Trino types.
+         *
+         * @throws DucklakeAddFilesException when [sourcePrimitive] cannot be represented exactly in
+         *         [targetCatalogType] / [targetType].
+         */
+        fun checkLeafCompatible(
+                targetType: Type,
+                targetCatalogType: String,
+                sourcePrimitive: PrimitiveType,
+                sourceTrinoType: () -> Type,
+                columnPath: String,
+                fileName: String,
+                tableName: String) {
+            val intAnnotation = sourcePrimitive.logicalTypeAnnotation as? IntLogicalTypeAnnotation
+            val sourceUnsignedBits = DucklakeParquetPromotedCoercion.unsignedIntBitWidth(sourcePrimitive)
+            if (intAnnotation != null && !intAnnotation.isSigned && sourceUnsignedBits == null) {
+                throw DucklakeAddFilesException(
+                    "Failed to map column \"$columnPath\" from file \"$fileName\" to table \"$tableName\": " +
+                        "unsupported unsigned Parquet physical type $sourcePrimitive")
+            }
+            val targetUnsignedBits = DucklakePartitionComputer.unsignedCatalogBitWidth(targetCatalogType)
+            if (targetUnsignedBits != null) {
+                checkUnsignedTargetCompatible(
+                    targetCatalogType,
+                    targetUnsignedBits,
+                    sourceUnsignedBits,
+                    sourceTrinoType,
+                    columnPath,
+                    fileName,
+                    tableName)
+                return
+            }
+            if (sourceUnsignedBits != null) {
+                checkUnsignedSourceCompatible(
+                    targetType,
+                    sourcePrimitive,
+                    sourceUnsignedBits,
+                    columnPath,
+                    fileName,
+                    tableName)
+                return
+            }
+            checkCompatible(targetType, sourceTrinoType(), columnPath, fileName, tableName)
+        }
+
+        private fun checkUnsignedTargetCompatible(
+                targetCatalogType: String,
+                targetUnsignedBits: Int,
+                sourceUnsignedBits: Int?,
+                sourceTrinoType: () -> Type,
+                columnPath: String,
+                fileName: String,
+                tableName: String) {
+            if (targetUnsignedBits != 128 && sourceUnsignedBits != null && sourceUnsignedBits <= targetUnsignedBits) {
+                return
+            }
+            val found = if (sourceUnsignedBits != null) "uint$sourceUnsignedBits" else describe(sourceTrinoType())
+            throw DucklakeAddFilesException(
+                "Failed to map column \"$columnPath\" from file \"$fileName\" to table \"$tableName\": " +
+                    "expected ${targetCatalogType.trim().lowercase(Locale.ROOT)}, found $found")
+        }
+
+        private fun checkUnsignedSourceCompatible(
+                targetType: Type,
+                sourcePrimitive: PrimitiveType,
+                sourceUnsignedBits: Int,
+                columnPath: String,
+                fileName: String,
+                tableName: String) {
+            if (targetType is DecimalType) {
+                val requiredDigits = requireNotNull(
+                    DucklakeParquetPromotedCoercion.unsignedDecimalMinIntegerDigits(sourcePrimitive))
+                checkUnsignedDecimalCompatible(targetType, requiredDigits, columnPath, fileName, tableName)
+                return
+            }
+            val fitsSignedTarget = when (targetType) {
+                is SmallintType -> sourceUnsignedBits == 8
+                is IntegerType -> sourceUnsignedBits <= 16
+                is BigintType -> sourceUnsignedBits <= 32
+                else -> false
+            }
+            if (!fitsSignedTarget) {
+                throw DucklakeAddFilesException(
+                    "Failed to map column \"$columnPath\" from file \"$fileName\" to table \"$tableName\": " +
+                        "expected ${describe(targetType)}, found uint$sourceUnsignedBits")
+            }
+        }
+
         /**
          * @throws DucklakeAddFilesException when source is not assignable to target.
          */

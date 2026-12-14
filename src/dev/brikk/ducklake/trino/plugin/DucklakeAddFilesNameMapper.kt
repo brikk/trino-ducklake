@@ -309,30 +309,30 @@ internal class DucklakeAddFilesNameMapper(
             target: DucklakeColumn,
             targetType: Type,
             childrenByParent: Map<Long, Map<String, DucklakeColumn>>,
+            columnPath: String = parquetName,
     ): DucklakeNameMapEntry {
         if (parquetField.isPrimitive) {
             if (targetType is RowType || targetType is ArrayType || targetType is MapType) {
                 throw DucklakeAddFilesException(String.format(
                         "Column \"%s\" in file \"%s\" is primitive but table column has nested type %s",
-                        parquetName, fileName, targetType.displayName
+                        columnPath, fileName, targetType.displayName
                 ))
             }
             val primitive = parquetField.asPrimitiveType()
             val isParquetInterval = DucklakeParquetPromotedCoercion.isIntervalLeaf(primitive)
             val isTargetInterval = target.columnType.equals("interval", ignoreCase = true)
             if (isParquetInterval || isTargetInterval) {
-                checkIntervalCompatible(primitive, isParquetInterval, isTargetInterval, target, targetType, parquetName)
+                checkIntervalCompatible(primitive, isParquetInterval, isTargetInterval, target, targetType, columnPath)
             }
             else {
-                val source: Type = parquetPrimitiveToTrino(primitive, parquetName)
-                val requiredUnsignedDigits = DucklakeParquetPromotedCoercion.unsignedDecimalMinIntegerDigits(primitive)
-                if (targetType is DecimalType && requiredUnsignedDigits != null) {
-                    DucklakeAddFilesTypeChecker.checkUnsignedDecimalCompatible(
-                            targetType, requiredUnsignedDigits, parquetName, fileName, tableName)
-                }
-                else {
-                    DucklakeAddFilesTypeChecker.checkCompatible(targetType, source, parquetName, fileName, tableName)
-                }
+                DucklakeAddFilesTypeChecker.checkLeafCompatible(
+                        targetType,
+                        target.columnType,
+                        primitive,
+                        { parquetPrimitiveToTrino(primitive, columnPath) },
+                        columnPath,
+                        fileName,
+                        tableName)
             }
             // Record one leaf stats target per matched parquet primitive. Upstream's
             // MapColumnStats keys these by the catalog field_id (target.columnId()),
@@ -349,12 +349,12 @@ internal class DucklakeAddFilesNameMapper(
 
         val group: GroupType = parquetField.asGroupType()
         return when (targetType) {
-            is RowType -> mapStruct(group, parquetName, target, targetType, childrenByParent)
-            is ArrayType -> mapList(group, parquetName, target, targetType, childrenByParent)
-            is MapType -> mapMap(group, parquetName, target, targetType, childrenByParent)
+            is RowType -> mapStruct(group, parquetName, target, targetType, childrenByParent, columnPath)
+            is ArrayType -> mapList(group, parquetName, target, targetType, childrenByParent, columnPath)
+            is MapType -> mapMap(group, parquetName, target, targetType, childrenByParent, columnPath)
             else -> throw DucklakeAddFilesException(String.format(
                     "Column \"%s\" in file \"%s\" is a group but table column has primitive type %s",
-                    parquetName, fileName, targetType.displayName
+                    columnPath, fileName, targetType.displayName
             ))
         }
     }
@@ -389,6 +389,7 @@ internal class DucklakeAddFilesNameMapper(
             target: DucklakeColumn,
             rowType: RowType,
             childrenByParent: Map<Long, Map<String, DucklakeColumn>>,
+            columnPath: String,
     ): DucklakeNameMapEntry {
         val children: Map<String, DucklakeColumn> = childrenByParent[target.columnId] ?: emptyMap()
         val childEntries: MutableList<DucklakeNameMapEntry> = mutableListOf()
@@ -403,7 +404,7 @@ internal class DucklakeAddFilesNameMapper(
                 throw DucklakeAddFilesException(String.format(
                         "Struct field \"%s.%s\" exists in file \"%s\" but was not found in table \"%s\". "
                                 + "Set ignore_extra_columns => true to add the file anyway",
-                        parquetName, fieldName, fileName, tableName))
+                        columnPath, fieldName, fileName, tableName))
             }
             val childTrinoType: Type = findRowFieldType(rowType, childTarget.columnName)
                 ?: // Catalog and Trino-side row type out of sync — shouldn't happen for a
@@ -411,10 +412,10 @@ internal class DucklakeAddFilesNameMapper(
                 throw DucklakeAddFilesException(
                     String.format(
                         "Internal: struct field \"%s.%s\" not found in target row type for table \"%s\"",
-                        parquetName, fieldName, tableName
+                        columnPath, fieldName, tableName
                     )
                 )
-            childEntries.add(mapField(field, fieldName, childTarget, childTrinoType, childrenByParent))
+            childEntries.add(mapField(field, fieldName, childTarget, childTrinoType, childrenByParent, "$columnPath.$fieldName"))
         }
         return DucklakeNameMapEntry(parquetName, target.columnId, false, childEntries)
     }
@@ -425,12 +426,13 @@ internal class DucklakeAddFilesNameMapper(
             target: DucklakeColumn,
             arrayType: ArrayType,
             childrenByParent: Map<Long, Map<String, DucklakeColumn>>,
+            columnPath: String,
     ): DucklakeNameMapEntry {
         // Parquet LIST: one repeated child group ("list") containing one element field.
         if (group.fieldCount != 1) {
             throw DucklakeAddFilesException(String.format(
                     "Column \"%s\" in file \"%s\" has unexpected LIST shape (expected one child group, found %d)",
-                    parquetName, fileName, group.fieldCount
+                    columnPath, fileName, group.fieldCount
             ))
         }
         val middle: org.apache.parquet.schema.Type = group.getType(0)
@@ -443,11 +445,11 @@ internal class DucklakeAddFilesNameMapper(
         if (children.size != 1) {
             throw DucklakeAddFilesException(String.format(
                     "Column \"%s\" in file \"%s\" maps to ARRAY but table side has %d list-element columns",
-                    parquetName, fileName, children.size))
+                    columnPath, fileName, children.size))
         }
         val elementTarget: DucklakeColumn = children.values.first()
         val childEntry = mapField(elementParquetType, "element", elementTarget,
-                arrayType.elementType, childrenByParent)
+                arrayType.elementType, childrenByParent, "$columnPath.element")
         return DucklakeNameMapEntry(parquetName, target.columnId, false, listOf(childEntry))
     }
 
@@ -457,12 +459,13 @@ internal class DucklakeAddFilesNameMapper(
             target: DucklakeColumn,
             mapType: MapType,
             childrenByParent: Map<Long, Map<String, DucklakeColumn>>,
+            columnPath: String,
     ): DucklakeNameMapEntry {
         // Parquet MAP: one repeated child group ("key_value") with two fields key, value.
         if (group.fieldCount != 1) {
             throw DucklakeAddFilesException(String.format(
                     "Column \"%s\" in file \"%s\" has unexpected MAP shape (expected one child group, found %d)",
-                    parquetName, fileName, group.fieldCount
+                    columnPath, fileName, group.fieldCount
             ))
         }
         // Guard the key_value child shape before asGroupType(): a MAP whose single child is a
@@ -473,13 +476,13 @@ internal class DucklakeAddFilesNameMapper(
         if (group.getType(0).isPrimitive) {
             throw DucklakeAddFilesException(String.format(
                     "Column \"%s\" in file \"%s\" has unexpected MAP shape (key_value child must be a group)",
-                    parquetName, fileName))
+                    columnPath, fileName))
         }
         val kvGroup: GroupType = group.getType(0).asGroupType()
         if (kvGroup.fieldCount != 2) {
             throw DucklakeAddFilesException(String.format(
                     "Column \"%s\" in file \"%s\" has unexpected MAP shape (key_value group must have 2 fields)",
-                    parquetName, fileName))
+                    columnPath, fileName))
         }
         val children: Map<String, DucklakeColumn> = childrenByParent.getOrDefault(target.columnId, mapOf())
         val keyTarget: DucklakeColumn? = children["key"]
@@ -487,12 +490,12 @@ internal class DucklakeAddFilesNameMapper(
         if (keyTarget == null || valueTarget == null) {
             throw DucklakeAddFilesException(String.format(
                     "Column \"%s\" maps to MAP but table side is missing key/value child columns",
-                    parquetName))
+                    columnPath))
         }
         val keyEntry = mapField(kvGroup.getType(0), "key", keyTarget,
-                mapType.keyType, childrenByParent)
+                mapType.keyType, childrenByParent, "$columnPath.key")
         val valueEntry = mapField(kvGroup.getType(1), "value", valueTarget,
-                mapType.valueType, childrenByParent)
+                mapType.valueType, childrenByParent, "$columnPath.value")
         return DucklakeNameMapEntry(parquetName, target.columnId, false, listOf(keyEntry, valueEntry))
     }
 

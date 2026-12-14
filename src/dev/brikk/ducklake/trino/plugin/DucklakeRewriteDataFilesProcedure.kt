@@ -950,6 +950,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             private val targetSize: Long,
             private val group: PartitionGroup) {
         private val outputs = mutableListOf<MergedOutput>()
+        private val unsignedRangeChecker: DucklakeUnsignedRangeChecker =
+            DucklakeUnsignedRangeChecker.build(columnHandles, allCatalogColumns)
         private var activeWriter: ActiveWriter? = null
         private var minBegin = Long.MAX_VALUE
         private var maxBegin = Long.MIN_VALUE
@@ -974,8 +976,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                 success = true
             }
             finally {
-                // On failure abort the open file; finished files in `outputs` were never committed,
-                // so they simply become orphans reclaimable by remove_orphan_files.
+                // On failure abort the open file and delete any unpublished rolled-over outputs
+                // created during this group write so rejected pages leave no partial files behind.
                 if (!success) {
                     activeWriter?.let { active ->
                         abortUnfinishedParquetOutput(
@@ -984,6 +986,12 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                                 fileSystem,
                                 active.location,
                                 log)
+                    }
+                    for (output in outputs) {
+                        val location = Location.of(tableDataPath).appendPath(output.fragment.path)
+                        runCatching { fileSystem.deleteFile(location) }.onFailure { failure ->
+                            log.warn(failure, "Failed to delete unpublished rewrite file %s", location)
+                        }
                     }
                 }
             }
@@ -1000,12 +1008,14 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             if (partial && (0 until page.positionCount).any { BIGINT.getLong(snapshots, it) != sourceBegin })
                 throw TrinoException(NOT_SUPPORTED,
                         "Cannot backdate a source file whose row origin snapshots differ from its visibility begin")
-            val current = activeWriter ?: openNew()
             // Incoming/output order: data…, native row snapshot, logical rowid.
             val rowIdBlock = page.getBlock(page.channelCount - 1)
             val dataBlocks = Array(page.channelCount - 2) { page.getBlock(it) }
+            val dataPage = Page(page.positionCount, *dataBlocks)
+            unsignedRangeChecker.validate(dataPage)
+            val current = activeWriter ?: openNew()
             current.rowVerifier.verifyPage(dataBlocks, page.positionCount)
-            val outPage = Page(page.positionCount, *dataBlocks).appendColumn(snapshots)
+            val outPage = dataPage.appendColumn(snapshots)
             if (partial) {
                 minBegin = minOf(minBegin, sourceBegin)
                 maxBegin = maxOf(maxBegin, sourceBegin)

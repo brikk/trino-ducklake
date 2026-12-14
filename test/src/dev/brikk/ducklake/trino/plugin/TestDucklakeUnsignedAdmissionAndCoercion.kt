@@ -237,6 +237,135 @@ class TestDucklakeUnsignedAdmissionAndCoercion {
         }.isInstanceOf(DucklakeAddFilesException::class.java)
     }
 
+    @Test
+    fun addFilesMapperPreservesPhysicalUnsignedAndCatalogUnsignedConstraintsTopLevelAndNested() {
+        val u8Leaf = unsignedLeaf("v", PrimitiveTypeName.INT32, 8)
+        val u16Leaf = unsignedLeaf("v", PrimitiveTypeName.INT32, 16)
+        val u32Leaf = unsignedLeaf("v", PrimitiveTypeName.INT32, 32)
+        val u64Leaf = unsignedLeaf("v", PrimitiveTypeName.INT64, 64)
+        val i8Leaf = Types.optional(PrimitiveTypeName.INT32).`as`(LogicalTypeAnnotation.intType(8, true)).named("v")
+        val i16Leaf = Types.optional(PrimitiveTypeName.INT32).`as`(LogicalTypeAnnotation.intType(16, true)).named("v")
+        val i32Leaf = Types.optional(PrimitiveTypeName.INT32).`as`(LogicalTypeAnnotation.intType(32, true)).named("v")
+        val rawI32Leaf = Types.optional(PrimitiveTypeName.INT32).named("v")
+        val i64Leaf = Types.optional(PrimitiveTypeName.INT64).`as`(LogicalTypeAnnotation.intType(64, true)).named("v")
+        val rawI64Leaf = Types.optional(PrimitiveTypeName.INT64).named("v")
+        val dec20Leaf = Types.optional(PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(9)
+                .`as`(LogicalTypeAnnotation.decimalType(0, 20)).named("v")
+        val dec5Leaf = Types.optional(PrimitiveTypeName.INT32)
+                .`as`(LogicalTypeAnnotation.decimalType(0, 5)).named("v")
+        val strLeaf = Types.optional(PrimitiveTypeName.BINARY).`as`(LogicalTypeAnnotation.stringType()).named("v")
+        val dblLeaf = Types.optional(PrimitiveTypeName.DOUBLE).named("v")
+
+        fun msg(leaf: PrimitiveType) = Types.buildMessage().addField(leaf).named("root")
+
+        // 1) Signed Parquet sources must NEVER be admitted into unsigned DuckLake columns (even when widened Trino types match).
+        for (signedLeaf in listOf(i8Leaf, i16Leaf, i32Leaf, rawI32Leaf, i64Leaf, rawI64Leaf, dec5Leaf, dec20Leaf)) {
+            for (unsignedTarget in listOf("uint8", "uint16", "uint32", "uint64", "uint128")) {
+                assertAddFilesRejected(msg(signedLeaf), unsignedTarget)
+            }
+        }
+        for (leaf in listOf(strLeaf, dblLeaf, u8Leaf, u16Leaf, u32Leaf, u64Leaf)) {
+            assertAddFilesRejected(msg(leaf), "uint128")
+        }
+
+        // 2) Unsigned Parquet sources must ONLY be admitted when every value is exactly representable in target.
+        for (accepted in listOf("uint8", "uint16", "uint32", "uint64", "int16", "int32", "int64", "int128", "decimal(3,0)", "decimal(5,2)")) {
+            assertAddFilesAccepted(msg(u8Leaf), accepted)
+        }
+        for (rejected in listOf("int8", "decimal(2,0)", "decimal(3,1)", "float32", "float64", "varchar")) {
+            assertAddFilesRejected(msg(u8Leaf), rejected)
+        }
+
+        for (accepted in listOf("uint16", "uint32", "uint64", "int32", "int64", "int128", "decimal(5,0)", "decimal(7,2)")) {
+            assertAddFilesAccepted(msg(u16Leaf), accepted)
+        }
+        for (rejected in listOf("uint8", "int8", "int16", "decimal(4,0)", "decimal(5,1)", "float32", "float64")) {
+            assertAddFilesRejected(msg(u16Leaf), rejected)
+        }
+
+        for (accepted in listOf("uint32", "uint64", "int64", "int128", "decimal(10,0)", "decimal(12,2)")) {
+            assertAddFilesAccepted(msg(u32Leaf), accepted)
+        }
+        for (rejected in listOf("uint8", "uint16", "int8", "int16", "int32", "decimal(9,0)", "decimal(10,2)", "float32", "float64")) {
+            assertAddFilesRejected(msg(u32Leaf), rejected)
+        }
+
+        for (accepted in listOf("uint64", "int128", "decimal(20,0)", "decimal(22,2)")) {
+            assertAddFilesAccepted(msg(u64Leaf), accepted)
+        }
+        for (rejected in listOf("uint8", "uint16", "uint32", "int8", "int16", "int32", "int64", "decimal(19,0)", "decimal(20,2)", "float32", "float64")) {
+            assertAddFilesRejected(msg(u64Leaf), rejected)
+        }
+
+        // 3) Nested ROW / ARRAY / MAP: signed Parquet into nested unsigned target must fail; valid unsigned widening & signed controls succeed.
+        fun structSchema(fieldLeaf: PrimitiveType) = Types.buildMessage()
+                .addField(Types.optionalGroup().addField(fieldLeaf).named("s"))
+                .named("root")
+        fun listSchema(elemLeaf: PrimitiveType) = Types.buildMessage()
+                .addField(Types.optionalList().element(elemLeaf).named("a"))
+                .named("root")
+        fun mapSchema(keyLeaf: PrimitiveType, valLeaf: PrimitiveType) = Types.buildMessage()
+                .addField(Types.optionalMap().key(keyLeaf).value(valLeaf).named("m"))
+                .named("root")
+
+        val structU8Target = listOf(
+                DucklakeColumn(1L, 1L, null, 0L, 1L, "s", "struct", true, null),
+                DucklakeColumn(2L, 1L, null, 0L, 1L, "u", "uint8", true, 1L))
+        val structI16Target = listOf(
+                DucklakeColumn(1L, 1L, null, 0L, 1L, "s", "struct", true, null),
+                DucklakeColumn(2L, 1L, null, 0L, 1L, "u", "int16", true, 1L))
+        val listU16Target = listOf(
+                DucklakeColumn(1L, 1L, null, 0L, 1L, "a", "list", true, null),
+                DucklakeColumn(2L, 1L, null, 0L, 1L, "element", "uint16", true, 1L))
+        val mapU8U64Target = listOf(
+                DucklakeColumn(1L, 1L, null, 0L, 1L, "m", "map", true, null),
+                DucklakeColumn(2L, 1L, null, 0L, 1L, "key", "uint8", false, 1L),
+                DucklakeColumn(3L, 1L, null, 1L, 1L, "value", "uint64", true, 1L))
+
+        // STRUCT(u INT16) -> STRUCT(u UTINYINT) rejected; STRUCT(u UINT8) -> STRUCT(u UTINYINT/INT16) accepted;
+        // STRUCT(u UINT16) -> STRUCT(u INT16) rejected; STRUCT(u INT16) -> STRUCT(u INT16) signed control accepted.
+        assertAddFilesTreeRejected(
+                structSchema(Types.optional(PrimitiveTypeName.INT32).`as`(LogicalTypeAnnotation.intType(16, true)).named("u")),
+                structU8Target)
+        assertAddFilesTreeAccepted(structSchema(unsignedLeaf("u", PrimitiveTypeName.INT32, 8)), structU8Target)
+        assertAddFilesTreeAccepted(structSchema(unsignedLeaf("u", PrimitiveTypeName.INT32, 8)), structI16Target)
+        assertAddFilesTreeRejected(structSchema(unsignedLeaf("u", PrimitiveTypeName.INT32, 16)), structI16Target)
+        assertAddFilesTreeAccepted(
+                structSchema(Types.optional(PrimitiveTypeName.INT32).`as`(LogicalTypeAnnotation.intType(16, true)).named("u")),
+                structI16Target)
+
+        // ARRAY(INT32) -> ARRAY(USMALLINT) rejected; ARRAY(UINT8/UINT16) -> ARRAY(USMALLINT) accepted; ARRAY(UINT32) rejected.
+        assertAddFilesTreeRejected(
+                listSchema(Types.optional(PrimitiveTypeName.INT32).`as`(LogicalTypeAnnotation.intType(32, true)).named("element")),
+                listU16Target)
+        assertAddFilesTreeAccepted(listSchema(unsignedLeaf("element", PrimitiveTypeName.INT32, 8)), listU16Target)
+        assertAddFilesTreeAccepted(listSchema(unsignedLeaf("element", PrimitiveTypeName.INT32, 16)), listU16Target)
+        assertAddFilesTreeRejected(listSchema(unsignedLeaf("element", PrimitiveTypeName.INT32, 32)), listU16Target)
+
+        // MAP(INT16, UINT64) and MAP(UINT8, DECIMAL(20,0)) -> MAP(UTINYINT, UBIGINT) both rejected; MAP(UINT8, UINT32/UINT64) accepted.
+        assertAddFilesTreeRejected(
+                mapSchema(
+                        Types.required(PrimitiveTypeName.INT32).`as`(LogicalTypeAnnotation.intType(16, true)).named("key"),
+                        unsignedLeaf("value", PrimitiveTypeName.INT64, 64)),
+                mapU8U64Target)
+        assertAddFilesTreeRejected(
+                mapSchema(
+                        Types.required(PrimitiveTypeName.INT32).`as`(LogicalTypeAnnotation.intType(8, false)).named("key"),
+                        Types.optional(PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(9)
+                                .`as`(LogicalTypeAnnotation.decimalType(0, 20)).named("value")),
+                mapU8U64Target)
+        assertAddFilesTreeAccepted(
+                mapSchema(
+                        Types.required(PrimitiveTypeName.INT32).`as`(LogicalTypeAnnotation.intType(8, false)).named("key"),
+                        unsignedLeaf("value", PrimitiveTypeName.INT32, 32)),
+                mapU8U64Target)
+        assertAddFilesTreeAccepted(
+                mapSchema(
+                        Types.required(PrimitiveTypeName.INT32).`as`(LogicalTypeAnnotation.intType(8, false)).named("key"),
+                        unsignedLeaf("value", PrimitiveTypeName.INT64, 64)),
+                mapU8U64Target)
+    }
+
     private fun unsignedLeaf(name: String, physical: PrimitiveTypeName, bits: Int): PrimitiveType =
         Types.optional(physical).`as`(LogicalTypeAnnotation.intType(bits, false)).named(name)
 
@@ -273,6 +402,37 @@ class TestDucklakeUnsignedAdmissionAndCoercion {
                 tableName = "test_schema.t")
         assertThatThrownBy { mapper.map(schema, listOf(column), listOf(column)) }
                 .`as`("add_files %s -> %s", schema, ducklakeColumnType)
+                .isInstanceOf(DucklakeAddFilesException::class.java)
+    }
+
+    private fun assertAddFilesTreeAccepted(
+            schema: org.apache.parquet.schema.MessageType,
+            allColumns: List<DucklakeColumn>) {
+        val topLevel = allColumns.filter { it.parentColumn == null }
+        val mapper = DucklakeAddFilesNameMapper(
+                typeConverter,
+                allowMissing = false,
+                ignoreExtraColumns = false,
+                hivePartitionPath = DucklakeHivePartitionCodec.ParsedHivePath.EMPTY,
+                fileName = "test.parquet",
+                tableName = "test_schema.t")
+        val result = mapper.map(schema, allColumns, topLevel)
+        assertThat(result.leafStatsTargets).isNotEmpty()
+    }
+
+    private fun assertAddFilesTreeRejected(
+            schema: org.apache.parquet.schema.MessageType,
+            allColumns: List<DucklakeColumn>) {
+        val topLevel = allColumns.filter { it.parentColumn == null }
+        val mapper = DucklakeAddFilesNameMapper(
+                typeConverter,
+                allowMissing = false,
+                ignoreExtraColumns = false,
+                hivePartitionPath = DucklakeHivePartitionCodec.ParsedHivePath.EMPTY,
+                fileName = "test.parquet",
+                tableName = "test_schema.t")
+        assertThatThrownBy { mapper.map(schema, allColumns, topLevel) }
+                .`as`("add_files nested %s -> %s", schema, allColumns.map { "${it.columnName}:${it.columnType}" })
                 .isInstanceOf(DucklakeAddFilesException::class.java)
     }
 

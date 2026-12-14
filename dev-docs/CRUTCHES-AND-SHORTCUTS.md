@@ -53,6 +53,8 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   Missing references use the nearest existing parent's file key and the unresolved suffix.
   Final sibling isolation checks a bounded set of candidate file keys and ancestor directory
   keys so a directory alias cannot hide a retained dataset's ownership.
+  Native local sweeps also require Linux mount information and refuse nested mount destinations.
+  Operators must keep the mount namespace stable during a sweep.
   An unpublished connector remains tracked
   until shutdown. The procedure refuses unqualified paths because Trino routes them through
   Hadoop's default filesystem, which can come from classpath resources. `local:///` and `file:///`

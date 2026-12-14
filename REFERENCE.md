@@ -308,6 +308,8 @@ outcomes rather than returning structured result tables.
   nearest existing parent directory and the remaining relative path. The final sibling check
   compares the bounded set of candidate file and ancestor directory keys, including the scan
   root, with sibling ownership. The sweep refuses native paths whose identity cannot be verified.
+  Native local sweeps require readable Linux `/proc/self/mountinfo`. They allow a mount at
+  the verified sweep root, refuse nested mounts, and recheck the mount table before deletion.
   On the same Trino server, `add_files` holds shared storage access from file validation
   through commit; orphan deletion holds exclusive access across the final isolation check.
   `remove_orphan_files` refuses any HDFS location found during isolation checks, including

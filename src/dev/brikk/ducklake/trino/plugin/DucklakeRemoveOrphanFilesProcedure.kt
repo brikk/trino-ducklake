@@ -105,7 +105,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    checks [TrinoFileSystem.directoryExists], and streams lazily via [Files.newDirectoryStream]
  *    while charging every entry and path (including directories and vanished entries) before stat,
  *    rejecting literal backslashes and any symbolic links under the root (even pointing within
- *    root). Unknown local wrappers fail closed without invoking eager `LocalFileIterator`.
+ *    root). The native sweep also refuses nested mounts and checks that the covering mounts
+ *    remain stable before deletion. Unknown local wrappers fail closed without invoking eager `LocalFileIterator`.
  *  - Before live deletion, rechecks a fresh catalog head snapshot and aborts with
  *    [TRANSACTION_CONFLICT] if the head advanced during enumeration (closing the window where an
  *    already-aged file was committed via `add_files` while listing). This is not a cross-engine
@@ -370,6 +371,16 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         checkNotCancelled()
         val orphans = batch.orphans
         val more = if (batch.limitReached) "; limit reached, repeat the call to continue" else ""
+        if (!dryRun && orphans.isNotEmpty()) {
+            // An aged file committed via add_files during enumeration cannot be deleted from a stale snapshot.
+            val currentSnapshotId = catalog.currentSnapshotId
+            if (currentSnapshotId != plan.snapshotId) {
+                throw TrinoException(TRANSACTION_CONFLICT,
+                        "remove_orphan_files aborted because catalog snapshot advanced from ${plan.snapshotId} " +
+                                "to $currentSnapshotId during sweep; no files were deleted")
+            }
+        }
+        batch.mounts?.let { options.localMountTable.verifyUnchanged(it, ::checkNotCancelled) }
         if (orphans.isEmpty()) {
             log.info("remove_orphan_files: no orphans for %s", plan.scopeLabel)
             return
@@ -378,14 +389,6 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             log.info("remove_orphan_files (dry_run): %d orphan file(s) for %s would be deleted%s: %s",
                     orphans.size, plan.scopeLabel, more, orphans)
             return
-        }
-        // Recheck a fresh head snapshot before live deletion so an aged file committed via
-        // add_files during enumeration cannot be deleted from a stale ownership snapshot.
-        val currentSnapshotId = catalog.currentSnapshotId
-        if (currentSnapshotId != plan.snapshotId) {
-            throw TrinoException(TRANSACTION_CONFLICT,
-                    "remove_orphan_files aborted because catalog snapshot advanced from ${plan.snapshotId} " +
-                            "to $currentSnapshotId during sweep; no files were deleted")
         }
         checkNotCancelled()
         try {
@@ -500,12 +503,12 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             val target = resolveLocalDirectoryPath(normalizedRoot, scanLocation)
             // Fail closed on any intermediate/leaf symlink before trusting directoryExists or walking.
             rejectSymlinksUnderRoot(normalizedRoot, target, scanLocation)
-            val exists = fileSystem.directoryExists(scanLocation)
-            if (exists.isPresent && !exists.get()) {
+            val realRoot = normalizedRoot.toRealPath()
+            val realSweepRoot = realRoot.resolve(normalizedRoot.relativize(target))
+            val mounts = options.localMountTable.snapshot(realSweepRoot, ::checkNotCancelled)
+            if (!fileSystem.directoryExists(scanLocation).orElse(true) || !validateLocalTarget(target, realSweepRoot)) {
                 return OrphanBatch(emptyList(), false)
             }
-            val realRoot = validateLocalTarget(normalizedRoot, target, scanLocation)
-                ?: return OrphanBatch(emptyList(), false)
             val context = LocalWalkContext(normalizedRoot, realRoot, plan, collector, stack)
             val rootStream = Files.newDirectoryStream(target)
             stack.addLast(LocalDirFrame(rootStream, rootStream.iterator(), 0))
@@ -518,6 +521,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                 }
                 visitLocalChild(frame.iterator.next(), frame.depth, context)
             }
+            return collector.toBatch().copy(mounts = mounts)
         }
         catch (e: DirectoryIteratorException) {
             throw listFailure(plan.scopeLabel, e)
@@ -530,7 +534,6 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                 runCatching { stack.removeLast().stream.close() }
             }
         }
-        return collector.toBatch()
     }
 
     private fun rejectSymlinksUnderRoot(normalizedRoot: Path, target: Path, scanLocation: Location) {
@@ -548,19 +551,17 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         }
     }
 
-    private fun validateLocalTarget(normalizedRoot: Path, target: Path, scanLocation: Location): Path? {
+    private fun validateLocalTarget(target: Path, realSweepRoot: Path): Boolean {
         if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-            return null
+            return false
         }
         if (!Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
-            throw IOException("Location is not a directory: $scanLocation")
+            throw IOException("Native local scan target is not a directory: $target")
         }
-        val realRoot = normalizedRoot.toRealPath()
-        val expectedRealTarget = realRoot.resolve(normalizedRoot.relativize(target)).normalize()
-        if (target.toRealPath() != expectedRealTarget) {
-            throw symlinkUnsupported(scanLocation.toString())
+        if (target.toRealPath() != realSweepRoot) {
+            throw symlinkUnsupported(target.toString())
         }
-        return realRoot
+        return true
     }
 
     private fun visitLocalChild(child: Path, parentDepth: Int, context: LocalWalkContext) {
@@ -780,6 +781,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
     internal data class EnumerationOptions(
             val maxResolvedPathChars: Long = DEFAULT_MAX_RESOLVED_PATH_CHARS,
             val allowCustomLocalIterator: Boolean = false,
+            val localMountTable: DucklakeLocalMountTable = DucklakeLocalMountTable(),
     )
 
     private class LocalDirFrame(
@@ -852,6 +854,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             val limitReached: Boolean,
             val localFiles: Set<Existing> = emptySet(),
             val localParents: Set<Path> = emptySet(),
+            val mounts: DucklakeLocalMountTable.Snapshot? = null,
     )
 
     companion object {

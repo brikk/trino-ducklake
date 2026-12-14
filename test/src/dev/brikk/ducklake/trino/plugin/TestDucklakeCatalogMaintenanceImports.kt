@@ -38,6 +38,7 @@ import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.IOException
+import java.io.StringReader
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -172,6 +173,83 @@ class TestDucklakeCatalogMaintenanceImports {
     private fun sweepWarehouse(pathIdentity: DucklakeFilePathIdentity) {
         val root = "local:///warehouse/"
         sweepProcedure("self_cat", stubOrphanSweepCatalog(root), sweepConfig().setDataPath(root), pathIdentity)
+                .removeOrphanFiles(session, accessControl, null, null, "7d", false)
+    }
+
+    @Test
+    fun nativeSweepRefusesNestedMountOfSiblingLanceSubdirectory() {
+        val warehouse = Files.createDirectory(tempDir.resolve("warehouse")).toRealPath()
+        val mountPoint = Files.createDirectories(warehouse.resolve("ducklake-alias.lance/data with space\tand\nnewline"))
+        val candidate = agedParquet(mountPoint.resolve("part-0.lance"))
+        val orphan = agedParquet(warehouse.resolve("ducklake-unrelated.parquet"))
+        val siblingConfig = catalogConfig("sibling")
+        JdbcDucklakeCatalog(siblingConfig.toCatalogConfig()).use { sibling ->
+            val dataset = Files.createDirectories(tempDir.resolve("sibling/ducklake-retained.lance"))
+            val data = Files.createDirectory(dataset.resolve("data"))
+            val retained = agedParquet(data.resolve("part-0.lance"))
+            val tableId = createTable(sibling)
+            sibling.commitInsert(tableId, listOf(DucklakeWriteFragment("local:///sibling/ducklake-retained.lance",
+                    false, "lance", Files.size(retained), 0L, 1L, emptyList(), emptyMap(), null, null)))
+            val handle = handle("sibling_cat", sibling, siblingConfig)
+            handle.register()
+            try {
+                val hostMount = mountRecord(1, 0, Path.of("/"), Path.of("/"))
+                val warehouseMount = mountRecord(2, 1, warehouse, warehouse)
+                val namespaceMount = "4 1 0:5 net:[123] /run/netns/unrelated rw - nsfs nsfs rw\n"
+                val covering = hostMount + warehouseMount + namespaceMount
+                val nested = mountRecord(3, 2, data, mountPoint)
+                val reads = AtomicInteger()
+                val mountTables = listOf(
+                        DucklakeLocalMountTable { StringReader(covering + nested) },
+                        DucklakeLocalMountTable {
+                            StringReader(if (reads.getAndIncrement() == 0) covering else covering + nested)
+                        })
+                for (mountTable in mountTables) {
+                    assertTrinoExceptionThrownBy { sweepWarehouse(mountTable) }
+                            .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("nested mount", mountPoint.toString())
+                    assertThat(candidate).exists()
+                    assertThat(orphan).exists()
+                    assertThat(retained).exists()
+                }
+                assertThat(reads.get()).isEqualTo(2)
+
+                // The exact sweep-root mount is allowed once there is no mount below it.
+                sweepWarehouse(DucklakeLocalMountTable { StringReader(covering) })
+                assertThat(candidate).doesNotExist()
+                assertThat(orphan).doesNotExist()
+                assertThat(retained).exists()
+            }
+            finally {
+                handle.unregister()
+            }
+        }
+    }
+
+    @Test
+    fun nativeSweepRequiresVerifiableMountInfo() {
+        val warehouse = Files.createDirectory(tempDir.resolve("warehouse"))
+        val orphan = agedParquet(warehouse.resolve("ducklake-orphan.parquet"))
+        val mountTables = listOf(
+                DucklakeLocalMountTable { throw IOException("mountinfo unavailable") },
+                DucklakeLocalMountTable { StringReader("incomplete mount table") },
+                DucklakeLocalMountTable { StringReader("1 0 0:1 / /invalid\\057escape rw - ext4 /dev/source rw\n") })
+        for (mountTable in mountTables) {
+            assertTrinoExceptionThrownBy { sweepWarehouse(mountTable) }
+                    .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("cannot verify mount table")
+            assertThat(orphan).exists()
+        }
+    }
+
+    private fun mountRecord(id: Int, parent: Int, sourceRoot: Path, destination: Path): String =
+        "$id $parent 0:1 ${escapeMountPath(sourceRoot)} ${escapeMountPath(destination)} rw shared:1 - ext4 /dev/source rw\n"
+
+    private fun escapeMountPath(path: Path): String =
+        path.toString().replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011").replace("\n", "\\012")
+
+    private fun sweepWarehouse(mountTable: DucklakeLocalMountTable) {
+        val root = "local:///warehouse/"
+        sweepProcedure("self_cat", stubOrphanSweepCatalog(root), sweepConfig().setDataPath(root),
+                options = DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(localMountTable = mountTable))
                 .removeOrphanFiles(session, accessControl, null, null, "7d", false)
     }
 
@@ -321,9 +399,11 @@ class TestDucklakeCatalogMaintenanceImports {
             catalog: DucklakeCatalog,
             config: DucklakeConfig,
             pathIdentity: DucklakeFilePathIdentity = DucklakeFilePathIdentity(fsConfig),
+            options: DucklakeRemoveOrphanFilesProcedure.EnumerationOptions =
+                DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(),
     ) =
         DucklakeRemoveOrphanFilesProcedure(
-                catalog, factory, config, pathIdentity, fsConfig, handle(name, catalog, config))
+                catalog, factory, config, pathIdentity, fsConfig, handle(name, catalog, config), options)
 
     private fun sweepConfig() = DucklakeConfig()
             .setMaintenanceAdminUsers("maint_user").setRemoveOrphanFilesStorageRootOwnership("dedicated")

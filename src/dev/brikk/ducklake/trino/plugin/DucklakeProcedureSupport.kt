@@ -24,11 +24,13 @@ import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.SCHEMA_NOT_FOUND
 import io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.ColumnSchema
 import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.connector.SchemaTableName
 import io.trino.spi.procedure.Procedure
 import io.trino.spi.security.AccessDeniedException
+import io.trino.spi.type.VarcharType.VARCHAR
 import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
@@ -223,6 +225,88 @@ internal object DucklakeProcedureSupport {
         catch (_: AccessDeniedException) {
             false
         }
+
+    /**
+     * Fails closed if any active row filter applies to [target]. Trino's
+     * `InjectedConnectorAccessControl` throws `NOT_SUPPORTED` directly when filters exist; the
+     * non-empty check also fails closed for direct [ConnectorAccessControl] implementations.
+     */
+    fun checkNoRowFilters(accessControl: ConnectorAccessControl, target: SchemaTableName) {
+        if (accessControl.getRowFilters(null, target).isNotEmpty()) {
+            throw TrinoException(NOT_SUPPORTED, "Row filtering not supported")
+        }
+    }
+
+    fun hasNoRowFilters(accessControl: ConnectorAccessControl, target: SchemaTableName): Boolean =
+        try {
+            checkNoRowFilters(accessControl, target)
+            true
+        }
+        catch (e: TrinoException) {
+            if (e.errorCode == NOT_SUPPORTED.toErrorCode()) false else throw e
+        }
+        catch (_: AccessDeniedException) {
+            false
+        }
+
+    /**
+     * Fails closed if any active column mask applies to [target] on [columnSchemas]. Trino's
+     * `InjectedConnectorAccessControl` throws `NOT_SUPPORTED` directly when masks exist; the
+     * non-empty check also fails closed for direct [ConnectorAccessControl] implementations.
+     */
+    fun checkNoColumnMasks(
+            accessControl: ConnectorAccessControl,
+            target: SchemaTableName,
+            columnSchemas: List<ColumnSchema>,
+    ) {
+        if (columnSchemas.isEmpty()) {
+            return
+        }
+        if (accessControl.getColumnMasks(null, target, columnSchemas).isNotEmpty()) {
+            throw TrinoException(NOT_SUPPORTED, "Column masking not supported")
+        }
+    }
+
+    fun hasNoColumnMasks(
+            accessControl: ConnectorAccessControl,
+            target: SchemaTableName,
+            columnSchemas: List<ColumnSchema>,
+    ): Boolean =
+        try {
+            checkNoColumnMasks(accessControl, target, columnSchemas)
+            true
+        }
+        catch (e: TrinoException) {
+            if (e.errorCode == NOT_SUPPORTED.toErrorCode()) false else throw e
+        }
+        catch (_: AccessDeniedException) {
+            false
+        }
+
+    /**
+     * Builds Trino [ColumnSchema] descriptors for `getColumnMasks` using O(N) indexed tree
+     * conversion. Falls back to [VARCHAR] for an unconvertible historical DuckLake column type
+     * (e.g. `time_ns`) so column-mask refusal still wins over premature type-conversion errors.
+     */
+    fun columnSchemasForMaskCheck(
+            topLevelColumns: List<DucklakeColumn>,
+            allColumns: List<DucklakeColumn>,
+            typeConverter: DucklakeTypeConverter,
+    ): List<ColumnSchema> {
+        val treeIndex = typeConverter.indexColumnTree(allColumns)
+        return topLevelColumns.map { column ->
+            val type = try {
+                typeConverter.toTrinoType(column, treeIndex)
+            }
+            catch (_: TrinoException) {
+                VARCHAR
+            }
+            ColumnSchema.builder()
+                    .setName(column.columnName)
+                    .setType(type)
+                    .build()
+        }
+    }
 
     /**
      * Returns the first pair of distinct physical column names that fold to the same Trino

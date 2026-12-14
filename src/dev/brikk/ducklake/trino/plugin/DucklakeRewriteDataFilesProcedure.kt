@@ -26,8 +26,11 @@ import dev.brikk.ducklake.catalog.PartialMergedFile
 import dev.brikk.ducklake.trino.plugin.DucklakeRewritePartitionMetadataResolver.CoarsePartitionGroup
 import dev.brikk.ducklake.trino.plugin.DucklakeRewritePartitionMetadataResolver.PartitionGroup
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.authorizedSystemProcedure
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkNoColumnMasks
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkNoRowFilters
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableRewrite
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableUpdateColumns
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.columnSchemasForMaskCheck
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.normalizeTableTarget
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireArg
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireDistinctNormalizedColumnNames
@@ -156,6 +159,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         val tableArg = requireArg(tableName, "table_name")
         val targetRef = normalizeTableTarget(schemaArg, tableArg)
         checkTableRewrite(accessControl, targetRef)
+        checkNoRowFilters(accessControl, targetRef)
         val threshold: Long = parseDataSize(fileSizeThreshold, "file_size_threshold", "100MB")
         val targetSize: Long = parseDataSize(targetFileSize, "target_file_size", "512MB")
 
@@ -165,8 +169,8 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
             val (schema, table) = resolveTable(catalog, schemaArg, tableArg, snapshotId)
             val tableId = table.tableId
 
-            // Authorize every current top-level column before querying data files, deletes, splits,
-            // or converting column types, while keeping a single column-tree read for planning.
+            // Authorize every current top-level column and fail closed on column masks before
+            // querying data files, deletes, splits, or filesystem payloads.
             val rawAllColumns: List<DucklakeColumn> = catalog.getAllColumnsWithParentage(tableId, snapshotId)
             val rawTopLevelColumns: List<DucklakeColumn> = rawAllColumns.filter { it.parentColumn == null }
             requireDistinctNormalizedColumnNames(rawTopLevelColumns, targetRef)
@@ -174,6 +178,10 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                     accessControl,
                     targetRef,
                     rawTopLevelColumns.mapTo(mutableSetOf()) { it.columnName })
+            checkNoColumnMasks(
+                    accessControl,
+                    targetRef,
+                    columnSchemasForMaskCheck(rawTopLevelColumns, rawAllColumns, typeConverter))
 
             val tableDataPath: String = pathResolver.resolveTableDataPath(schema, table)
 

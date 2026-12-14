@@ -31,9 +31,14 @@ import dev.brikk.ducklake.catalog.FlushedInlinedFile
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.authorizedSystemProcedure
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.canRewriteTable
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.canUpdateTableColumns
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkNoColumnMasks
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkNoRowFilters
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableRewrite
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableUpdateColumns
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.columnSchemasForMaskCheck
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.findNormalizedColumnNameCollision
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.hasNoColumnMasks
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.hasNoRowFilters
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.matchesAuthorizedSchemaIdentity
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.matchesAuthorizedTableIdentity
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.normalizeIdentifier
@@ -56,6 +61,7 @@ import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.ColumnSchema
 import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.connector.SchemaTableName
@@ -136,7 +142,11 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         requireSchemaForTable(schemaName, tableName)
         val explicitSingle = !schemaName.isNullOrEmpty() && !tableName.isNullOrEmpty()
         when {
-            explicitSingle -> checkTableRewrite(accessControl, normalizeTableTarget(schemaName, tableName))
+            explicitSingle -> {
+                val targetRef = normalizeTableTarget(schemaName, tableName)
+                checkTableRewrite(accessControl, targetRef)
+                checkNoRowFilters(accessControl, targetRef)
+            }
             !schemaName.isNullOrEmpty() -> accessControl.checkCanShowTables(null, normalizeIdentifier(schemaName))
             else -> accessControl.checkCanShowSchemas(null)
         }
@@ -186,7 +196,10 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         return tables
                 .filter { normalizeTableTarget(schema.schemaName, it.tableName) in visible }
                 .filter { matchesAuthorizedTableIdentity(catalog, schema, it, snapshotId) }
-                .filter { canRewriteTable(accessControl, normalizeTableTarget(schema.schemaName, it.tableName)) }
+                .filter { table ->
+                    val targetRef = normalizeTableTarget(schema.schemaName, table.tableName)
+                    canRewriteTable(accessControl, targetRef) && hasNoRowFilters(accessControl, targetRef)
+                }
                 .map { schema to it }
     }
 
@@ -237,6 +250,10 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             if (!authorizeColumnUpdate(accessControl, targetRef, currentColumnNames, failOnDenied = failOnPartitioned)) {
                 return@queryReadSession null
             }
+            val currentMaskSchemas = columnSchemasForMaskCheck(currentTopLevel, currentAllColumns, typeConverter)
+            if (!authorizeNoColumnMasks(accessControl, targetRef, currentMaskSchemas, failOnDenied = failOnPartitioned)) {
+                return@queryReadSession null
+            }
 
             val versionMetadata = loadAuthorizedVersionMetadata(
                     accessControl,
@@ -245,6 +262,7 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                     targetRef,
                     snapshotId,
                     currentColumnNames,
+                    currentMaskSchemas,
                     allColumnsBySnapshot,
                     failOnDenied = failOnPartitioned)
                     ?: return@queryReadSession null
@@ -296,12 +314,14 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             targetRef: SchemaTableName,
             snapshotId: Long,
             currentColumnNames: Set<String>,
+            currentMaskSchemas: List<ColumnSchema>,
             allColumnsBySnapshot: MutableMap<Long, List<DucklakeColumn>>,
             failOnDenied: Boolean,
     ): List<VersionMetadata>? {
         val tableId = table.tableId
         val versionMetadata = mutableListOf<VersionMetadata>()
         val authorizedColumns = LinkedHashSet(currentColumnNames)
+        val authorizedMaskKeys = currentMaskSchemas.mapTo(LinkedHashSet()) { it.name to it.type }
         var afterSchemaVersion: Long? = null
         while (true) {
             val remaining = MAX_INLINE_SCHEMA_VERSIONS - versionMetadata.size
@@ -328,6 +348,15 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
                     }
                     authorizedColumns.addAll(newColumns)
                 }
+                val historicalMaskSchemas = columnSchemasForMaskCheck(
+                        metadata.rawTopLevelColumns, metadata.allColumns, typeConverter)
+                val uncheckedMasks = historicalMaskSchemas.filter { (it.name to it.type) !in authorizedMaskKeys }
+                if (uncheckedMasks.isNotEmpty()) {
+                    if (!authorizeNoColumnMasks(accessControl, targetRef, uncheckedMasks, failOnDenied)) {
+                        return null
+                    }
+                    uncheckedMasks.forEach { authorizedMaskKeys.add(it.name to it.type) }
+                }
                 versionMetadata += metadata
             }
             if (page.size < limit) {
@@ -335,6 +364,22 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             }
             afterSchemaVersion = page.last().schemaVersion
         }
+    }
+
+    private fun authorizeNoColumnMasks(
+            accessControl: ConnectorAccessControl,
+            targetRef: SchemaTableName,
+            columnSchemas: List<ColumnSchema>,
+            failOnDenied: Boolean,
+    ): Boolean {
+        if (columnSchemas.isEmpty()) {
+            return true
+        }
+        if (failOnDenied) {
+            checkNoColumnMasks(accessControl, targetRef, columnSchemas)
+            return true
+        }
+        return hasNoColumnMasks(accessControl, targetRef, columnSchemas)
     }
 
     private fun validateColumnNames(

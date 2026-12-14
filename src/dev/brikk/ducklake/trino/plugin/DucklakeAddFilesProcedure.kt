@@ -21,9 +21,13 @@ import dev.brikk.ducklake.catalog.DucklakeFileColumnStats
 import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.DucklakePartitionTransform
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.authorizedSystemProcedure
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkNoColumnMasks
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkNoRowFilters
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkTableInsert
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.columnSchemasForMaskCheck
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.normalizeTableTarget
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireArg
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireDistinctNormalizedColumnNames
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveTable
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingCatalogExceptions
 import io.airlift.slice.Slices.utf8Slice
@@ -122,6 +126,7 @@ class DucklakeAddFilesProcedure @Inject constructor(
         val tableArg = requireArg(tableName, "table_name")
         val targetRef = normalizeTableTarget(schemaArg, tableArg)
         checkTableInsert(accessControl, targetRef)
+        checkNoRowFilters(accessControl, targetRef)
         val filePaths = extractStringArray(requireFiles(fileList, fileFormat))
         val target = catalog.queryReadSession(session.queryId) {
             DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
@@ -129,10 +134,17 @@ class DucklakeAddFilesProcedure @Inject constructor(
             val (schema, table) = resolveTable(catalog, schemaArg, tableArg, snapshotId)
             val tableId = table.tableId
 
-            // Single column-tree read: topLevel has composite types resolved ("struct<...>") for
-            // callers expecting resolved signatures, while all keeps the unmodified parent/child
-            // tree needed for tree-based type conversion and nested name mapping.
-            val columns = DucklakeTableColumns.load(catalog, tableId, snapshotId)
+            // Single column-tree read: fail closed on active column masks before partition lookups
+            // or file I/O, then reuse the same tree for resolved signatures and nested name mapping.
+            val rawAllColumns = catalog.getAllColumnsWithParentage(tableId, snapshotId)
+            val rawTopLevel = rawAllColumns.filter { it.parentColumn == null }
+            requireDistinctNormalizedColumnNames(rawTopLevel, targetRef)
+            checkNoColumnMasks(
+                    accessControl,
+                    targetRef,
+                    columnSchemasForMaskCheck(rawTopLevel, rawAllColumns, typeConverter))
+
+            val columns = DucklakeTableColumns.fromAllColumns(rawAllColumns, catalog::chargePlanningText)
 
             val partitionSpecs: List<DucklakePartitionSpec> = catalog.getPartitionSpecs(tableId, snapshotId)
             val activePartitionSpec: Optional<DucklakePartitionSpec> = activePartitionSpecOf(partitionSpecs)

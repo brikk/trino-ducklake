@@ -187,4 +187,103 @@ class TestDucklakeDecodedValueConverter {
             .isInstanceOf(IllegalArgumentException::class.java)
             .hasMessageContaining("NULL")
     }
+
+    @Test
+    fun decodedBigIntegerAndBigDecimalFloatingPromotionsUseExactIeeeRoundingAndRejectOverflow() {
+        val realType = io.trino.spi.type.RealType.REAL
+        val doubleType = io.trino.spi.type.DoubleType.DOUBLE
+        val maxFiniteFloatInt = java.math.BigInteger("340282356779733661637539395458142568447")
+        val overflowFloatInt = java.math.BigInteger("340282356779733661637539395458142568448")
+        val u64Max = java.math.BigInteger("18446744073709551615")
+        val hugeMax = java.math.BigInteger.ONE.shiftLeft(127).subtract(java.math.BigInteger.ONE)
+        val hugeMin = java.math.BigInteger.ONE.shiftLeft(127).negate()
+
+        // Exact IEEE-754 round-to-nearest-even for BigInteger -> REAL and DOUBLE (ties to even).
+        assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(java.math.BigInteger.valueOf(16_777_217L), realType) as Long).toInt()))
+            .isEqualTo(16_777_216.0f)
+        assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(java.math.BigInteger.valueOf(16_777_219L), realType) as Long).toInt()))
+            .isEqualTo(16_777_220.0f)
+        assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(u64Max, realType) as Long).toInt()))
+            .isEqualTo(DucklakeParquetPromotedCoercion.unsignedLongToFloat(-1L))
+        assertThat(DucklakeDecodedValueConverter.convert(u64Max, doubleType))
+            .isEqualTo(DucklakeParquetPromotedCoercion.unsignedLongToDouble(-1L))
+        assertThat(DucklakeDecodedValueConverter.convert(hugeMax, doubleType)).isEqualTo(hugeMax.toDouble())
+        assertThat(DucklakeDecodedValueConverter.convert(hugeMin, doubleType)).isEqualTo(hugeMin.toDouble())
+        assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(maxFiniteFloatInt, realType) as Long).toInt()))
+            .isEqualTo(Float.MAX_VALUE)
+
+        // Exact IEEE-754 round-to-nearest-even for BigDecimal -> REAL and DOUBLE.
+        assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(java.math.BigDecimal("0.100000"), realType) as Long).toInt()))
+            .isEqualTo(0.1f)
+        assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(java.math.BigDecimal("16777217.000"), realType) as Long).toInt()))
+            .isEqualTo(16_777_216.0f)
+        assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(java.math.BigDecimal("16777219.000"), realType) as Long).toInt()))
+            .isEqualTo(16_777_220.0f)
+        assertThat(DucklakeDecodedValueConverter.convert(java.math.BigDecimal("9007199254740993.000000"), doubleType))
+            .isEqualTo(9007199254740992.0)
+
+        // Finite -> Infinity overflow must fail loudly with NUMERIC_VALUE_OUT_OF_RANGE, never return Infinity.
+        for (badReal in listOf<Any>(
+            overflowFloatInt,
+            overflowFloatInt.negate(),
+            java.math.BigDecimal(overflowFloatInt),
+            java.math.BigDecimal(overflowFloatInt.negate()),
+        )) {
+            assertThatThrownBy { DucklakeDecodedValueConverter.convert(badReal, realType) }
+                .isInstanceOfSatisfying(io.trino.spi.TrinoException::class.java) {
+                    assertThat(it.errorCode).isEqualTo(io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE.toErrorCode())
+                }
+        }
+        for (badDouble in listOf<Any>(
+            java.math.BigInteger.TEN.pow(309),
+            java.math.BigInteger.TEN.pow(309).negate(),
+            java.math.BigDecimal("1e309"),
+            java.math.BigDecimal("-1e309"),
+        )) {
+            assertThatThrownBy { DucklakeDecodedValueConverter.convert(badDouble, doubleType) }
+                .isInstanceOfSatisfying(io.trino.spi.TrinoException::class.java) {
+                    assertThat(it.errorCode).isEqualTo(io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE.toErrorCode())
+                }
+        }
+
+        // Non-finite Float/Double values are preserved; narrowing Double -> REAL stays rejected.
+        assertThat(java.lang.Float.intBitsToFloat((DucklakeDecodedValueConverter.convert(Float.POSITIVE_INFINITY, realType) as Long).toInt()))
+            .isEqualTo(Float.POSITIVE_INFINITY)
+        assertThat(DucklakeDecodedValueConverter.convert(Float.NEGATIVE_INFINITY, doubleType))
+            .isEqualTo(Double.NEGATIVE_INFINITY)
+        assertThat(DucklakeDecodedValueConverter.convert(Double.POSITIVE_INFINITY, doubleType))
+            .isEqualTo(Double.POSITIVE_INFINITY)
+        assertThatThrownBy { DucklakeDecodedValueConverter.convert(1.5, realType) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+
+        // Shared Parquet DECIMAL -> REAL / DOUBLE coercion (used for post-flush promoted Parquet reads).
+        val shortDecLeaf = org.apache.parquet.schema.Types.optional(
+            org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64,
+        ).`as`(org.apache.parquet.schema.LogicalTypeAnnotation.decimalType(3, 18)).named("d_short")
+        val longDecLeaf = org.apache.parquet.schema.Types.optional(
+            org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY,
+        ).length(16).`as`(org.apache.parquet.schema.LogicalTypeAnnotation.decimalType(6, 38)).named("d_long")
+
+        val shortToReal = DucklakeParquetPromotedCoercion.primitiveCoercion(realType, shortDecLeaf)!!
+        val shortType = shortToReal.readType as io.trino.spi.type.DecimalType
+        val shortBlock = shortType.createBlockBuilder(null, 3).also {
+            shortType.writeLong(it, 16_777_217_000L)
+            shortType.writeLong(it, 16_777_219_000L)
+            it.appendNull()
+        }.build()
+        val coercedShort = shortToReal.coerce(shortBlock)
+        assertThat(realType.getFloat(coercedShort, 0)).isEqualTo(16_777_216.0f)
+        assertThat(realType.getFloat(coercedShort, 1)).isEqualTo(16_777_220.0f)
+        assertThat(coercedShort.isNull(2)).isTrue()
+
+        val longToDouble = DucklakeParquetPromotedCoercion.primitiveCoercion(doubleType, longDecLeaf)!!
+        val longType = longToDouble.readType as io.trino.spi.type.DecimalType
+        val longBlock = longType.createBlockBuilder(null, 2).also {
+            longType.writeObject(it, io.trino.spi.type.Int128.valueOf(java.math.BigInteger("9007199254740993000000")))
+            longType.writeObject(it, io.trino.spi.type.Int128.valueOf(java.math.BigInteger("9007199254740995000000")))
+        }.build()
+        val coercedLong = longToDouble.coerce(longBlock)
+        assertThat(doubleType.getDouble(coercedLong, 0)).isEqualTo(9007199254740992.0)
+        assertThat(doubleType.getDouble(coercedLong, 1)).isEqualTo(9007199254740996.0)
+    }
 }

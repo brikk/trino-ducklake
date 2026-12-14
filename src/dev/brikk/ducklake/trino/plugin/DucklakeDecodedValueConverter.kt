@@ -187,12 +187,17 @@ internal object DucklakeDecodedValueConverter {
     private fun toFloat(value: Any): Float = when (value) {
         is Float -> value
         is Byte, is Short, is Int, is Long -> (value as Number).toFloat()
+        is BigInteger -> DucklakeParquetPromotedCoercion.bigIntegerToFloat(value)
+        is BigDecimal -> DucklakeParquetPromotedCoercion.bigDecimalToFloat(value)
         else -> throw IllegalArgumentException("Expected decoded REAL, got ${value.javaClass.name}")
     }
 
     private fun toDouble(value: Any): Double = when (value) {
         is Double -> value
-        is Float, is Byte, is Short, is Int, is Long, is BigDecimal -> (value as Number).toDouble()
+        is Float -> value.toDouble()
+        is Byte, is Short, is Int, is Long -> (value as Number).toDouble()
+        is BigInteger -> DucklakeParquetPromotedCoercion.bigIntegerToDouble(value)
+        is BigDecimal -> DucklakeParquetPromotedCoercion.bigDecimalToDouble(value)
         else -> throw IllegalArgumentException("Expected decoded DOUBLE, got ${value.javaClass.name}")
     }
 

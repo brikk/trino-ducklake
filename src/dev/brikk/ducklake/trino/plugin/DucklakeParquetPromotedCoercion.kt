@@ -28,6 +28,7 @@ import io.trino.spi.type.ArrayType
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.DecimalType
+import io.trino.spi.type.Decimals
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.Int128
 import io.trino.spi.type.IntegerType.INTEGER
@@ -48,12 +49,14 @@ import io.trino.spi.type.VarbinaryType.VARBINARY
 import io.trino.spi.type.VarcharType
 import io.trino.spi.type.VarcharType.VARCHAR
 import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntervalLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation
 import org.apache.parquet.schema.PrimitiveType
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
+import java.math.BigDecimal
 import java.math.BigInteger
 import java.util.Locale
 
@@ -156,8 +159,8 @@ internal object DucklakeParquetPromotedCoercion {
         return when (targetType) {
             TINYINT, SMALLINT, INTEGER, BIGINT -> integerTargetCoercion(targetType, physicalType)
             is DecimalType -> unsignedIntToDecimalCoercion(targetType, physicalType)
-            REAL -> integerToFloatingCoercion(REAL, primitiveName, annotation)
-            DOUBLE -> integerToFloatingCoercion(DOUBLE, primitiveName, annotation)
+            REAL -> numericToFloatingCoercion(REAL, primitiveName, annotation)
+            DOUBLE -> numericToFloatingCoercion(DOUBLE, primitiveName, annotation)
             is TimestampType -> dateToTimestampCoercion(targetType, primitiveName, annotation)
             is TimestampWithTimeZoneType -> timestampMillisToLongTimestampTzCoercion(targetType, primitiveName, annotation)
             is VarcharType -> varcharTargetCoercion(targetType, physicalType)
@@ -231,6 +234,42 @@ internal object DucklakeParquetPromotedCoercion {
                 NOT_SUPPORTED,
                 "Cannot read unsigned Parquet column '${physicalType.name}' ($physicalType) as $targetType: $detail")
     }
+
+    private fun numericToFloatingCoercion(
+            targetType: Type,
+            primitiveName: PrimitiveTypeName,
+            annotation: org.apache.parquet.schema.LogicalTypeAnnotation?): DucklakeBlockCoercion? {
+        if (annotation is DecimalLogicalTypeAnnotation) {
+            return decimalToFloatingCoercion(targetType, primitiveName, annotation)
+        }
+        return integerToFloatingCoercion(targetType, primitiveName, annotation)
+    }
+
+    private fun decimalToFloatingCoercion(
+            targetType: Type,
+            primitiveName: PrimitiveTypeName,
+            annotation: DecimalLogicalTypeAnnotation): DucklakeBlockCoercion? {
+        if (primitiveName !in DECIMAL_PRIMITIVES) {
+            return null
+        }
+        val precision = annotation.precision
+        val scale = annotation.scale
+        if (precision !in 1..Decimals.MAX_PRECISION || scale !in 0..precision) {
+            return null
+        }
+        val readDecimalType = DecimalType.createDecimalType(precision, scale)
+        return when (targetType) {
+            REAL -> DecimalToReal(readDecimalType)
+            DOUBLE -> DecimalToDouble(readDecimalType)
+            else -> null
+        }
+    }
+
+    private val DECIMAL_PRIMITIVES = setOf(
+            PrimitiveTypeName.INT32,
+            PrimitiveTypeName.INT64,
+            PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY,
+            PrimitiveTypeName.BINARY)
 
     private fun integerToFloatingCoercion(
             targetType: Type,
@@ -396,6 +435,72 @@ internal object DucklakeParquetPromotedCoercion {
         if (raw >= 0L) raw.toFloat()
         else ((raw ushr 1) or (raw and 1L)).toFloat() * 2.0f
 
+    /**
+     * Exact IEEE-754 round-to-nearest-even conversion of arbitrary-precision integer to `REAL`,
+     * rejecting finite values that would overflow to `±Infinity`.
+     */
+    internal fun bigIntegerToFloat(value: BigInteger): Float {
+        val result = if (value.signum() >= 0 && value.bitLength() <= 64) {
+            unsignedLongToFloat(value.toLong())
+        }
+        else {
+            value.toFloat()
+        }
+        if (!result.isFinite()) {
+            throw TrinoException(
+                    NUMERIC_VALUE_OUT_OF_RANGE,
+                    "Integer value $value overflows REAL without finite representation")
+        }
+        return result
+    }
+
+    /**
+     * Exact IEEE-754 round-to-nearest-even conversion of arbitrary-precision integer to `DOUBLE`,
+     * rejecting finite values that would overflow to `±Infinity`.
+     */
+    internal fun bigIntegerToDouble(value: BigInteger): Double {
+        val result = if (value.signum() >= 0 && value.bitLength() <= 64) {
+            unsignedLongToDouble(value.toLong())
+        }
+        else {
+            value.toDouble()
+        }
+        if (!result.isFinite()) {
+            throw TrinoException(
+                    NUMERIC_VALUE_OUT_OF_RANGE,
+                    "Integer value $value overflows DOUBLE without finite representation")
+        }
+        return result
+    }
+
+    /**
+     * Exact IEEE-754 round-to-nearest-even conversion of `BigDecimal` to `REAL`, rejecting finite
+     * values that would overflow to `±Infinity`.
+     */
+    internal fun bigDecimalToFloat(value: BigDecimal): Float {
+        val result = value.toFloat()
+        if (!result.isFinite()) {
+            throw TrinoException(
+                    NUMERIC_VALUE_OUT_OF_RANGE,
+                    "Decimal value $value overflows REAL without finite representation")
+        }
+        return result
+    }
+
+    /**
+     * Exact IEEE-754 round-to-nearest-even conversion of `BigDecimal` to `DOUBLE`, rejecting finite
+     * values that would overflow to `±Infinity`.
+     */
+    internal fun bigDecimalToDouble(value: BigDecimal): Double {
+        val result = value.toDouble()
+        if (!result.isFinite()) {
+            throw TrinoException(
+                    NUMERIC_VALUE_OUT_OF_RANGE,
+                    "Decimal value $value overflows DOUBLE without finite representation")
+        }
+        return result
+    }
+
     internal fun dateDaysToEpochMicros(days: Int): Long = try {
         Math.multiplyExact(days.toLong(), MICROS_PER_DAY)
     }
@@ -551,6 +656,40 @@ internal object DucklakeParquetPromotedCoercion {
             else DOUBLE.writeDouble(builder, unsignedLongToDouble(BIGINT.getLong(source, position)))
         }
     }
+
+    private class DecimalToReal(override val readType: DecimalType) : DucklakeBlockCoercion {
+        override val targetType: Type = REAL
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+            }
+            else {
+                REAL.writeFloat(builder, bigDecimalToFloat(readDecimal(readType, source, position)))
+            }
+        }
+    }
+
+    private class DecimalToDouble(override val readType: DecimalType) : DucklakeBlockCoercion {
+        override val targetType: Type = DOUBLE
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+            }
+            else {
+                DOUBLE.writeDouble(builder, bigDecimalToDouble(readDecimal(readType, source, position)))
+            }
+        }
+    }
+
+    private fun readDecimal(type: DecimalType, source: Block, position: Int): BigDecimal =
+        if (type.isShort) {
+            BigDecimal.valueOf(type.getLong(source, position), type.scale)
+        }
+        else {
+            BigDecimal((type.getObject(source, position) as Int128).toBigInteger(), type.scale)
+        }
 
     private class DateToShortTimestamp(override val targetType: TimestampType) : DucklakeBlockCoercion {
         override val readType: Type = DATE

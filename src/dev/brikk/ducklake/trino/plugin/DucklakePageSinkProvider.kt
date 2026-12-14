@@ -83,15 +83,19 @@ class DucklakePageSinkProvider @Inject constructor(
                 .setBatchSize(parquetWriterConfig.batchSize)
                 .build()
 
-        val insertSink = createPageSink(ducklakeMergeHandle.insertHandle, session)
+        // Defer insert-sink construction until the first actual inserted row so pure DELETE and
+        // delete-only MERGE do not build Parquet write schemas or write-side validators (RV-18b).
+        val insertSinkFactory: () -> ConnectorPageSink = {
+            createPageSink(ducklakeMergeHandle.insertHandle, session)
+        }
 
-        // Lineage-preserving rewrites (session write_row_lineage): a SECOND insert
+        // Lineage-preserving rewrites (session write_row_lineage): a SECOND lazy insert
         // sink embeds the original rowid column into UPDATE-rewritten rows.
-        val lineageSink: DucklakePageSink? =
+        val lineageSinkFactory: (() -> ConnectorPageSink)? =
                 if (DucklakeSessionProperties.isWriteRowLineage(session) &&
                         DucklakeSessionProperties.FORMAT_PARQUET.equals(
                                 ducklakeMergeHandle.insertHandle.fileFormat, ignoreCase = true)) {
-                    createPageSink(ducklakeMergeHandle.insertHandle, session, writeRowLineage = true)
+                    { createPageSink(ducklakeMergeHandle.insertHandle, session, writeRowLineage = true) }
                 } else {
                     null
                 }
@@ -105,8 +109,8 @@ class DucklakePageSinkProvider @Inject constructor(
                 fileFormatDataSourceStats,
                 trinoVersion,
                 DucklakeSessionProperties.isWriteDeletionVectors(session),
-                insertSink,
-                lineageSink,
+                insertSinkFactory,
+                lineageSinkFactory,
                 reportMemory)
     }
 

@@ -65,21 +65,54 @@ open class DucklakeMergeSink(
         // When true, tombstones are written as DuckLake puffin deletion-vector (.puffin) files
         // instead of parquet (file_path, pos) delete files (session write_deletion_vectors).
         private val writeDeletionVectors: Boolean,
-        private val insertSink: ConnectorPageSink,
+        /**
+         * Lazily constructs the ordinary insert sink on the first actual inserted row so pure
+         * DELETE and delete-only MERGE never construct an insert sink or touch Parquet write schema
+         * / write-side validators (RV-18b).
+         */
+        private val insertSinkFactory: () -> ConnectorPageSink,
         /**
          * Lineage-preserving mode (session `write_row_lineage`, parquet-only):
-         * UPDATE-rewritten rows are routed to this second sink with one extra
-         * trailing BIGINT channel carrying each row's ORIGINAL rowid, which the
-         * sink embeds as `_ducklake_internal_row_id` (field-id 2147483540).
-         * MERGE-inserted (not-matched) rows keep going to [insertSink] — the
-         * lineage column must be non-null for EVERY row of a carrying file
-         * (readers reject malformed lineage), so the two row kinds
-         * cannot share a file. Null = lineage disabled by the legacy opt-out.
+         * lazily constructs a second insert sink on the first actual UPDATE-rewritten row,
+         * embedding each row's ORIGINAL rowid as `_ducklake_internal_row_id` (field-id 2147483540).
+         * MERGE-inserted (not-matched) rows keep going to [insertSink] — the lineage column must be
+         * non-null for EVERY row of a carrying file (readers reject malformed lineage), so the two
+         * row kinds cannot share a file. Null = lineage disabled by the legacy opt-out.
          */
-        private val lineageInsertSink: ConnectorPageSink? = null,
+        private val lineageInsertSinkFactory: (() -> ConnectorPageSink)? = null,
         private val reportMemory: (Long) -> Unit = {})
     : ConnectorMergeSink
 {
+    private var insertSink: ConnectorPageSink? = null
+    private var lineageInsertSink: ConnectorPageSink? = null
+
+    constructor(
+            mergeHandle: DucklakeMergeTableHandle,
+            fileSystem: TrinoFileSystem,
+            deleteFragmentCodec: JsonCodec<DucklakeDeleteFragment>,
+            writerOptions: ParquetWriterOptions,
+            parquetReaderOptions: ParquetReaderOptions,
+            fileFormatDataSourceStats: FileFormatDataSourceStats,
+            trinoVersion: String,
+            writeDeletionVectors: Boolean,
+            insertSink: ConnectorPageSink,
+            lineageInsertSink: ConnectorPageSink? = null,
+            reportMemory: (Long) -> Unit = {}) : this(
+            mergeHandle,
+            fileSystem,
+            deleteFragmentCodec,
+            writerOptions,
+            parquetReaderOptions,
+            fileFormatDataSourceStats,
+            trinoVersion,
+            writeDeletionVectors,
+            insertSinkFactory = { insertSink },
+            lineageInsertSinkFactory = lineageInsertSink?.let { sink -> { sink } },
+            reportMemory = reportMemory) {
+        this.insertSink = insertSink
+        this.lineageInsertSink = lineageInsertSink
+    }
+
     private val dataColumnCount: Int = mergeHandle.insertHandle.columns.size
 
     private val deletesByDataFile: MutableMap<Long, MutableList<Long>> = mutableMapOf()
@@ -88,23 +121,38 @@ open class DucklakeMergeSink(
     // physical and resolves directly by data_file_id, without synthesizing catalog row-ID ranges.
     private val filesById: Map<Long, DataFileRange> = mergeHandle.dataFileRanges.associateBy { it.dataFileId }
 
+    private fun getOrCreateInsertSink(): ConnectorPageSink =
+        insertSink ?: insertSinkFactory().also { insertSink = it }
+
+    private fun getOrCreateLineageInsertSink(): ConnectorPageSink {
+        val factory = checkNotNull(lineageInsertSinkFactory) { "Lineage insert sink factory not configured" }
+        return lineageInsertSink ?: factory().also { lineageInsertSink = it }
+    }
+
     private fun reportRetainedMemory() {
         // Reserve conservatively for boxed delete positions/list capacity and per-file map entries.
         val deletes = deletesByDataFile.values.sumOf { 128L + 40L * it.size }
         val lineage = lineageBySourceFile.values.sumOf { 128L + 8L * (it?.size ?: 0) }
-        reportMemory(128L * filesById.size + deletes + lineage + insertSink.memoryUsage + (lineageInsertSink?.memoryUsage ?: 0L))
+        reportMemory(
+            128L * filesById.size + deletes + lineage +
+                (insertSink?.memoryUsage ?: 0L) + (lineageInsertSink?.memoryUsage ?: 0L),
+        )
     }
 
     override fun storeMergedRows(page: Page) {
         val mergePage: MergePage = MergePage.createDeleteAndInsertPages(page, dataColumnCount)
 
         mergePage.deletionsPage.ifPresent { p -> this.processDeletes(p) }
-        if (lineageInsertSink == null) {
-            mergePage.insertionsPage.ifPresent { insertPage -> insertSink.appendPage(insertPage) }
+        if (lineageInsertSinkFactory == null) {
+            mergePage.insertionsPage.ifPresent { insertPage ->
+                if (insertPage.positionCount > 0) {
+                    getOrCreateInsertSink().appendPage(insertPage)
+                }
+            }
             reportRetainedMemory()
             return
         }
-        routeInsertsWithLineage(page, lineageInsertSink)
+        routeInsertsWithLineage(page)
         reportRetainedMemory()
     }
 
@@ -117,7 +165,7 @@ open class DucklakeMergeSink(
      * UPDATE_INSERT directly; never rely on adjacency. Plain not-matched inserts carry a null row
      * ID and go to the ordinary insert sink.
      */
-    private fun routeInsertsWithLineage(page: Page, lineageSink: ConnectorPageSink) {
+    private fun routeInsertsWithLineage(page: Page) {
         val opBlock: Block = page.getBlock(dataColumnCount)
         val rowIdBlock: Block = page.getBlock(page.channelCount - 1)
         val plainPositions = mutableListOf<Int>()
@@ -128,6 +176,8 @@ open class DucklakeMergeSink(
                 ConnectorMergeSink.INSERT_OPERATION_NUMBER -> plainPositions.add(position)
                 ConnectorMergeSink.UPDATE_INSERT_OPERATION_NUMBER -> {
                     check(!rowIdBlock.isNull(position)) { "update-insert row has no source row ID" }
+                    // Construct/validate the lineage insert sink before reading source files for lineage.
+                    getOrCreateLineageInsertSink()
                     val locator = DucklakeMergeRowId.read(rowIdBlock, position)
                     updatePositions.add(position)
                     // Resolve the logical identity separately so chained updates preserve it.
@@ -137,10 +187,10 @@ open class DucklakeMergeSink(
             }
         }
         if (plainPositions.isNotEmpty()) {
-            insertSink.appendPage(dataOnlyPage(page, plainPositions))
+            getOrCreateInsertSink().appendPage(dataOnlyPage(page, plainPositions))
         }
         if (updatePositions.isNotEmpty()) {
-            lineageSink.appendPage(withLineageChannel(dataOnlyPage(page, updatePositions), lineage))
+            getOrCreateLineageInsertSink().appendPage(withLineageChannel(dataOnlyPage(page, updatePositions), lineage))
         }
     }
 

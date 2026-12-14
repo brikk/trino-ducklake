@@ -30,6 +30,8 @@ import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.ConnectorMergeSink.DELETE_OPERATION_NUMBER
+import io.trino.spi.connector.ConnectorMergeSink.INSERT_OPERATION_NUMBER
+import io.trino.spi.connector.ConnectorMergeSink.UPDATE_INSERT_OPERATION_NUMBER
 import io.trino.spi.connector.ConnectorPageSink
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.IntegerType.INTEGER
@@ -211,6 +213,113 @@ class TestDucklakeMergeFailures {
         val fatalFirst = AssertionError("lineage invariant")
         val errorAborted = assertIsolatedAbort(fixture, fatalFirst, null)
         assertThat(errorAborted).containsExactly("lineage", "insert")
+    }
+
+    @Test
+    fun deleteOnlyMergeNeverConstructsOrFinishesLazyInsertSinks() {
+        val fixture = Fixture()
+        var insertConstructed = 0
+        var lineageConstructed = 0
+        val sink = DucklakeMergeSink(
+            fixture.handle,
+            MemoryFileSystem(),
+            fixture.deleteCodec,
+            ParquetWriterOptions.builder().build(),
+            ParquetReaderConfig().toParquetReaderOptions(),
+            FileFormatDataSourceStats(),
+            "test",
+            false,
+            insertSinkFactory = {
+                insertConstructed++
+                throw TrinoException(NOT_SUPPORTED, "must not build insert sink for delete-only merge")
+            },
+            lineageInsertSinkFactory = {
+                lineageConstructed++
+                throw TrinoException(NOT_SUPPORTED, "must not build lineage sink for delete-only merge")
+            })
+        sink.storeMergedRows(deletePage())
+        val fragments = sink.finish().get()
+        assertThat(insertConstructed).isEqualTo(0)
+        assertThat(lineageConstructed).isEqualTo(0)
+        assertThat(fragments.map { DucklakeMergeFragment.fromSlice(it).kind })
+            .containsExactly(DucklakeMergeFragment.Kind.DELETE)
+        sink.abort()
+        assertThat(insertConstructed).isEqualTo(0)
+        assertThat(lineageConstructed).isEqualTo(0)
+    }
+
+    @Test
+    fun lazyInsertSinksAreCreatedOnlyForRowKindReceived() {
+        val fixture = Fixture()
+        val insertJson = fixture.writeCodec.toJson(fixture.insert)
+        var plainConstructed = 0
+        var lineageConstructed = 0
+        var plainFinished = 0
+        var lineageFinished = 0
+        fun trackingSink(onFinish: () -> Unit): ConnectorPageSink =
+            Proxy.newProxyInstance(ConnectorPageSink::class.java.classLoader, arrayOf(ConnectorPageSink::class.java)) { _, method, _ ->
+                when (method.name) {
+                    "appendPage" -> CompletableFuture.completedFuture(null)
+                    "finish" -> {
+                        onFinish()
+                        CompletableFuture.completedFuture(listOf(utf8Slice(insertJson)))
+                    }
+                    "abort" -> Unit
+                    "getMemoryUsage" -> 0L
+                    else -> error("Unexpected insert sink call ${method.name}")
+                }
+            } as ConnectorPageSink
+
+        val plainOnlySink = DucklakeMergeSink(
+            fixture.handle,
+            MemoryFileSystem(),
+            fixture.deleteCodec,
+            ParquetWriterOptions.builder().build(),
+            ParquetReaderConfig().toParquetReaderOptions(),
+            FileFormatDataSourceStats(),
+            "test",
+            false,
+            insertSinkFactory = {
+                plainConstructed++
+                trackingSink { plainFinished++ }
+            },
+            lineageInsertSinkFactory = {
+                lineageConstructed++
+                trackingSink { lineageFinished++ }
+            })
+        plainOnlySink.storeMergedRows(Page(
+            writeNativeValue(BIGINT, 42L),
+            writeNativeValue(TINYINT, INSERT_OPERATION_NUMBER.toLong()),
+            writeNativeValue(INTEGER, 0L),
+            DucklakeMergeRowId.TYPE.createNullBlock()))
+        val plainFragments = plainOnlySink.finish().get()
+        assertThat(plainConstructed).isEqualTo(1)
+        assertThat(plainFinished).isEqualTo(1)
+        assertThat(lineageConstructed).isEqualTo(0)
+        assertThat(lineageFinished).isEqualTo(0)
+        assertThat(plainFragments.map { DucklakeMergeFragment.fromSlice(it).kind })
+            .containsExactly(DucklakeMergeFragment.Kind.INSERT)
+
+        // When insert factory fails on unsupported column type, first actual inserted row surfaces NOT_SUPPORTED.
+        val unsupported = TrinoException(NOT_SUPPORTED, "unsupported write column")
+        val failingSink = DucklakeMergeSink(
+            fixture.handle,
+            MemoryFileSystem(),
+            fixture.deleteCodec,
+            ParquetWriterOptions.builder().build(),
+            ParquetReaderConfig().toParquetReaderOptions(),
+            FileFormatDataSourceStats(),
+            "test",
+            false,
+            insertSinkFactory = { throw unsupported },
+            lineageInsertSinkFactory = { throw unsupported })
+        assertThatThrownBy {
+            failingSink.storeMergedRows(Page(
+                writeNativeValue(BIGINT, 99L),
+                writeNativeValue(TINYINT, UPDATE_INSERT_OPERATION_NUMBER.toLong()),
+                writeNativeValue(INTEGER, 0L),
+                DucklakeMergeRowId.block(7, writeNativeValue(BIGINT, 0L))))
+        }.isSameAs(unsupported)
     }
 
     private fun assertIsolatedAbort(fixture: Fixture, lineageFailure: Throwable, insertFailure: Throwable?): List<String> {

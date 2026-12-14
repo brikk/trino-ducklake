@@ -168,6 +168,8 @@ internal class TestDucklakeUint128MapKeyCrossEngine : AbstractDucklakeCrossEngin
     fun compositeUint128MapKeysRejectedAsNotSupportedWhileCompositeControlsSucceed() {
         val intervalCompName = "rv19a_comp_u128_interval"
         val intervalComp = "test_schema.$intervalCompName"
+        val intervalCompMergeName = "rv19a_comp_u128_merge_delete"
+        val intervalCompMerge = "test_schema.$intervalCompMergeName"
         val arrayCompName = "rv19a_comp_u128_array"
         val arrayComp = "test_schema.$arrayCompName"
         val nestedCompName = "rv19a_comp_u128_nested"
@@ -184,21 +186,56 @@ internal class TestDucklakeUint128MapKeyCrossEngine : AbstractDucklakeCrossEngin
                 "CREATE TABLE ducklake_db.$intervalComp (id INTEGER, comp MAP(STRUCT(u UHUGEINT, d INTERVAL), INTEGER))",
                 "CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
                     "schema => 'test_schema', table_name => '$intervalCompName')",
-                "INSERT INTO ducklake_db.$intervalComp VALUES (1, MAP([{'u': 1::UHUGEINT, 'd': INTERVAL '1 day'}], [10]))",
+                "INSERT INTO ducklake_db.$intervalComp VALUES " +
+                    "(1, MAP([{'u': 1::UHUGEINT, 'd': INTERVAL '1 day'}], [10])), " +
+                    "(2, MAP([{'u': 2::UHUGEINT, 'd': INTERVAL '2 days'}], [20])), " +
+                    "(3, MAP([{'u': 3::UHUGEINT, 'd': INTERVAL '3 days'}], [30]))",
+            )
+            // Schema-evolved table with composite uint128 MAP key column (existing file has no physical DOUBLE column,
+            // allowing Trino MERGE's full-row scan to exercise delete-only MERGE end-to-end).
+            duckdb(
+                "CREATE TABLE ducklake_db.$intervalCompMerge (id INTEGER)",
+                "CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                    "schema => 'test_schema', table_name => '$intervalCompMergeName')",
+                "INSERT INTO ducklake_db.$intervalCompMerge VALUES (1), (2), (3)",
+                "ALTER TABLE ducklake_db.$intervalCompMerge ADD COLUMN comp MAP(STRUCT(u UHUGEINT, d INTERVAL), INTEGER)",
             )
             duckdb(
                 "CREATE TABLE ducklake_db.$arrayComp (id INTEGER, comp MAP(UHUGEINT[], INTEGER))",
                 "CREATE TABLE ducklake_db.$nestedComp (id INTEGER, wrap STRUCT(comp MAP(STRUCT(u UHUGEINT, tag VARCHAR), INTEGER)))",
             )
 
+            // Pure DELETE on DuckDB-populated composite uint128 MAP key table succeeds with zero new data files.
+            val dataFilesBeforeDeletes = allDataParquetFilesInDataDir()
+            computeActual("DELETE FROM $intervalComp WHERE id = 2")
+            assertThat(allDataParquetFilesInDataDir()).isEqualTo(dataFilesBeforeDeletes)
+            assertDuckdbLong("SELECT count(*) FROM ducklake_db.$intervalComp", 2L)
+            assertDuckdbLong("SELECT comp[{'u': 1::UHUGEINT, 'd': INTERVAL '1 day'}]::BIGINT FROM ducklake_db.$intervalComp WHERE id = 1", 10L)
+            assertDuckdbLong("SELECT comp[{'u': 3::UHUGEINT, 'd': INTERVAL '3 days'}]::BIGINT FROM ducklake_db.$intervalComp WHERE id = 3", 30L)
+
+            // Pure DELETE and delete-only MERGE (with an inactive WHEN NOT MATCHED THEN INSERT branch) succeed on
+            // the composite uint128 MAP key table without constructing any insert sink or writing data files.
+            computeActual("DELETE FROM $intervalCompMerge WHERE id = 1")
+            computeActual(
+                "MERGE INTO $intervalCompMerge t USING (VALUES (2)) AS src(id) ON t.id = src.id " +
+                    "WHEN MATCHED THEN DELETE " +
+                    "WHEN NOT MATCHED THEN INSERT (id, comp) VALUES (src.id, MAP(" +
+                    "ARRAY[CAST(ROW('1', '1 day') AS ROW(u VARCHAR, d VARCHAR))], ARRAY[1]))",
+            )
+            assertThat(allDataParquetFilesInDataDir()).isEqualTo(dataFilesBeforeDeletes)
+            assertThat(computeActual("SELECT id FROM $intervalCompMerge ORDER BY id").materializedRows.map { it.getField(0) })
+                .containsExactly(3)
+            assertDuckdbLong("SELECT count(*) FROM ducklake_db.$intervalCompMerge", 1L)
+            assertDuckdbLong("SELECT id::BIGINT FROM ducklake_db.$intervalCompMerge", 3L)
+
             val snapBeforeReject = currentSnapshotId()
             val filesBeforeReject = allParquetFilesInDataDir()
 
-            // Exact ROW('1','1 day') vs ROW('1','1 days') INSERT, single-key INSERT, UPDATE, MERGE, and nested/array shapes
-            // must all fail with NOT_SUPPORTED before writing any file (data or delete) or advancing snapshots.
+            // Exact ROW('1','1 day') vs ROW('1','1 days') INSERT, single-key INSERT, unmatched MERGE INSERT,
+            // and nested/array shapes must fail with NOT_SUPPORTED before writing any file or advancing snapshots.
             assertTrinoExceptionThrownBy {
                 computeActual(
-                    "INSERT INTO $intervalComp VALUES (2, MAP(" +
+                    "INSERT INTO $intervalComp VALUES (4, MAP(" +
                         "ARRAY[CAST(ROW('1', '1 day') AS ROW(u VARCHAR, d VARCHAR)), " +
                         "CAST(ROW('1', '1 days') AS ROW(u VARCHAR, d VARCHAR))], ARRAY[10, 20]))",
                 )
@@ -206,24 +243,17 @@ internal class TestDucklakeUint128MapKeyCrossEngine : AbstractDucklakeCrossEngin
 
             assertTrinoExceptionThrownBy {
                 computeActual(
-                    "INSERT INTO $intervalComp VALUES (3, MAP(" +
+                    "INSERT INTO $intervalComp VALUES (5, MAP(" +
                         "ARRAY[CAST(ROW('1', '1 day') AS ROW(u VARCHAR, d VARCHAR))], ARRAY[10]))",
                 )
             }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("composite MAP key")
 
             assertTrinoExceptionThrownBy {
                 computeActual(
-                    "UPDATE $intervalComp SET comp = MAP(" +
-                        "ARRAY[CAST(ROW('1', '1 day') AS ROW(u VARCHAR, d VARCHAR)), " +
-                        "CAST(ROW('1', '1 days') AS ROW(u VARCHAR, d VARCHAR))], ARRAY[10, 20]) WHERE id = 1",
-                )
-            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("composite MAP key")
-
-            assertTrinoExceptionThrownBy {
-                computeActual(
-                    "MERGE INTO $intervalComp t USING (VALUES (99)) AS src(id) ON t.id = src.id " +
+                    "MERGE INTO $intervalCompMerge t USING (VALUES (99)) AS src(id) ON t.id = src.id " +
                         "WHEN NOT MATCHED THEN INSERT (id, comp) VALUES (src.id, MAP(" +
-                        "ARRAY[CAST(ROW('1', '1 day') AS ROW(u VARCHAR, d VARCHAR))], ARRAY[1]))",
+                        "ARRAY[CAST(ROW('1', '1 day') AS ROW(u VARCHAR, d VARCHAR)), " +
+                        "CAST(ROW('1', '1 days') AS ROW(u VARCHAR, d VARCHAR))], ARRAY[10, 20]))",
                 )
             }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("composite MAP key")
 
@@ -249,7 +279,23 @@ internal class TestDucklakeUint128MapKeyCrossEngine : AbstractDucklakeCrossEngin
 
             assertThat(currentSnapshotId()).isEqualTo(snapBeforeReject)
             assertThat(allParquetFilesInDataDir()).isEqualTo(filesBeforeReject)
-            assertDuckdbLong("SELECT count(*) FROM ducklake_db.$intervalComp", 1L)
+
+            // UPDATE with actual inserted row is also rejected with zero data files, zero catalog delete rows, zero snapshots.
+            val dataFilesBeforeUpdate = allDataParquetFilesInDataDir()
+            val deleteRowsBeforeUpdate = catalogDeleteFileCount()
+            assertTrinoExceptionThrownBy {
+                computeActual(
+                    "UPDATE $intervalCompMerge SET comp = MAP(" +
+                        "ARRAY[CAST(ROW('1', '1 day') AS ROW(u VARCHAR, d VARCHAR)), " +
+                        "CAST(ROW('1', '1 days') AS ROW(u VARCHAR, d VARCHAR))], ARRAY[10, 20]) WHERE id = 3",
+                )
+            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("composite MAP key")
+
+            assertThat(currentSnapshotId()).isEqualTo(snapBeforeReject)
+            assertThat(allDataParquetFilesInDataDir()).isEqualTo(dataFilesBeforeUpdate)
+            assertThat(catalogDeleteFileCount()).isEqualTo(deleteRowsBeforeUpdate)
+            assertDuckdbLong("SELECT count(*) FROM ducklake_db.$intervalComp", 2L)
+            assertDuckdbLong("SELECT count(*) FROM ducklake_db.$intervalCompMerge", 1L)
 
             // 2) Composite control WITHOUT uint128 in key: MAP(STRUCT(u UTINYINT, tag VARCHAR), INTEGER) succeeds
             // for valid unsigned bounds and still rejects out-of-range u=300.
@@ -288,7 +334,115 @@ internal class TestDucklakeUint128MapKeyCrossEngine : AbstractDucklakeCrossEngin
             tryDropTable(controlComp)
             tryDropTable(nestedComp)
             tryDropTable(arrayComp)
+            tryDropTable(intervalCompMerge)
             tryDropTable(intervalComp)
+        }
+    }
+
+    @Test
+    fun pureDeleteAndDeleteOnlyMergeSucceedOnWriterUnsupportedColumnTypes() {
+        val ts0Name = "rv18b_ts0_delete"
+        val ts0Table = "test_schema.$ts0Name"
+        val timetzName = "rv18b_timetz_delete"
+        val timetzTable = "test_schema.$timetzName"
+        val normalName = "rv18b_normal_merge_ctrl"
+        val normalTable = "test_schema.$normalName"
+        try {
+            // 1) TIMESTAMP_S (timestamp(0)): DuckDB writes Parquet; Trino writer refuses it, but pure DELETE and
+            // delete-only MERGE must succeed without constructing an insert sink.
+            duckdb(
+                "CREATE TABLE ducklake_db.$ts0Table (id INTEGER, ts TIMESTAMP_S)",
+                "CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                    "schema => 'test_schema', table_name => '$ts0Name')",
+                "INSERT INTO ducklake_db.$ts0Table VALUES " +
+                    "(1, TIMESTAMP_S '2024-01-01 00:00:01'), " +
+                    "(2, TIMESTAMP_S '2024-01-02 00:00:02'), " +
+                    "(3, TIMESTAMP_S '2024-01-03 00:00:03')",
+            )
+            val dataFilesBeforeTs0Delete = allDataParquetFilesInDataDir()
+            computeActual("DELETE FROM $ts0Table WHERE id = 1")
+            assertThat(allDataParquetFilesInDataDir()).isEqualTo(dataFilesBeforeTs0Delete)
+            assertThat(computeActual("SELECT id FROM $ts0Table ORDER BY id").materializedRows.map { it.getField(0) })
+                .containsExactly(2, 3)
+
+            // Delete-only MERGE (even with a WHEN NOT MATCHED THEN INSERT clause that receives 0 rows).
+            computeActual(
+                "MERGE INTO $ts0Table t USING (VALUES (2)) AS src(id) ON t.id = src.id " +
+                    "WHEN MATCHED THEN DELETE " +
+                    "WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (src.id, TIMESTAMP '2024-01-09 00:00:00')",
+            )
+            assertThat(allDataParquetFilesInDataDir()).isEqualTo(dataFilesBeforeTs0Delete)
+            assertThat(computeActual("SELECT id FROM $ts0Table ORDER BY id").materializedRows.map { it.getField(0) })
+                .containsExactly(3)
+            assertDuckdbLong("SELECT count(*) FROM ducklake_db.$ts0Table", 1L)
+            assertDuckdbLong("SELECT id::BIGINT FROM ducklake_db.$ts0Table", 3L)
+
+            // Actual INSERT / UPDATE / unmatched MERGE INSERT on TIMESTAMP_S still fail loudly with NOT_SUPPORTED.
+            val snapBeforeTs0Reject = currentSnapshotId()
+            val filesBeforeTs0Reject = allParquetFilesInDataDir()
+            assertTrinoExceptionThrownBy {
+                computeActual("INSERT INTO $ts0Table VALUES (4, TIMESTAMP '2024-01-04 00:00:04')")
+            }.hasErrorCode(NOT_SUPPORTED)
+            assertTrinoExceptionThrownBy {
+                computeActual(
+                    "MERGE INTO $ts0Table t USING (VALUES (99)) AS src(id) ON t.id = src.id " +
+                        "WHEN NOT MATCHED THEN INSERT (id, ts) VALUES (src.id, TIMESTAMP '2024-01-09 00:00:00')",
+                )
+            }.hasErrorCode(NOT_SUPPORTED)
+            assertThat(currentSnapshotId()).isEqualTo(snapBeforeTs0Reject)
+            assertThat(allParquetFilesInDataDir()).isEqualTo(filesBeforeTs0Reject)
+
+            val dataFilesBeforeTs0Update = allDataParquetFilesInDataDir()
+            val deleteRowsBeforeTs0Update = catalogDeleteFileCount()
+            assertTrinoExceptionThrownBy {
+                computeActual("UPDATE $ts0Table SET ts = TIMESTAMP '2024-01-05 00:00:05' WHERE id = 3")
+            }.hasErrorCode(NOT_SUPPORTED)
+            assertThat(currentSnapshotId()).isEqualTo(snapBeforeTs0Reject)
+            assertThat(allDataParquetFilesInDataDir()).isEqualTo(dataFilesBeforeTs0Update)
+            assertThat(catalogDeleteFileCount()).isEqualTo(deleteRowsBeforeTs0Update)
+
+            // 2) TIMETZ (time(6) with time zone): pure DELETE succeeds without constructing any insert sink;
+            // INSERT fails loudly. (MERGE projects all target columns including TIMETZ, which is reader-unsupported.)
+            duckdb(
+                "CREATE TABLE ducklake_db.$timetzTable (id INTEGER, tz TIMETZ)",
+                "CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                    "schema => 'test_schema', table_name => '$timetzName')",
+                "INSERT INTO ducklake_db.$timetzTable VALUES " +
+                    "(1, TIMETZ '10:00:00+00'), " +
+                    "(2, TIMETZ '11:00:00+02'), " +
+                    "(3, TIMETZ '12:00:00-05')",
+            )
+            val dataFilesBeforeTzDelete = allDataParquetFilesInDataDir()
+            computeActual("DELETE FROM $timetzTable WHERE id = 1")
+            assertThat(allDataParquetFilesInDataDir()).isEqualTo(dataFilesBeforeTzDelete)
+            assertDuckdbLong("SELECT count(*) FROM ducklake_db.$timetzTable", 2L)
+            assertDuckdbLong("SELECT count(*) FROM ducklake_db.$timetzTable WHERE id IN (2, 3)", 2L)
+
+            val snapBeforeTzReject = currentSnapshotId()
+            assertTrinoExceptionThrownBy {
+                computeActual("INSERT INTO $timetzTable VALUES (4, TIME '13:00:00.000000 +00:00')")
+            }.hasErrorCode(NOT_SUPPORTED)
+            assertThat(currentSnapshotId()).isEqualTo(snapBeforeTzReject)
+
+            // 3) Normal MERGE control with DELETE + UPDATE + INSERT branches all active.
+            computeActual("CREATE TABLE $normalTable (id INTEGER, v VARCHAR)")
+            computeActual("INSERT INTO $normalTable VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            computeActual(
+                "MERGE INTO $normalTable t USING (VALUES (1, 'del'), (2, 'upd'), (4, 'ins')) AS src(id, v) " +
+                    "ON t.id = src.id " +
+                    "WHEN MATCHED AND src.v = 'del' THEN DELETE " +
+                    "WHEN MATCHED THEN UPDATE SET v = src.v " +
+                    "WHEN NOT MATCHED THEN INSERT (id, v) VALUES (src.id, src.v)",
+            )
+            assertThat(computeActual("SELECT id, v FROM $normalTable ORDER BY id")
+                .materializedRows.map { it.getField(0) to it.getField(1) })
+                .containsExactly(2 to "upd", 3 to "c", 4 to "ins")
+            assertDuckdbLong("SELECT count(*) FROM ducklake_db.$normalTable", 3L)
+        }
+        finally {
+            tryDropTable(normalTable)
+            tryDropTable(timetzTable)
+            tryDropTable(ts0Table)
         }
     }
 

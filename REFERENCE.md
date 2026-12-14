@@ -296,7 +296,9 @@ outcomes rather than returning structured result tables.
   Before listing or deleting (including `dry_run => true`), it validates canonical storage-root
   non-overlap against each registered DuckLake connector's warehouse, stored schema/table
   versions, retained data and delete files, and scheduled-deletion paths on the same Trino server.
-  Dropping a table does not release its retained files. The check rejects a scan root outside the
+  Dropping a table does not release its retained files. Bounded owner-history checks refuse
+  storage location changes across retained versions, including in the sweeping catalog.
+  The check rejects a scan root outside the
   catalog's dedicated root and fails closed if bounded verification cannot prove isolation.
   Sibling metadata checks support direct PostgreSQL, MySQL, and file-backed DuckDB catalogs.
   Use qualified storage URIs for orphan sweeping. Unqualified paths, including absolute paths,

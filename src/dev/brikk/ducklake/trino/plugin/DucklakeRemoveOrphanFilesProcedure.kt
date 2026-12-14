@@ -33,6 +33,7 @@ import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveCleanupRe
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveCleanupScope
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveSchema
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveTable
+import dev.brikk.ducklake.trino.plugin.DucklakeStorageLocations.Budget
 import io.airlift.log.Logger
 import io.airlift.slice.Slices.utf8Slice
 import io.airlift.units.Duration
@@ -87,6 +88,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    all retained data/delete references ([DucklakeCatalog.listRetainedFileReferencePage]) plus
  *    all scheduled-deletion queue entries including young and undated rows
  *    ([DucklakeCatalog.listScheduledFileReferencePage]).
+ *  - Verifies the sweeping catalog's bounded owner history before using relative references
+ *    and again before deletion. The latest owner row cannot resolve a moved historical location.
  *  - Checks registered sibling connectors' warehouse, retained ownership and scheduled file paths
  *    before enumeration and again afterward under a registration lock held through deletion.
  *    The final check also compares the file keys of native local candidates and their ancestors
@@ -151,6 +154,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             fileSystemConfig: FileSystemConfig,
             options: EnumerationOptions = EnumerationOptions(),
             localRootOverride: Path? = null,
+            ownerHistoryCheckOverride: ((String?, Long, Budget) -> Unit)? = null,
     ) : this(
             catalog,
             fileSystemFactory,
@@ -162,7 +166,8 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                     config = config,
                     fileSystemConfig = fileSystemConfig,
                     fileSystemFactory = fileSystemFactory,
-                    localRootOverride = localRootOverride),
+                    localRootOverride = localRootOverride,
+                    ownerHistoryCheckOverride = ownerHistoryCheckOverride),
             options)
 
     private val minRetention: Duration = config.getRemoveOrphanFilesMinRetention()
@@ -220,7 +225,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         checkNotCancelled()
         val cutoff: Instant = Instant.now().minusMillis(retention.toMillis())
 
-        val isolationBudget = DucklakeSiblingStorageLocations.Budget(
+        val isolationBudget = Budget(
                 batchSize, maxReferenceFiles, options.maxResolvedPathChars, ::checkNotCancelled)
         val plan = storageRootHandle.withSharedStorageAccess {
             planKnownOwnership(session, schemaName, tableName, isolationBudget)
@@ -256,7 +261,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             session: ConnectorSession,
             schemaName: String?,
             tableName: String?,
-            isolationBudget: DucklakeSiblingStorageLocations.Budget,
+            isolationBudget: Budget,
     ): OwnershipPlan = catalog.queryReadSession(session.queryId) {
         checkNotCancelled()
         DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
@@ -275,11 +280,15 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         storageRootHandle.validateOrphanSweepIsolation(root, scanRoot, session.identity, isolationBudget) {
             mounts.value.requireVerifiedBacking(it)
         }
+        // Keep owner-history work bounded separately from the retained-file and listing budgets.
+        val historyBudget = Budget(
+                batchSize, MAX_OWNER_HISTORY_VERSIONS, DEFAULT_MAX_RESOLVED_PATH_CHARS, ::checkNotCancelled)
+        storageRootHandle.verifyOwnHistory(root, snapshotId, historyBudget)
         val localRoot = lazy(LazyThreadSafetyMode.NONE) { storageRootHandle.localRootForComparison(session.identity) }
         val known = KnownOwnership()
         val budget = TraversalBudget(maxReferenceFiles, options.maxResolvedPathChars)
         val rootKey = cleanupKey(scanRoot, localRoot, budget) { mounts.value.requireVerifiedBacking(it) }.path
-        val plan = OwnershipPlan(snapshotId, root, scanRoot, rootKey, scopeLabel, localRoot, known, budget, mounts)
+        val plan = OwnershipPlan(snapshotId, root, scanRoot, rootKey, scopeLabel, localRoot, known, budget, mounts, historyBudget)
         collectRetainedReferences(plan)
         collectScheduledReferences(plan)
         plan
@@ -388,6 +397,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                                 "to $currentSnapshotId during sweep; no files were deleted")
             }
         }
+        storageRootHandle.verifyOwnHistory(plan.catalogRoot, plan.snapshotId, plan.historyBudget)
         if (plan.mounts.isInitialized()) {
             options.localMountTable.verifyUnchanged(plan.mounts.value, batch.nativeSweepRoot, ::checkNotCancelled)
         }
@@ -866,6 +876,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             val known: KnownOwnership,
             val budget: TraversalBudget,
             val mounts: Lazy<DucklakeLocalMountTable.Snapshot>,
+            val historyBudget: Budget,
     ) {
         fun verifyLocalBacking(path: Path) = mounts.value.requireVerifiedBacking(path)
     }
@@ -886,6 +897,9 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
 
         /** Aggregate resolved path character budget (~128 MiB UTF-16) across catalog and FS traversal. */
         internal const val DEFAULT_MAX_RESOLVED_PATH_CHARS: Long = 64L * 1024 * 1024
+
+        /** Aggregate schema and table version rows across the two sweeping-catalog checks. */
+        private const val MAX_OWNER_HISTORY_VERSIONS = 100_000L
 
         /** Bounds local directory nesting depth during lazy streaming traversal. */
         internal const val MAX_LOCAL_DIRECTORY_DEPTH: Int = 64

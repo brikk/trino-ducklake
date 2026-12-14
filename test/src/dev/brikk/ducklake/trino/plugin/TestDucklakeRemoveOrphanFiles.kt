@@ -230,6 +230,61 @@ class TestDucklakeRemoveOrphanFiles : AbstractTestQueryFramework() {
                 .isEqualTo(42)
     }
 
+    @Test
+    fun catalogWideSweepRefusesMovedOwnSchemaWithRetainedRelativeFiles() {
+        val oldSchema = "orphan_owner_before"
+        val renamedSchema = "orphan_owner_after"
+        val movedPath = "orphan_owner_new_location/"
+        val oldTable = "$oldSchema.t"
+        val currentTable = "$renamedSchema.t"
+        computeActual("CREATE SCHEMA $oldSchema")
+        try {
+            computeActual("CREATE TABLE $oldTable AS SELECT 42 AS id")
+            val retainedSnapshot = computeScalar("SELECT max(snapshot_id) FROM $oldSchema.\"t\$snapshots\"") as Long
+            val oldDir = dataDir.resolve("$oldSchema/t")
+            val oldFile = oldDir.resolve(parquetFiles(oldDir).single())
+            Files.setLastModifiedTime(oldFile, FileTime.from(Instant.now().minus(10, ChronoUnit.DAYS)))
+
+            computeActual("ALTER SCHEMA $oldSchema RENAME TO $renamedSchema")
+            val newDir = Files.createDirectories(dataDir.resolve(movedPath).resolve("t"))
+            Files.copy(oldFile, newDir.resolve(oldFile.fileName))
+            setCurrentSchemaLocation(renamedSchema, movedPath)
+            try {
+                val historicalRead = "SELECT id FROM $oldTable FOR VERSION AS OF $retainedSnapshot"
+                assertThat(computeScalar("SELECT id FROM $currentTable")).isEqualTo(42)
+                assertThat(computeScalar(historicalRead)).isEqualTo(42)
+                val orphan = plantOrphan(dataDir, "ducklake-owner-move-orphan.parquet", ageDays = 10)
+
+                assertThatThrownBy {
+                    computeActual("CALL system.remove_orphan_files(dry_run => false)")
+                }.hasMessageContaining("Storage location changed across retained owner versions", "no files were deleted")
+
+                assertThat(oldFile).exists()
+                assertThat(orphan).exists()
+                assertThat(computeScalar(historicalRead)).isEqualTo(42)
+            }
+            finally {
+                setCurrentSchemaLocation(renamedSchema, "$oldSchema/")
+            }
+        }
+        finally {
+            tryDrop(currentTable)
+            tryDrop(oldTable)
+        }
+    }
+
+    private fun setCurrentSchemaLocation(schema: String, path: String) {
+        val pg = checkNotNull(pgServer)
+        DriverManager.getConnection(pg.getJdbcUrl(dbName), pg.getUser(), pg.getPassword()).use { connection ->
+            connection.prepareStatement("UPDATE ducklake_schema SET path = ? WHERE schema_name = ? AND end_snapshot IS NULL")
+                    .use { statement ->
+                        statement.setString(1, path)
+                        statement.setString(2, schema)
+                        check(statement.executeUpdate() == 1)
+                    }
+        }
+    }
+
     /** Scheduled relative paths are rooted at catalog data_path, including young/future and undated queue entries. */
     @Test
     fun catalogWideSweepProtectsCatalogRootRelativeScheduledFile() {

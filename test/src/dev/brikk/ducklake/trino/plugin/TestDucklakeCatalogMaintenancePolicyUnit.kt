@@ -545,9 +545,9 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                                     "VALUES (10000, 'scheduled/ducklake-queued.parquet', true, NULL)")
                 }
             }
-            val locations = DucklakeSiblingStorageLocations(sibling, config)
+            val locations = DucklakeStorageLocations(sibling, config)
             val paths = mutableListOf<String>()
-            val budget = DucklakeSiblingStorageLocations.Budget(1, 20, 10_000) {}
+            val budget = DucklakeStorageLocations.Budget(1, 20, 10_000) {}
             locations.visitRoots(budget) { paths.add(it) }
             assertThat(paths).contains(
                     "$warehouse/", "$warehouse/s/", "$warehouse/s/first/", "$warehouse/s/second/",
@@ -555,11 +555,11 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                     "$warehouse/scheduled/ducklake-queued.parquet")
 
             assertTrinoExceptionThrownBy {
-                locations.visitRoots(DucklakeSiblingStorageLocations.Budget(1, 2, 10_000) {}) {}
-            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("sibling storage location item budget exhausted")
+                locations.visitRoots(DucklakeStorageLocations.Budget(1, 2, 10_000) {}) {}
+            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("catalog storage location item budget exhausted")
 
             val cancelled = AtomicBoolean()
-            val cancelBetweenPages = DucklakeSiblingStorageLocations.Budget(1, 20, 10_000) {
+            val cancelBetweenPages = DucklakeStorageLocations.Budget(1, 20, 10_000) {
                 if (cancelled.get()) throw TrinoException(USER_CANCELED, "cancelled during sibling reference paging")
             }
             assertTrinoExceptionThrownBy {
@@ -691,7 +691,8 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 .setRemoveOrphanFilesStorageRootOwnership("dedicated")
         val fsConfig = FileSystemConfig().setHadoopEnabled(true)
         val handle = DucklakeCatalogStorageRootHandle(
-                registry, "node-1", "self_cat", catalog, config, emptyMap(), fsConfig, fsFactory)
+                registry, "node-1", "self_cat", catalog, config, emptyMap(), fsConfig, fsFactory,
+                ownerHistoryCheckOverride = { _, _, _ -> })
         return DucklakeRemoveOrphanFilesProcedure(catalog, fsFactory, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle)
     }
 

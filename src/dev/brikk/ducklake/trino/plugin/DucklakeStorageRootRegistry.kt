@@ -17,7 +17,7 @@ import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeCleanupLimits
 import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Existing
 import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Resolved
-import dev.brikk.ducklake.trino.plugin.DucklakeSiblingStorageLocations.Budget
+import dev.brikk.ducklake.trino.plugin.DucklakeStorageLocations.Budget
 import io.trino.filesystem.Location
 import io.trino.filesystem.manager.FileSystemConfig
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
@@ -397,14 +397,17 @@ class DucklakeCatalogStorageRootHandle internal constructor(
         private val fileSystemConfig: FileSystemConfig,
         private val fileSystemFactory: DucklakeFileSystemFactory,
         private val localRootOverride: Path? = null,
+        ownerHistoryCheckOverride: ((String?, Long, Budget) -> Unit)? = null,
 ) {
     private val configuredDataPath = config.getDataPath()
     private val registrationId = UUID.randomUUID()
+    private val storageLocations = DucklakeStorageLocations(catalog, config)
+    private val ownerHistoryCheck = ownerHistoryCheckOverride ?: storageLocations::verifyOwnerHistory
     private val entry = DucklakeStorageRootRegistry.RegisteredCatalogRoot(
             nodeId = nodeId,
             catalogName = catalogName,
             registrationId = registrationId,
-            visitRoots = DucklakeSiblingStorageLocations(catalog, config)::visitRoots,
+            visitRoots = storageLocations::visitRoots,
             contextSupplier = { resolveContext(ConnectorIdentity.ofUser("ducklake-storage-root-check")) })
 
     fun register() = registry.register(entry)
@@ -414,6 +417,19 @@ class DucklakeCatalogStorageRootHandle internal constructor(
     internal fun <T> withExclusiveStorageAccess(action: () -> T): T = registry.withExclusiveStorageAccess(action)
 
     internal fun <T> withSharedStorageAccess(action: () -> T): T = registry.withSharedStorageAccess(action)
+
+    @Suppress("TooGenericExceptionCaught") // A metadata read or path resolution failure must abort the sweep.
+    internal fun verifyOwnHistory(root: String?, snapshotId: Long, budget: Budget) {
+        try {
+            ownerHistoryCheck(root, snapshotId, budget)
+        }
+        catch (e: TrinoException) {
+            throw e
+        }
+        catch (e: Exception) {
+            DucklakeStorageRootRegistry.failIsolation("cannot verify owner history for catalog '$catalogName': ${e.message}", e)
+        }
+    }
 
     internal fun validateOrphanSweepIsolation(
             catalogRootRaw: String?,
@@ -471,6 +487,7 @@ class DucklakeCatalogStorageRootHandle internal constructor(
                 registry: DucklakeStorageRootRegistry = DucklakeStorageRootRegistry(),
                 nodeId: String = "standalone-test-node",
                 catalogName: String = "ducklake",
+                ownerHistoryCheckOverride: ((String?, Long, Budget) -> Unit)? = null,
         ): DucklakeCatalogStorageRootHandle =
             DucklakeCatalogStorageRootHandle(
                     registry = registry,
@@ -481,6 +498,7 @@ class DucklakeCatalogStorageRootHandle internal constructor(
                     catalogConfig = catalogConfig,
                     fileSystemConfig = fileSystemConfig,
                     fileSystemFactory = fileSystemFactory,
-                    localRootOverride = localRootOverride)
+                    localRootOverride = localRootOverride,
+                    ownerHistoryCheckOverride = ownerHistoryCheckOverride)
     }
 }

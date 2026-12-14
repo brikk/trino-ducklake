@@ -772,7 +772,8 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
                         config,
                         DucklakeFilePathIdentity(FileSystemConfig()),
                         FileSystemConfig(),
-                        DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(allowCustomLocalIterator = true))
+                        DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(allowCustomLocalIterator = true),
+                        ownerHistoryCheckOverride = { _, _, _ -> })
     }
 
     private fun writeSingleBigintParquet(fs: MemoryFileSystem, filePath: String, value: Long) {

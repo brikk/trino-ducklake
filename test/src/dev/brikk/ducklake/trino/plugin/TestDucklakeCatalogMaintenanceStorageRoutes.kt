@@ -167,7 +167,8 @@ class TestDucklakeCatalogMaintenanceStorageRoutes {
                 .setMaintenanceAdminUsers("maint_user")
                 .setRemoveOrphanFilesStorageRootOwnership("dedicated")
         val handle = DucklakeCatalogStorageRootHandle(
-                registry, "node-1", "self_cat", catalog, config, emptyMap(), fsConfig, factory)
+                registry, "node-1", "self_cat", catalog, config, emptyMap(), fsConfig, factory,
+                ownerHistoryCheckOverride = { _, _, _ -> })
         return DucklakeRemoveOrphanFilesProcedure(catalog, factory, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle)
     }
 

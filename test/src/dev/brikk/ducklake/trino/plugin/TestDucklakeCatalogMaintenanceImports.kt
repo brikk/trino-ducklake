@@ -389,7 +389,7 @@ class TestDucklakeCatalogMaintenanceImports {
                     sweep.removeOrphanFiles(session, accessControl, null, null, "7d", false)
                 }.isInstanceOfSatisfying(TrinoException::class.java) {
                     assertThat(it.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
-                    assertThat(it.cause).hasMessageContaining("storage location changed across retained owner versions")
+                    assertThat(it.cause).hasMessageContaining("Storage location changed across retained owner versions")
                 }
                 assertThat(laterOrphan).exists()
             }
@@ -496,7 +496,8 @@ class TestDucklakeCatalogMaintenanceImports {
     }
 
     private fun handle(name: String, catalog: DucklakeCatalog, config: DucklakeConfig) =
-        DucklakeCatalogStorageRootHandle(registry, "node-1", name, catalog, config, emptyMap(), fsConfig, factory)
+        DucklakeCatalogStorageRootHandle(registry, "node-1", name, catalog, config, emptyMap(), fsConfig, factory,
+                ownerHistoryCheckOverride = if (config.getCatalogDatabaseUrl() == null) ({ _, _, _ -> }) else null)
 
     private fun sweepProcedure(
             name: String,

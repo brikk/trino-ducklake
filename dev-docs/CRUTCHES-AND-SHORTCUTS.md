@@ -78,13 +78,15 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   `DucklakeConfig.kt`.
 
 The pinned catalog library exposes bounded schema/table location pages only for its opt-in
-format 1.1 reader. `DucklakeSiblingStorageLocations.kt` pages format 1.0 owner history in a
+format 1.1 reader. `DucklakeStorageLocations.kt` pages format 1.0 owner history in a
 consistent JDBC transaction and checks that its warehouse and head match the catalog read
 session used for retained data/delete references and scheduled-deletion paths. It refuses
 changed resolved owner locations across history because the library resolves relative
-references using the latest owner row. Renames that preserve the resolved directories are allowed.
-SQL pages and reference pages share page, item, and path-size budgets
-across both isolation checks. Replace the SQL when the shared catalog publishes bounded
+references using the latest owner row. This also applies to the sweeping catalog, which
+checks owner history both before building its retained file set and before deletion.
+Renames that preserve the resolved directories are allowed. Sibling SQL pages and reference
+pages share page, item, and path-size budgets; the sweeping catalog has a separate bounded
+owner-history budget shared by its two checks. Replace the SQL when the shared catalog publishes bounded
 owner history and version-specific path resolution for format 1.0.
 
 ## Unbounded maintenance catalog reads

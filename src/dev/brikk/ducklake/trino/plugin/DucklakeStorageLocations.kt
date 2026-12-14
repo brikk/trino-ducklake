@@ -27,11 +27,11 @@ import java.sql.ResultSet
 import java.util.Properties
 
 /**
- * Reads retained data/delete files and the deletion queue through the sibling's pinned catalog
- * session. Catalog 0.20.0 has no public format 1.0 pages for storage scope history, so page that
- * history through direct JDBC against the same warehouse and head snapshot.
+ * Pages format 1.0 owner history through direct JDBC. Catalog 0.20.0 resolves relative file
+ * references using the latest owner row, so any retained location change makes that lookup
+ * unsafe. Sibling reads also visit retained files and the deletion queue through the catalog API.
  */
-internal class DucklakeSiblingStorageLocations(
+internal class DucklakeStorageLocations(
         private val catalog: DucklakeCatalog,
         config: DucklakeConfig,
 ) {
@@ -44,13 +44,37 @@ internal class DucklakeSiblingStorageLocations(
     fun visitRoots(budget: Budget, visit: (String) -> Unit) {
         budget.checkActive()
         configuredRoot?.takeIf { it.isNotBlank() }?.let(visit)
-        val jdbcUrl = checkNotNull(url) { "Missing sibling catalog JDBC URL" }
+        withMetadataView(budget) { connection, root, snapshot ->
+            visit(root)
+            catalog.queryReadSession(null) {
+                check(catalog.currentSnapshotId == snapshot && (catalog.getCleanupDataPath() ?: configuredRoot) == root) {
+                    "Sibling catalog changed while reading storage ownership"
+                }
+                visitRetainedFiles(root, budget, visit)
+                visitScheduledFiles(root, budget, visit)
+            }
+            visitOwnerHistory(connection, root, snapshot, budget, visit)
+        }
+    }
+
+    fun verifyOwnerHistory(root: String?, snapshot: Long, budget: Budget) {
+        withMetadataView(budget) { connection, metadataRoot, metadataSnapshot ->
+            check(metadataRoot == root && metadataSnapshot == snapshot) {
+                "Catalog warehouse or head changed while verifying owner history"
+            }
+            visitOwnerHistory(connection, metadataRoot, metadataSnapshot, budget, budget::chargePath)
+        }
+    }
+
+    private fun withMetadataView(budget: Budget, action: (Connection, String, Long) -> Unit) {
+        budget.checkActive()
+        val jdbcUrl = checkNotNull(url) { "Missing catalog JDBC URL" }
         val usesJdbcIsolation = jdbcUrl.startsWith("jdbc:postgresql:") || jdbcUrl.startsWith("jdbc:mysql:")
         // A separate connection must reach the same database. In-memory DuckDB and the catalog
         // library's wrapped Quack URLs do not have that guarantee.
         val fileDuckDb = jdbcUrl.startsWith("jdbc:duckdb:/")
         check(format == "1.0" && (usesJdbcIsolation || fileDuckDb)) {
-            "Sibling catalog does not have a supported format 1.0 direct JDBC metadata route"
+            "Catalog does not have a supported format 1.0 direct JDBC metadata route"
         }
         val properties = Properties()
         user?.let { properties.setProperty("user", it) }
@@ -62,30 +86,32 @@ internal class DucklakeSiblingStorageLocations(
             }
             connection.autoCommit = false
             check(readGlobalMetadata(connection, "version") == format) {
-                "Sibling catalog metadata format does not match the mounted format"
+                "Catalog metadata format does not match the mounted format"
             }
             val root = checkNotNull(readGlobalMetadata(connection, "data_path") ?: configuredRoot) {
-                "No discoverable sibling data_path"
+                "No discoverable catalog data_path"
             }
-            visit(root)
             val snapshot = readHead(connection)
             budget.checkActive()
-            catalog.queryReadSession(null) {
-                check(catalog.currentSnapshotId == snapshot && (catalog.getCleanupDataPath() ?: configuredRoot) == root) {
-                    "Sibling catalog changed while reading storage ownership"
-                }
-                visitRetainedFiles(root, budget, visit)
-                visitScheduledFiles(root, budget, visit)
-            }
-            visitPages(connection, SCHEMA_PAGE, snapshot, budget, visit) { row ->
-                resolveScope(root, row, 3)
-            }
-            visitPages(connection, TABLE_PAGE, snapshot, budget, visit) { row ->
-                check(row.getObject(5) != null) { "Sibling table version has no discoverable schema" }
-                val schemaRoot = resolveScope(root, row, 6)
-                resolveScope(schemaRoot, row, 3)
-            }
+            action(connection, root, snapshot)
             connection.rollback()
+        }
+    }
+
+    private fun visitOwnerHistory(
+            connection: Connection,
+            root: String,
+            snapshot: Long,
+            budget: Budget,
+            visit: (String) -> Unit,
+    ) {
+        visitPages(connection, SCHEMA_PAGE, snapshot, budget, visit) { row ->
+            resolveScope(root, row, 3)
+        }
+        visitPages(connection, TABLE_PAGE, snapshot, budget, visit) { row ->
+            check(row.getObject(5) != null) { "Table version has no discoverable schema" }
+            val schemaRoot = resolveScope(root, row, 6)
+            resolveScope(schemaRoot, row, 3)
         }
     }
 
@@ -136,7 +162,7 @@ internal class DucklakeSiblingStorageLocations(
             statement.setString(1, key)
             statement.executeQuery().use { rows ->
                 val value = if (rows.next()) rows.getString(1) else null
-                check(!rows.next()) { "Duplicate sibling catalog metadata key: $key" }
+                check(!rows.next()) { "Duplicate catalog metadata key: $key" }
                 value
             }
         }
@@ -146,7 +172,7 @@ internal class DucklakeSiblingStorageLocations(
             statement.executeQuery().use { rows ->
                 check(rows.next())
                 val snapshot = rows.getLong(1)
-                check(!rows.wasNull() && snapshot >= 0) { "Missing sibling catalog head snapshot" }
+                check(!rows.wasNull() && snapshot >= 0) { "Missing catalog head snapshot" }
                 snapshot
             }
         }
@@ -175,13 +201,13 @@ internal class DucklakeSiblingStorageLocations(
                         if (!rows.next()) return
                         budget.consumeItem()
                         val version = ScopeVersion(rows.getLong(1), rows.getLong(2))
-                        check(version > cursor) { "Sibling storage location cursor did not advance" }
+                        check(version > cursor) { "Catalog storage location cursor did not advance" }
                         val path = resolveRow(rows)
                         val directory = path.removeSuffix("/")
                         // Relative file references use the last owner row in catalog 0.20.0.
                         // A schema rename can change a table version's parent ID without moving it.
                         check(version.id != cursor.id || directory == previousPath) {
-                            "Sibling storage location changed across retained owner versions"
+                            "Storage location changed across retained owner versions"
                         }
                         visit(path)
                         cursor = version
@@ -189,7 +215,7 @@ internal class DucklakeSiblingStorageLocations(
                     }
                     if (!rows.next()) return
                     check(ScopeVersion(rows.getLong(1), rows.getLong(2)) > cursor) {
-                        "Duplicate sibling storage location version"
+                        "Duplicate catalog storage location version"
                     }
                 }
             }
@@ -201,7 +227,7 @@ internal class DucklakeSiblingStorageLocations(
         val relative = row.getBoolean(pathColumn + 1)
         val relativeFlag = if (row.wasNull()) null else relative
         return checkNotNull(resolveCleanupScope(path, relativeFlag, parent)) {
-            "Cannot resolve bounded sibling scope path"
+            "Cannot resolve bounded catalog scope path"
         }
     }
 
@@ -222,19 +248,19 @@ internal class DucklakeSiblingStorageLocations(
 
         fun nextPageLimit(): Int {
             checkNotCancelled()
-            if (remainingPages == 0) failIsolation("sibling storage location page budget exhausted")
+            if (remainingPages == 0) failIsolation("catalog storage location page budget exhausted")
             remainingPages--
             return minOf(batchSize.toLong(), remainingItems + 1).toInt()
         }
 
         fun consumeItem() {
             checkNotCancelled()
-            if (remainingItems == 0L) failIsolation("sibling storage location item budget exhausted")
+            if (remainingItems == 0L) failIsolation("catalog storage location item budget exhausted")
             remainingItems--
         }
 
         fun chargePath(path: String) {
-            if (path.length > remainingPathChars) failIsolation("sibling storage location path-size budget exhausted")
+            if (path.length > remainingPathChars) failIsolation("catalog storage location path-size budget exhausted")
             remainingPathChars -= path.length
         }
     }

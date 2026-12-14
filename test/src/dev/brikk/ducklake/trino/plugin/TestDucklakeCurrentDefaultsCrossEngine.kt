@@ -13,6 +13,9 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_COLUMN
+import dev.brikk.ducklake.catalog.schema.PublicDbTables.DUCKLAKE_TABLE
+import dev.brikk.ducklake.catalog.testing.CatalogTestSupport
 import io.trino.testing.QueryFailedException
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -20,6 +23,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
 import java.math.BigDecimal
+import java.sql.DriverManager
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -448,6 +452,130 @@ class TestDucklakeCurrentDefaultsCrossEngine : AbstractDucklakeCrossEngineTest()
         finally {
             tryDropTable(sourceTrino)
             tryDropTable(trino)
+        }
+    }
+
+    @Test
+    fun duplicateKeyJsonDefaultsRefuseInsertWithoutBreakingSelectWhileValidControlsWork() {
+        val dupTopName = "curr_defaults_json_dup_top"
+        val dupNestedName = "curr_defaults_json_dup_nested"
+        val validName = "curr_defaults_json_valid_nested"
+        val dupTopTrino = "test_schema.$dupTopName"
+        val dupNestedTrino = "test_schema.$dupNestedName"
+        val validTrino = "test_schema.$validName"
+        try {
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.execute("CREATE TABLE ducklake_db.$dupTopTrino (id INT, j JSON DEFAULT '{\"k\":1,\"k\":2}'::JSON)")
+                    stmt.execute("INSERT INTO ducklake_db.$dupTopTrino (id) VALUES (1)")
+                    stmt.execute(
+                        "CREATE TABLE ducklake_db.$dupNestedTrino " +
+                            "(id INT, j JSON DEFAULT '{\"outer\":[{\"k\":1,\"k\":2}]}'::JSON)",
+                    )
+                    stmt.execute("INSERT INTO ducklake_db.$dupNestedTrino (id) VALUES (1)")
+                    stmt.execute(
+                        "CREATE TABLE ducklake_db.$validTrino " +
+                            "(id INT, j_obj JSON DEFAULT '{\"a\":{\"k\":1},\"b\":{\"k\":2}}'::JSON, " +
+                            "j_arr JSON DEFAULT '[{\"k\":1},{\"k\":2}]'::JSON)",
+                    )
+                }
+            }
+
+            // Duplicate-key JSON defaults: SELECT and schema listing succeed; INSERT fails loudly.
+            for ((table, name) in listOf(dupTopTrino to dupTopName, dupNestedTrino to dupNestedName)) {
+                assertThat(computeActual("SELECT id FROM $table").materializedRows.map { it.fields })
+                    .containsExactly(listOf<Any?>(1))
+                assertThat(computeActual("DESCRIBE $table").materializedRows).hasSize(2)
+                assertThat(computeActual("SHOW CREATE TABLE $table").materializedRows).hasSize(1)
+                val colDefault = computeActual(
+                    "SELECT column_default FROM information_schema.columns " +
+                        "WHERE table_schema = 'test_schema' AND table_name = '$name' AND column_name = 'j'",
+                ).materializedRows.single().getField(0) as String?
+                assertThat(colDefault).contains("ducklake_unsupported_default")
+
+                assertThatThrownBy { computeActual("INSERT INTO $table (id) VALUES (2)") }
+                    .isInstanceOf(QueryFailedException::class.java)
+                    .hasMessageContaining("Default column value supports only literals")
+            }
+
+            // Valid sibling-key nested JSON defaults work across Trino and DuckDB.
+            computeActual("INSERT INTO $validTrino (id) VALUES (1)")
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.execute("INSERT INTO ducklake_db.$validTrino (id) VALUES (2)")
+                }
+            }
+            val rows = computeActual("SELECT id, json_format(j_obj), json_format(j_arr) FROM $validTrino ORDER BY id")
+                .materializedRows
+                .map { it.fields }
+            assertThat(rows).hasSize(2)
+            assertThat(rows[0].drop(1)).isEqualTo(rows[1].drop(1))
+        }
+        finally {
+            tryDropTable(dupTopTrino)
+            tryDropTable(dupNestedTrino)
+            tryDropTable(validTrino)
+        }
+    }
+
+    @Test
+    fun tenThousandCharDoubleDefaultDoesNotOverflowStackOnSelectOrInsert() {
+        val validName = "curr_defaults_long_double_valid"
+        val overflowName = "curr_defaults_long_double_overflow"
+        val validTrino = "test_schema.$validName"
+        val overflowTrino = "test_schema.$overflowName"
+        val exact10001Valid = "1." + "0".repeat(9_999)
+        val exact10001Overflow = "1" + "0".repeat(10_000)
+        try {
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.execute("CREATE TABLE ducklake_db.$validTrino (id INT, d DOUBLE DEFAULT 1.0)")
+                    stmt.execute("INSERT INTO ducklake_db.$validTrino VALUES (1, 2.5)")
+                    stmt.execute("CREATE TABLE ducklake_db.$overflowTrino (id INT, d DOUBLE DEFAULT 1.0)")
+                    stmt.execute("INSERT INTO ducklake_db.$overflowTrino VALUES (1, 2.5)")
+                }
+            }
+
+            val catalog = getIsolatedCatalog()
+            DriverManager.getConnection(catalog.jdbcUrl, catalog.user, catalog.password).use { pgConn ->
+                val dsl = CatalogTestSupport.dsl(pgConn)
+                fun setDefaultText(tableName: String, rawDefault: String) {
+                    val tableId = dsl.select(DUCKLAKE_TABLE.TABLE_ID)
+                        .from(DUCKLAKE_TABLE)
+                        .where(DUCKLAKE_TABLE.TABLE_NAME.eq(tableName).and(DUCKLAKE_TABLE.END_SNAPSHOT.isNull))
+                        .fetchOne(DUCKLAKE_TABLE.TABLE_ID)!!
+                    dsl.update(DUCKLAKE_COLUMN)
+                        .set(DUCKLAKE_COLUMN.DEFAULT_VALUE, rawDefault)
+                        .set(DUCKLAKE_COLUMN.DEFAULT_VALUE_TYPE, "literal")
+                        .set(DUCKLAKE_COLUMN.DEFAULT_VALUE_DIALECT, "duckdb")
+                        .where(
+                            DUCKLAKE_COLUMN.TABLE_ID.eq(tableId)
+                                .and(DUCKLAKE_COLUMN.COLUMN_NAME.eq("d"))
+                                .and(DUCKLAKE_COLUMN.END_SNAPSHOT.isNull),
+                        )
+                        .execute()
+                }
+                setDefaultText(validName, exact10001Valid)
+                setDefaultText(overflowName, exact10001Overflow)
+            }
+
+            // Valid 10,001-char DOUBLE default: SELECT and omitted INSERT both succeed without StackOverflowError.
+            assertThat(computeActual("SELECT id, d FROM $validTrino ORDER BY id").materializedRows.map { it.fields })
+                .containsExactly(listOf<Any?>(1, 2.5))
+            computeActual("INSERT INTO $validTrino (id) VALUES (2)")
+            assertThat(computeActual("SELECT id, d FROM $validTrino ORDER BY id").materializedRows.map { it.fields })
+                .containsExactly(listOf<Any?>(1, 2.5), listOf<Any?>(2, 1.0))
+
+            // Overflowing 10,001-char DOUBLE default: SELECT succeeds without StackOverflowError; INSERT fails loudly.
+            assertThat(computeActual("SELECT id, d FROM $overflowTrino ORDER BY id").materializedRows.map { it.fields })
+                .containsExactly(listOf<Any?>(1, 2.5))
+            assertThatThrownBy { computeActual("INSERT INTO $overflowTrino (id) VALUES (2)") }
+                .isInstanceOf(QueryFailedException::class.java)
+                .hasMessageContaining("Default column value supports only literals")
+        }
+        finally {
+            tryDropTable(validTrino)
+            tryDropTable(overflowTrino)
         }
     }
 

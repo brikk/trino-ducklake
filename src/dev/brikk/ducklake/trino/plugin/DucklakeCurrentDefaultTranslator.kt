@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import com.fasterxml.jackson.core.JsonParser
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.ObjectMapper
 import dev.brikk.ducklake.catalog.DucklakeColumn
@@ -87,6 +88,7 @@ internal object DucklakeCurrentDefaultTranslator {
     private val JSON_CAST_TARGETS = setOf("JSON", "\"JSON\"")
     private val UPPER_HEX: HexFormat = if (HEX_UPPER) HexFormat.of().withUpperCase() else HexFormat.of()
     private val JSON_VALIDATOR: ObjectMapper = ObjectMapper()
+        .configure(JsonParser.Feature.STRICT_DUPLICATE_DETECTION, true)
         .configure(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, true)
 
     fun toTrinoDefault(column: DucklakeColumn, trinoType: Type): String? {

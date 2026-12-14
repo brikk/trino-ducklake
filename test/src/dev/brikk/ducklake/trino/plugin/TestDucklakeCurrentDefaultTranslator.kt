@@ -229,6 +229,93 @@ class TestDucklakeCurrentDefaultTranslator {
             jsonType,
             "JSON 'null'",
         )
+        // Same key across distinct sibling/nested objects is valid and unambiguous.
+        assertLiteral(
+            column("json", "CAST('[{\"k\":1},{\"k\":2}]' AS \"JSON\")", "expression"),
+            jsonType,
+            "JSON '[{\"k\":1},{\"k\":2}]'",
+        )
+        assertLiteral(
+            column("json", "CAST('{\"a\":{\"k\":1},\"b\":{\"k\":2}}' AS \"JSON\")", "expression"),
+            jsonType,
+            "JSON '{\"a\":{\"k\":1},\"b\":{\"k\":2}}'",
+        )
+    }
+
+    @Test
+    fun refusesJsonDefaultsWithDuplicateKeysRecursively() {
+        val jsonType = typeConverter.toTrinoType("json")
+        val duplicateInputs = listOf(
+            "{\"k\":1,\"k\":2}",
+            "{\"k\":1,\"\\u006b\":2}",
+            "{\"outer\":{\"k\":1,\"k\":2}}",
+            "[{\"k\":1,\"k\":2}]",
+            "{\"items\":[{\"ok\":1},{\"deep\":{\"dup\":true,\"dup\":false}}]}",
+        )
+        for (raw in duplicateInputs) {
+            assertUnsupported(column("json", raw, "literal"), jsonType)
+            val escaped = raw.replace("'", "''")
+            assertUnsupported(column("json", "CAST('$escaped' AS \"JSON\")", "expression"), jsonType)
+        }
+    }
+
+    @Test
+    fun handlesTenThousandCharAndPathologicalFloatDefaultsWithoutStackOverflow() {
+        // Exact 10,001-character valid DOUBLE and REAL literals must not overflow the JVM stack.
+        val exact10001One = "1." + "0".repeat(9_999)
+        assertThat(exact10001One).hasSize(10_001)
+        assertLiteral(column("float64", exact10001One), DOUBLE, "DOUBLE '1.0'")
+        assertLiteral(column("float32", exact10001One), REAL, "REAL '1.0'")
+
+        val exact10001LeadingZeros = "0".repeat(10_000) + "1"
+        assertThat(exact10001LeadingZeros).hasSize(10_001)
+        assertLiteral(column("float64", exact10001LeadingZeros), DOUBLE, "DOUBLE '1.0'")
+
+        val exact10001Tiny = "0." + "0".repeat(9_999)
+        assertThat(exact10001Tiny).hasSize(10_001)
+        assertLiteral(column("float64", exact10001Tiny), DOUBLE, "DOUBLE '0.0'")
+
+        // 10,001-character magnitude overflows finite DOUBLE -> refused cleanly, no StackOverflowError.
+        val exact10001Overflow = "1" + "0".repeat(10_000)
+        assertThat(exact10001Overflow).hasSize(10_001)
+        assertUnsupported(column("float64", exact10001Overflow), DOUBLE)
+        assertUnsupported(column("float32", exact10001Overflow), REAL)
+
+        // Pathological valid underscore and exponent forms.
+        assertLiteral(column("float64", "1_000.2_5e+0_2"), DOUBLE, "DOUBLE '100025.0'")
+        assertLiteral(column("float64", "1." + "0_".repeat(5_000) + "0"), DOUBLE, "DOUBLE '1.0'")
+        assertLiteral(column("float64", "1e" + "0".repeat(10_000) + "2"), DOUBLE, "DOUBLE '100.0'")
+        assertLiteral(column("float64", "1" + "_0".repeat(5_000) + "e-10000"), DOUBLE, "DOUBLE '0.0'")
+        assertLiteral(column("float64", "+.5"), DOUBLE, "DOUBLE '0.5'")
+        assertLiteral(column("float64", "1."), DOUBLE, "DOUBLE '1.0'")
+        assertLiteral(column("float64", "1.e2"), DOUBLE, "DOUBLE '100.0'")
+
+        // Pathological invalid underscore, exponent, and non-decimal forms fail closed without stack overflow.
+        for (invalid in listOf(
+            "1" + "0".repeat(10_000) + "_",
+            "1" + "0".repeat(5_000) + "__0",
+            "_1",
+            "1_.0",
+            "1._0",
+            "1.0_",
+            "1_e2",
+            "1e",
+            "1e+",
+            "1e_2",
+            "1e+_2",
+            "1e2_",
+            "1e2__3",
+            ".",
+            "+.",
+            ".e1",
+            "1.5f",
+            "1.5d",
+            "0x1p2",
+            "1.2.3",
+            "1e2e3",
+        )) {
+            assertUnsupported(column("float64", invalid), DOUBLE)
+        }
     }
 
     @Test

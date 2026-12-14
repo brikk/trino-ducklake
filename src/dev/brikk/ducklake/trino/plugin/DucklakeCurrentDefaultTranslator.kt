@@ -15,7 +15,8 @@ package dev.brikk.ducklake.trino.plugin
 
 import com.fasterxml.jackson.core.JsonParser
 import com.fasterxml.jackson.databind.DeserializationFeature
-import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.SerializationFeature
+import com.fasterxml.jackson.databind.json.JsonMapper
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeColumnDefault
 import dev.brikk.ducklake.catalog.DucklakeColumnDefaultKind
@@ -43,6 +44,8 @@ import io.trino.spi.type.Type
 import io.trino.spi.type.UuidType.UUID
 import io.trino.spi.type.VarbinaryType.VARBINARY
 import io.trino.spi.type.VarcharType
+import java.math.BigDecimal
+import java.math.BigInteger
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -68,6 +71,7 @@ internal object DucklakeCurrentDefaultTranslator {
     internal const val UNSUPPORTED_DEFAULT_FUNCTION: String = "ducklake_unsupported_default"
 
     private const val MAX_REASON_LENGTH = 96
+    private const val MAX_EXACT_JSON_DECIMAL_PRECISION = 38
     private const val MIN_TRINO_LITERAL_YEAR = 1
     private const val MAX_TRINO_LITERAL_YEAR = 9999
     private const val MICROS_PER_SECOND = 1_000_000L
@@ -87,9 +91,15 @@ internal object DucklakeCurrentDefaultTranslator {
     )
     private val JSON_CAST_TARGETS = setOf("JSON", "\"JSON\"")
     private val UPPER_HEX: HexFormat = if (HEX_UPPER) HexFormat.of().withUpperCase() else HexFormat.of()
-    private val JSON_VALIDATOR: ObjectMapper = ObjectMapper()
+    // Matches Trino 483's JsonTypeUtil.SORTED_MAPPER (sorted keys + BigDecimal floats + compact
+    // Jackson serialization) with strict duplicate-key and trailing-token rejection so only JSON
+    // text preserved byte-for-byte identically across DuckDB, Trino 483, and Trino 484 is emitted.
+    private val JSON_CANONICAL_MAPPER: JsonMapper = JsonMapper.builder()
         .configure(JsonParser.Feature.STRICT_DUPLICATE_DETECTION, true)
         .configure(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, true)
+        .configure(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS, true)
+        .configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
+        .build()
 
     fun toTrinoDefault(column: DucklakeColumn, trinoType: Type): String? {
         val current = column.currentDefault()
@@ -341,16 +351,36 @@ internal object DucklakeCurrentDefaultTranslator {
         if (raw.isBlank()) {
             return null
         }
-        val parsed = try {
-            JSON_VALIDATOR.readTree(raw)
+        val canonical = try {
+            val parsed: Any? = JSON_CANONICAL_MAPPER.readValue(raw, Any::class.java)
+            if (!hasExactTrinoJsonNumbers(parsed)) {
+                return null
+            }
+            JSON_CANONICAL_MAPPER.writeValueAsString(parsed)
         }
         catch (_: Exception) {
             return null
         }
-        if (parsed == null) {
+        // DuckDB preserves JSON defaults verbatim and compares JSON by exact text, whereas Trino
+        // 483 re-serializes with sorted keys/compact spacing/canonical escapes and Trino 484
+        // normalizes whitespace, escapes, and exponent/non-decimal numbers. Refuse any JSON text
+        // that would change under Trino 483 or 484 literal evaluation.
+        if (canonical != raw) {
             return null
         }
         return "JSON ${sqlStringLiteral(raw)}"
+    }
+
+    private fun hasExactTrinoJsonNumbers(value: Any?): Boolean = when (value) {
+        null, is Boolean, is String, is Int, is Long -> true
+        is BigInteger -> value.abs().toString().length <= MAX_EXACT_JSON_DECIMAL_PRECISION
+        is BigDecimal -> {
+            val rendered = value.toString()
+            value.precision() <= MAX_EXACT_JSON_DECIMAL_PRECISION && 'E' !in rendered && 'e' !in rendered
+        }
+        is Map<*, *> -> value.values.all { hasExactTrinoJsonNumbers(it) }
+        is List<*> -> value.all { hasExactTrinoJsonNumbers(it) }
+        else -> false
     }
 
     private fun isSupportedDialect(dialect: String?): Boolean {

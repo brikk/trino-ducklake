@@ -519,6 +519,92 @@ class TestDucklakeCurrentDefaultsCrossEngine : AbstractDucklakeCrossEngineTest()
     }
 
     @Test
+    fun nonCanonicalJsonDefaultsRefuseInsertWhileCanonicalSortedControlsMatchDuckDbVerbatim() {
+        val unsortedTopName = "curr_defaults_json_unsorted_top"
+        val unsortedNestedName = "curr_defaults_json_unsorted_nested"
+        val wsName = "curr_defaults_json_ws"
+        val expName = "curr_defaults_json_exp"
+        val canonicalName = "curr_defaults_json_canonical"
+        val unsortedTopTrino = "test_schema.$unsortedTopName"
+        val unsortedNestedTrino = "test_schema.$unsortedNestedName"
+        val wsTrino = "test_schema.$wsName"
+        val expTrino = "test_schema.$expName"
+        val canonicalTrino = "test_schema.$canonicalName"
+        try {
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.execute("CREATE TABLE ducklake_db.$unsortedTopTrino (id INT, j JSON DEFAULT '{\"z\":1,\"a\":2}'::JSON)")
+                    stmt.execute("INSERT INTO ducklake_db.$unsortedTopTrino (id) VALUES (1)")
+                    stmt.execute(
+                        "CREATE TABLE ducklake_db.$unsortedNestedTrino " +
+                            "(id INT, j JSON DEFAULT '{\"outer\":[{\"z\":1,\"a\":2}]}'::JSON)",
+                    )
+                    stmt.execute("INSERT INTO ducklake_db.$unsortedNestedTrino (id) VALUES (1)")
+                    stmt.execute("CREATE TABLE ducklake_db.$wsTrino (id INT, j JSON DEFAULT '{\"a\": 1, \"b\": 2}'::JSON)")
+                    stmt.execute("INSERT INTO ducklake_db.$wsTrino (id) VALUES (1)")
+                    stmt.execute("CREATE TABLE ducklake_db.$expTrino (id INT, j JSON DEFAULT '{\"a\":1E+2}'::JSON)")
+                    stmt.execute("INSERT INTO ducklake_db.$expTrino (id) VALUES (1)")
+                    stmt.execute(
+                        "CREATE TABLE ducklake_db.$canonicalTrino (" +
+                            "id INT, " +
+                            "j_nested JSON DEFAULT '{\"a\":{\"x\":1,\"y\":1.50},\"b\":[{\"k\":1,\"m\":\"é\"},{\"k\":2,\"m\":\"x''y\"}]}'::JSON, " +
+                            "j_num JSON DEFAULT '{\"a\":0.0,\"b\":1.0,\"c\":0.000001}'::JSON)",
+                    )
+                }
+            }
+
+            // All non-canonical JSON forms: SELECT/DESCRIBE/SHOW CREATE TABLE succeed; INSERT fails loudly.
+            for ((table, name) in listOf(
+                unsortedTopTrino to unsortedTopName,
+                unsortedNestedTrino to unsortedNestedName,
+                wsTrino to wsName,
+                expTrino to expName,
+            )) {
+                assertThat(computeActual("SELECT id FROM $table").materializedRows.map { it.fields })
+                    .containsExactly(listOf<Any?>(1))
+                assertThat(computeActual("DESCRIBE $table").materializedRows).hasSize(2)
+                assertThat(computeActual("SHOW CREATE TABLE $table").materializedRows).hasSize(1)
+                val colDefault = computeActual(
+                    "SELECT column_default FROM information_schema.columns " +
+                        "WHERE table_schema = 'test_schema' AND table_name = '$name' AND column_name = 'j'",
+                ).materializedRows.single().getField(0) as String?
+                assertThat(colDefault).contains("ducklake_unsupported_default")
+
+                assertThatThrownBy { computeActual("INSERT INTO $table (id) VALUES (2)") }
+                    .isInstanceOf(QueryFailedException::class.java)
+                    .hasMessageContaining("Default column value supports only literals")
+            }
+
+            // Canonical sorted nested JSON defaults: Trino omitted INSERT matches DuckDB verbatim (= in DuckDB).
+            computeActual("INSERT INTO $canonicalTrino (id) VALUES (1)")
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.execute("INSERT INTO ducklake_db.$canonicalTrino (id) VALUES (2)")
+                }
+            }
+            val duckEquality = queryDuckdbRows(
+                "SELECT t1.j_nested = t2.j_nested, t1.j_num = t2.j_num, " +
+                    "CAST(t1.j_nested AS VARCHAR), CAST(t2.j_nested AS VARCHAR), " +
+                    "CAST(t1.j_num AS VARCHAR), CAST(t2.j_num AS VARCHAR) " +
+                    "FROM ducklake_db.$canonicalTrino t1 JOIN ducklake_db.$canonicalTrino t2 " +
+                    "ON t1.id = 1 AND t2.id = 2",
+                columnCount = 6,
+            ).single()
+            assertThat(duckEquality[0]).`as`("DuckDB exact JSON equality on j_nested").isEqualTo(true)
+            assertThat(duckEquality[1]).`as`("DuckDB exact JSON equality on j_num").isEqualTo(true)
+            assertThat(duckEquality[2]).isEqualTo(duckEquality[3])
+            assertThat(duckEquality[4]).isEqualTo(duckEquality[5])
+        }
+        finally {
+            tryDropTable(unsortedTopTrino)
+            tryDropTable(unsortedNestedTrino)
+            tryDropTable(wsTrino)
+            tryDropTable(expTrino)
+            tryDropTable(canonicalTrino)
+        }
+    }
+
+    @Test
     fun tenThousandCharDoubleDefaultDoesNotOverflowStackOnSelectOrInsert() {
         val validName = "curr_defaults_long_double_valid"
         val overflowName = "curr_defaults_long_double_overflow"

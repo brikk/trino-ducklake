@@ -260,6 +260,62 @@ class TestDucklakeCurrentDefaultTranslator {
     }
 
     @Test
+    fun refusesNonCanonicalJsonDefaultsAndAcceptsCanonicalSortedControls() {
+        val jsonType = typeConverter.toTrinoType("json")
+
+        val nonCanonicalInputs = listOf(
+            // Unsorted object keys (top-level, nested, in arrays, and escaped keys)
+            "{\"z\":1,\"a\":2}",
+            "{\"outer\":{\"z\":1,\"a\":2}}",
+            "[{\"z\":1,\"a\":2}]",
+            "{\"\\u007a\":1,\"a\":2}",
+            "{\"b\":1,\"\\u0061\":2}",
+            // Insignificant whitespace stripped by Trino 483/484
+            "{\"a\": 1,\"b\":2}",
+            "[ 1, 2 ]",
+            " {\"a\":1}",
+            // Number normalization mismatches across DuckDB / Trino 483 / Trino 484
+            "{\"a\":1e2}",
+            "{\"a\":1E+2}",
+            "{\"a\":1E-7}",
+            "{\"a\":0.0000001}",
+            "{\"a\":-0}",
+            "{\"a\":-0.0}",
+            "{\"a\":123456789012345678901234567890123456789}",
+            "{\"a\":1.00000000000000000000000000000000000001}",
+            // Non-canonical string escapes rewritten by Trino 483/484
+            "{\"a\":\"a\\/b\"}",
+            "{\"a\":\"\\u0061\"}",
+            "{\"a\":\"\\u00e9\"}",
+        )
+        for (raw in nonCanonicalInputs) {
+            assertUnsupported(column("json", raw, "literal"), jsonType)
+            val escaped = raw.replace("'", "''")
+            assertUnsupported(column("json", "CAST('$escaped' AS \"JSON\")", "expression"), jsonType)
+        }
+
+        val canonicalControls = listOf(
+            "null",
+            "true",
+            "false",
+            "0",
+            "42",
+            "-42",
+            "\"hi\"",
+            "{}",
+            "[]",
+            "{\"a\":2,\"z\":1}",
+            "{\"a\":{\"x\":1,\"y\":1.50},\"b\":[{\"k\":1,\"m\":\"é\"},{\"k\":2,\"m\":\"x\\ny\"}]}",
+            "{\"a\":0.0,\"b\":1.0,\"c\":0.000001}",
+        )
+        for (raw in canonicalControls) {
+            val escaped = raw.replace("'", "''")
+            assertLiteral(column("json", raw, "literal"), jsonType, "JSON '$escaped'")
+            assertLiteral(column("json", "CAST('$escaped' AS \"JSON\")", "expression"), jsonType, "JSON '$escaped'")
+        }
+    }
+
+    @Test
     fun handlesTenThousandCharAndPathologicalFloatDefaultsWithoutStackOverflow() {
         // Exact 10,001-character valid DOUBLE and REAL literals must not overflow the JVM stack.
         val exact10001One = "1." + "0".repeat(9_999)

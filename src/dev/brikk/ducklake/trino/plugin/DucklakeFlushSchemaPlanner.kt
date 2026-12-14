@@ -77,7 +77,7 @@ internal object DucklakeFlushSchemaPlanner {
             typeConverter: DucklakeTypeConverter) {
         val currentById = currentAllColumns.associateBy { it.columnId }
         val leafLocations = indexLeafLocations(historicalTopLevel, historicalAllColumns)
-        val rootsWithPromotedMapKeys = mutableSetOf<Int>()
+        val rootsToValidate = mutableSetOf<Int>()
         val projectedColumns = historicalAllColumns.map { historical ->
             val location = leafLocations[historical.columnId]
             requireHistoricalReadable(historical, location, changes)
@@ -86,21 +86,19 @@ internal object DucklakeFlushSchemaPlanner {
                 return@map historical
             }
             requireCurrentReadable(historical, current, typeConverter)
-            if (normalizeType(current.columnType) in FLOATING_TYPES) {
-                if (LeafStep.MapKey in location.steps) {
-                    rootsWithPromotedMapKeys.add(location.topLevelIndex)
-                }
-                historical.copy(columnType = current.columnType)
+            val currentType = normalizeType(current.columnType)
+            val promotesToFloat = currentType in FLOATING_TYPES
+            val promotesDateToNanos = currentType == "timestamp_ns" && normalizeType(historical.columnType) == "date"
+            if (promotesDateToNanos || (promotesToFloat && LeafStep.MapKey in location.steps)) {
+                rootsToValidate.add(location.topLevelIndex)
             }
-            else {
-                historical
-            }
+            if (promotesToFloat || promotesDateToNanos) historical.copy(columnType = current.columnType) else historical
         }
         val projectedById = projectedColumns.associateBy { it.columnId }
-        for (index in rootsWithPromotedMapKeys) {
+        for (index in rootsToValidate) {
             val root = projectedById.getValue(historicalTopLevel[index].columnId)
             val type = typeConverter.toTrinoType(root, projectedColumns)
-            // Check key uniqueness with the same conversion used by live inline reads and CDC.
+            // Check timestamp bounds and map key uniqueness using the inline read and CDC conversion.
             // Keep historical field names and order so the historical decoded values line up.
             for (change in changes) {
                 DucklakeDecodedValueConverter.convert(change.values[index], type)

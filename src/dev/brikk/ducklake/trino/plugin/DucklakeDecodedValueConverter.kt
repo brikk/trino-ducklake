@@ -31,6 +31,7 @@ import io.trino.spi.type.DecimalType
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.Int128
 import io.trino.spi.type.IntegerType.INTEGER
+import io.trino.spi.type.LongTimestamp
 import io.trino.spi.type.MapType
 import io.trino.spi.type.RealType
 import io.trino.spi.type.RowType
@@ -80,8 +81,7 @@ internal object DucklakeDecodedValueConverter {
                 ?: throw IllegalArgumentException("Expected decoded TIMETZ, got ${value.javaClass.name}")
             offsetTime(time)
         }
-        type is TimestampType ->
-            DucklakeTimestampValues.timestamp(if (value is LocalDate) value.atStartOfDay() else value, type)
+        type is TimestampType -> toTimestamp(value, type)
         type is TimestampWithTimeZoneType -> DucklakeTimestampValues.timestampWithTimeZone(value, type)
         type is UuidType -> toUuidSlice(value)
         type is VarbinaryType -> toVarbinarySlice(value)
@@ -212,6 +212,13 @@ internal object DucklakeDecodedValueConverter {
         is LocalDate -> value.toEpochDay()
         is Byte, is Short, is Int, is Long -> (value as Number).toLong()
         else -> throw IllegalArgumentException("Expected decoded DATE, got ${value.javaClass.name}")
+    }
+
+    private fun toTimestamp(value: Any, type: TimestampType): Any {
+        if (value is LocalDate && type.precision == 9) {
+            return LongTimestamp(DucklakeParquetPromotedCoercion.dateDaysToNanoTimestampEpochMicros(value.toEpochDay()), 0)
+        }
+        return DucklakeTimestampValues.timestamp(if (value is LocalDate) value.atStartOfDay() else value, type)
     }
 
     private fun toUuidSlice(value: Any): Slice = when (value) {

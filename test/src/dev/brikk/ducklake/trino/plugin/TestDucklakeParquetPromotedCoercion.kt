@@ -109,7 +109,7 @@ class TestDucklakeParquetPromotedCoercion {
                 .isEqualTo(106_751L * 86_400_000_000L)
         assertThat(DucklakeParquetPromotedCoercion.dateDaysToNanoTimestampEpochMicros(-106_751))
                 .isEqualTo(-106_751L * 86_400_000_000L)
-        for (outOfNanoRange in listOf(106_752, -106_752, 193_578, Int.MAX_VALUE, Int.MIN_VALUE)) {
+        for (outOfNanoRange in listOf(106_752L, -106_752L, 193_578L, Long.MAX_VALUE, Long.MIN_VALUE)) {
             assertThatThrownBy { DucklakeParquetPromotedCoercion.dateDaysToNanoTimestampEpochMicros(outOfNanoRange) }
                     .isInstanceOfSatisfying(TrinoException::class.java) {
                         assertThat(it.errorCode).isEqualTo(NUMERIC_VALUE_OUT_OF_RANGE.toErrorCode())

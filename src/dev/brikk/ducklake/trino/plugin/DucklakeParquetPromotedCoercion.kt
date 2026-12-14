@@ -531,9 +531,9 @@ internal object DucklakeParquetPromotedCoercion {
      * Validates that a DATE epoch-day value fits in signed 64-bit Parquet/DuckDB `TIMESTAMP_NS`
      * nanoseconds (`1677-09-22`..`2262-04-11`) before materializing a Trino `LongTimestamp`.
      */
-    internal fun dateDaysToNanoTimestampEpochMicros(days: Int): Long = try {
-        Math.multiplyExact(days.toLong(), NANOS_PER_DAY)
-        days.toLong() * MICROS_PER_DAY
+    internal fun dateDaysToNanoTimestampEpochMicros(days: Long): Long = try {
+        Math.multiplyExact(days, NANOS_PER_DAY)
+        days * MICROS_PER_DAY
     }
     catch (e: ArithmeticException) {
         throw TrinoException(
@@ -746,7 +746,7 @@ internal object DucklakeParquetPromotedCoercion {
             if (source.isNull(position)) builder.appendNull()
             else targetType.writeObject(
                     builder,
-                    LongTimestamp(dateDaysToNanoTimestampEpochMicros(DATE.getInt(source, position)), 0))
+                LongTimestamp(dateDaysToNanoTimestampEpochMicros(DATE.getLong(source, position)), 0))
         }
     }
 

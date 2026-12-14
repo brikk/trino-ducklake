@@ -16,6 +16,7 @@ package dev.brikk.ducklake.trino.plugin
 import dev.brikk.ducklake.catalog.testing.CatalogQueries
 import dev.brikk.ducklake.catalog.testing.CatalogTestSupport
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
+import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -25,6 +26,7 @@ import org.junit.jupiter.api.parallel.ExecutionMode
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
+import java.sql.SQLException
 
 /**
  * End-to-end cross-engine verification for decoded inline reads, CDC, and `flush_inlined_data`
@@ -64,6 +66,97 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
 
     private fun parquetFiles(): Set<Path> = Files.walk(getIsolatedCatalog().dataDir).use { paths ->
         paths.filter { it.fileName.toString().endsWith(".parquet") }.toList().toSet()
+    }
+
+    private fun promoteInlinedDates(bare: String, vararg dates: String): Long {
+        val table = "ducklake_db.test_schema.$bare"
+        createDuckdbConnection().use { conn ->
+            conn.createStatement().use { st ->
+                st.execute("CREATE TABLE $table (d DATE)")
+                st.execute(
+                    "CALL ducklake_db.set_option('data_inlining_row_limit', 100, " +
+                        "schema => 'test_schema', table_name => '$bare')",
+                )
+                st.execute("INSERT INTO $table VALUES ${dates.joinToString { "(DATE '$it')" }}")
+                val insertedAt = latestSnapshot()
+                st.execute("ALTER TABLE $table ALTER d TYPE TIMESTAMP_NS")
+                return insertedAt
+            }
+        }
+    }
+
+    @Test
+    fun dateToTimestampNsAcceptsBothBoundaryDatesAcrossInlineAndParquet() {
+        val bare = "inline_date_ns_boundaries"
+        val table = "test_schema.$bare"
+        try {
+            val dates = listOf("1677-09-22", "2262-04-11")
+            val insertedAt = promoteInlinedDates(bare, *dates.toTypedArray())
+            val promotedAt = latestSnapshot()
+            val current = "SELECT CAST(d AS VARCHAR) FROM $table ORDER BY d"
+            val cdc = "SELECT CAST(d AS VARCHAR) FROM " +
+                "TABLE(ducklake.system.table_insertions('test_schema', '$bare', $insertedAt, $promotedAt)) ORDER BY d"
+            val historical = "SELECT CAST(d AS VARCHAR) FROM $table FOR VERSION AS OF $insertedAt ORDER BY d"
+            val expected = dates.map { listOf("$it 00:00:00.000000000") }
+            val expectedDates = dates.map { listOf(it) }
+            val duckdb = "SELECT strftime(d, '%Y-%m-%d') FROM ducklake_db.$table ORDER BY d"
+
+            assertRowsStayedInlined(bare, 2L)
+            assertThat(duckdbRows(duckdb)).containsExactlyElementsOf(expectedDates)
+            assertThat(computeActual(current).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
+            assertThat(computeActual(cdc).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
+            assertThat(computeActual(historical).materializedRows.map { it.fields }).containsExactlyElementsOf(expectedDates)
+
+            computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bare')")
+            assertRowsWrittenToParquet(bare)
+            assertThat(duckdbRows(duckdb)).containsExactlyElementsOf(expectedDates)
+            assertThat(computeActual(current).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
+            assertThat(computeActual(cdc).materializedRows.map { it.fields }).containsExactlyElementsOf(expected)
+            assertThat(computeActual(historical).materializedRows.map { it.fields }).containsExactlyElementsOf(expectedDates)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    @Test
+    fun dateToTimestampNsRejectsDayBeforeLowerBound() = assertDateToTimestampNsRefusesFlush("1677-09-21")
+
+    @Test
+    fun dateToTimestampNsRejectsDayAfterUpperBound() = assertDateToTimestampNsRefusesFlush("2262-04-12")
+
+    @Test
+    fun dateToTimestampNsRejectsYear2500() = assertDateToTimestampNsRefusesFlush("2500-01-01")
+
+    private fun assertDateToTimestampNsRefusesFlush(date: String) {
+        val bare = "inline_date_ns_${date.replace("-", "")}"
+        val table = "test_schema.$bare"
+        try {
+            val insertedAt = promoteInlinedDates(bare, date)
+            val promotedAt = latestSnapshot()
+            val historical = "SELECT CAST(d AS VARCHAR) FROM $table FOR VERSION AS OF $insertedAt"
+            assertRowsStayedInlined(bare, 1L)
+            assertThat(computeScalar(historical)).isEqualTo(date)
+            assertThatThrownBy { duckdbRows("SELECT d FROM ducklake_db.$table") }.isInstanceOf(SQLException::class.java)
+            assertTrinoExceptionThrownBy { computeActual("SELECT d FROM $table") }.hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+            assertTrinoExceptionThrownBy {
+                computeActual(
+                    "SELECT d FROM TABLE(ducklake.system.table_insertions('test_schema', '$bare', $insertedAt, $promotedAt))",
+                )
+            }.hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+
+            val before = parquetFiles()
+            assertTrinoExceptionThrownBy {
+                computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bare')")
+            }.hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+            assertRowsStayedInlined(bare, 1L)
+            assertThat(parquetFiles()).isEqualTo(before)
+            assertThat(latestSnapshot()).isEqualTo(promotedAt)
+            assertThat(computeScalar(historical)).isEqualTo(date)
+        }
+        finally {
+            tryDropTable(table)
+        }
     }
 
     private fun duckdbRows(sql: String): List<List<Any?>> {

@@ -199,7 +199,7 @@ object DucklakeStatsExtractor {
             val timeUnit = temporalUnit(physicalLeaf, target.leafType)
             val decimalScale = physicalDecimalScale(physicalLeaf, target.leafType)
             val unsignedInt = isUnsignedIntLeaf(physicalLeaf)
-            if (unsignedInt) {
+            if (unsignedInt || DucklakeParquetPromotedCoercion.isIntervalLeaf(physicalLeaf)) {
                 boundsKnown = false
                 return
             }
@@ -328,7 +328,9 @@ object DucklakeStatsExtractor {
                     annotation.scale > targetType.scale ||
                     (annotation.precision - annotation.scale) > (targetType.precision - targetType.scale)
         }
-        else -> false
+        is VarcharType -> leaf.primitiveTypeName != PrimitiveType.PrimitiveTypeName.BINARY ||
+                DucklakeParquetPromotedCoercion.isIntervalLeaf(leaf)
+        else -> DucklakeParquetPromotedCoercion.isIntervalLeaf(leaf)
     }
 
     private fun isNonTimestampPhysicalLeaf(leaf: PrimitiveType): Boolean =
@@ -480,7 +482,12 @@ object DucklakeStatsExtractor {
         is BigintType -> convertBigint(value, physicalType, unsignedInt)
         is RealType -> convertReal(value, physicalType)
         is DoubleType -> convertDouble(value, physicalType)
-        is VarcharType -> String(value, Charsets.UTF_8)
+        is VarcharType -> if (physicalType == null || physicalType == org.apache.parquet.format.Type.BYTE_ARRAY) {
+            String(value, Charsets.UTF_8)
+        }
+        else {
+            null
+        }
         is UuidType -> if (value.size == UUID_BYTES) uuidText(value) else null
         is VarbinaryType -> null
         else -> null

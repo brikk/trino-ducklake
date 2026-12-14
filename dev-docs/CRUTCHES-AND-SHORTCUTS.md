@@ -44,10 +44,11 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   maintenance admin (`ducklake.maintenance.admin-users` / `admin-groups`) and explicit
   `ducklake.remove-orphan-files.storage-root-ownership=dedicated`. Before scanning or deleting,
   `DucklakeStorageRootRegistry` canonicalizes local/file/bare/symlink/S3/GCS/Azure/HDFS roots
-  and refuses overlap with any discoverable sibling DuckLake catalog mounted on the same Trino
-  server node, any scan root outside the catalog's dedicated root, or any catalog whose
-  canonical root cannot be verified. However, Trino's connector SPI does not expose non-DuckLake
-  Trino catalogs, other Trino clusters, or external engines (DuckDB, Spark, DataFusion, etc.).
+  and refuses overlap with each sibling connector instance's warehouse and current schema/table
+  locations. It refuses unverifiable locations or a scan root outside the dedicated root. The
+  final check serializes registration with deletion; an unpublished connector remains tracked
+  until shutdown. However, Trino's connector SPI does not expose non-DuckLake Trino catalogs,
+  other Trino clusters, or external engines (DuckDB, Spark, DataFusion, etc.).
 - **Cost:** enabling `dedicated` mode on a storage root shared with a non-DuckLake Trino catalog
   or an external engine cannot be detected automatically by the connector; operators must
   maintain external storage-root exclusivity by deployment contract.
@@ -57,6 +58,13 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   all participating engines.
 - **Owner:** `DucklakeStorageRootRegistry.kt`, `DucklakeRemoveOrphanFilesProcedure.kt`,
   `DucklakeConfig.kt`.
+
+The pinned catalog library exposes bounded schema/table location pages only for its opt-in
+format 1.1 reader. `DucklakeSiblingStorageLocations.kt` reads format 1.0 location fields in one
+consistent JDBC transaction, using SQL-limited pages, a page count limit, and the cleanup
+item and path-size budgets shared across both isolation checks. It fails closed for metadata
+routes where a direct JDBC connection cannot be verified. Replace this SQL when the shared
+catalog publishes bounded location reads for format 1.0.
 
 ## Unbounded maintenance catalog reads
 

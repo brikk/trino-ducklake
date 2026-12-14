@@ -61,7 +61,7 @@ open class DucklakeConnectorFactory
                     .setRequiredConfigurationProperties(config)
                     .initialize()
 
-            return injector.getInstance(DucklakeConnector::class.java)
+            return injector.getInstance(DucklakeConnector::class.java).also { it.registerStorageRoot() }
         }
     }
 }

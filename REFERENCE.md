@@ -294,9 +294,12 @@ outcomes rather than returning structured result tables.
 - `remove_orphan_files` is disabled by default (`ducklake.remove-orphan-files.storage-root-ownership=disabled`)
   and requires both maintenance-admin authorization and explicit `dedicated` ownership mode.
   Before listing or deleting (including `dry_run => true`), it validates canonical storage-root
-  non-overlap against every discoverable DuckLake catalog on the same Trino server, rejects
-  custom table/schema locations outside the catalog's dedicated root, and fails closed if
-  canonical root isolation cannot be established. Because Trino's connector SPI cannot inspect
+  non-overlap against the warehouse and current schema/table locations of every registered
+  DuckLake connector instance on the same Trino server. It rejects a scan root outside the
+  catalog's dedicated root and fails closed if bounded verification cannot prove isolation.
+  Sibling metadata checks support direct PostgreSQL, MySQL, and file-backed DuckDB catalogs.
+  HDFS authorities with custom Hadoop resources are unverifiable for this purpose.
+  Because Trino's connector SPI cannot inspect
   non-DuckLake catalogs or external engines (DuckDB, Spark, other Trino clusters), operators
   must still guarantee externally that no other writer shares the storage root before enabling
   `dedicated` mode.

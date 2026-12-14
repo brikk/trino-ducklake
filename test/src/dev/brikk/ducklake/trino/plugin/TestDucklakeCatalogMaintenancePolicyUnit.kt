@@ -14,7 +14,13 @@
 package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
+import dev.brikk.ducklake.catalog.TableColumnSpec
+import dev.brikk.ducklake.catalog.TableLocationSpec
 import dev.brikk.ducklake.trino.plugin.DucklakeStorageRootRegistry.StorageRootContext
+import io.trino.filesystem.FileEntry
+import io.trino.filesystem.FileIterator
+import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.manager.FileSystemConfig
 import io.trino.plugin.base.security.AllowAllAccessControl
@@ -30,12 +36,19 @@ import io.trino.testing.TestingConnectorSession
 import io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatCode
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Instant
+import java.util.Optional
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Supplier
 
@@ -233,7 +246,8 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 Pair("s3://my-bucket/" to s3Ctx, "s3://my-bucket/lake" to s3Ctx),
                 Pair("s3://my-bucket/lake" to s3Ctx, "s3://my-bucket/" to s3Ctx),
                 Pair("abfs://cont@acct.dfs.core.windows.net/lake" to hadoopCtx,
-                        "wasbs://CONT@acct.blob.core.windows.net/lake/sub/" to hadoopCtx))
+                        "wasbs://CONT@acct.blob.core.windows.net/lake/sub/" to hadoopCtx),
+                Pair("hdfs://namenode/lake" to hadoopCtx, "hdfs://NAMENODE:8020/lake/sub" to hadoopCtx))
 
         for ((selfSpec, siblingSpec) in overlappingPairs) {
             val registry = DucklakeStorageRootRegistry()
@@ -241,8 +255,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                     nodeId = "node-1",
                     catalogName = "cat_b",
                     registrationId = UUID.randomUUID(),
-                    configuredDataPath = siblingSpec.first,
-                    catalogRootSupplier = { siblingSpec.first },
+                    visitRoots = { _, visit -> visit(siblingSpec.first) },
                     contextSupplier = { siblingSpec.second })
             registry.register(siblingEntry)
 
@@ -284,8 +297,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                     nodeId = "node-1",
                     catalogName = "cat_b",
                     registrationId = UUID.randomUUID(),
-                    configuredDataPath = siblingSpec.first,
-                    catalogRootSupplier = { siblingSpec.first },
+                    visitRoots = { _, visit -> visit(siblingSpec.first) },
                     contextSupplier = { siblingSpec.second }))
             assertThatCode {
                 registry.validateIsolation(
@@ -304,8 +316,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 nodeId = "other-node",
                 catalogName = "cat_b",
                 registrationId = UUID.randomUUID(),
-                configuredDataPath = lakeDir.toString(),
-                catalogRootSupplier = { lakeDir.toString() },
+                visitRoots = { _, visit -> visit(lakeDir.toString()) },
                 contextSupplier = { hadoopCtx }))
         assertThatCode {
             multiNodeRegistry.validateIsolation(
@@ -327,6 +338,8 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 Pair("file://${lakeDir}//double", hadoopCtx),
                 Pair("s3://bucket/a\\b", s3Ctx),
                 Pair("hdfs:///no-authority/lake", hadoopCtx),
+                Pair("hdfs://nameservice/lake", hadoopWithResourcesCtx),
+                Pair("hdfs://namenode:65536/lake", hadoopCtx),
                 Pair("customfs://host/lake", hadoopCtx),
                 Pair("local:///lake", StorageRootContext(FileSystemConfig().setLocalEnabled(true), localRootPath = null)),
                 Pair("local:///lake", StorageRootContext(
@@ -363,8 +376,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 nodeId = "node-1",
                 catalogName = "broken_sibling",
                 registrationId = UUID.randomUUID(),
-                configuredDataPath = siblingPrefixDir.toString(),
-                catalogRootSupplier = { throw IllegalStateException("metadata DB unreachable") },
+                visitRoots = { _, _ -> throw IllegalStateException("metadata DB unreachable") },
                 contextSupplier = { hadoopCtx }))
         assertTrinoExceptionThrownBy {
             failingSiblingRegistry.validateIsolation(
@@ -387,8 +399,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 nodeId = "node-1",
                 catalogName = "sibling_cat",
                 registrationId = UUID.randomUUID(),
-                configuredDataPath = "file://${sharedDir}/",
-                catalogRootSupplier = { "file://${sharedDir}/" },
+                visitRoots = { _, visit -> visit("file://${sharedDir}/") },
                 contextSupplier = { hadoopCtx }))
 
         val catalog = Proxy.newProxyInstance(
@@ -416,8 +427,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 registry = registry,
                 nodeId = "node-1",
                 catalogName = "self_cat",
-                catalog = catalog,
-                configuredDataPath = config.getDataPath(),
+                config = config,
                 catalogConfig = mapOf("fs.hadoop.enabled" to "true"),
                 fileSystemConfig = fsConfig,
                 fileSystemFactory = failFs)
@@ -431,6 +441,159 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                     .hasMessageContaining("overlaps DuckLake catalog 'sibling_cat'")
         }
         assertThat(fsCalls.get()).isZero()
+    }
+
+    @Test
+    fun siblingLocationPagesShareItemBudgetAndOnlyVisitCurrentScopes() {
+        val warehouse = Files.createDirectories(tempDir.resolve("sibling"))
+        val config = DucklakeTestCatalogEnvironment.createLocalCatalog(tempDir.resolve("sibling.db"), warehouse)
+        val columns = listOf(TableColumnSpec.leaf("id", "int32", true))
+        JdbcDucklakeCatalog(config.toCatalogConfig()).use { sibling ->
+            sibling.createSchema("s")
+            sibling.createTable("s", "dropped", columns, null, TableLocationSpec("dropped/", true))
+            sibling.dropTable("s", "dropped")
+            sibling.createTable("s", "first_active", columns, null, TableLocationSpec("first/", true))
+            sibling.createTable("s", "second_active", columns, null, TableLocationSpec("second/", true))
+
+            val locations = DucklakeSiblingStorageLocations(config)
+            val paths = mutableListOf<String>()
+            val budget = DucklakeSiblingStorageLocations.Budget(1, 10, 10_000) {}
+            locations.visitRoots(budget) { paths.add(it) }
+            assertThat(paths).contains("$warehouse/", "$warehouse/s/", "$warehouse/s/first/", "$warehouse/s/second/")
+                    .doesNotContain("$warehouse/s/dropped/")
+
+            assertTrinoExceptionThrownBy {
+                locations.visitRoots(DucklakeSiblingStorageLocations.Budget(1, 2, 10_000) {}) {}
+            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("sibling storage location item budget exhausted")
+        }
+    }
+
+    @Test
+    fun droppedInstanceRemainsVisibleAfterCatalogNameIsRecreatedUntilShutdown() {
+        val registry = DucklakeStorageRootRegistry()
+        val olderInstance = registration("memory:///warehouse", "self_cat")
+        val replacement = registration("memory:///another", "self_cat")
+        registry.register(olderInstance)
+        // DROP has unpublished the old connector, but Trino has not called its shutdown.
+        registry.register(replacement)
+        assertTrinoExceptionThrownBy {
+            registry.validateIsolation(
+                    "node-1", "self_cat", replacement.registrationId,
+                    "memory:///warehouse", "memory:///warehouse", StorageRootContext(FileSystemConfig()))
+        }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("overlaps DuckLake catalog 'self_cat'")
+
+        registry.unregister(olderInstance)
+        assertThatCode {
+            registry.validateIsolation(
+                    "node-1", "self_cat", replacement.registrationId,
+                    "memory:///warehouse", "memory:///warehouse", StorageRootContext(FileSystemConfig()))
+        }.doesNotThrowAnyException()
+        assertTrinoExceptionThrownBy {
+            registry.validateIsolation(
+                    "node-1", "other_cat", UUID.randomUUID(),
+                    "memory:///another", "memory:///another", StorageRootContext(FileSystemConfig()))
+        }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("overlaps DuckLake catalog 'self_cat'")
+    }
+
+    @Test
+    fun overlappingRegistrationDuringListingIsCaughtBeforeDeletion() {
+        val registry = DucklakeStorageRootRegistry()
+        val deletes = AtomicInteger()
+        val procedure = sweepProcedure(registry, onList = {
+            registry.register(registration("memory:///warehouse/sibling"))
+        }, onDelete = { deletes.incrementAndGet() })
+        assertTrinoExceptionThrownBy {
+            procedure.removeOrphanFiles(sessionFor("maint_user"), AllowAllAccessControl(), null, null, "7d", false)
+        }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("overlaps DuckLake catalog 'sibling_cat'")
+        assertThat(deletes.get()).isZero()
+    }
+
+    @Test
+    fun registrationWaitsUntilDeletionCompletes() {
+        val registry = DucklakeStorageRootRegistry()
+        val deleting = CountDownLatch(1)
+        val finishDelete = CountDownLatch(1)
+        val registering = CountDownLatch(1)
+        val procedure = sweepProcedure(registry, onDelete = {
+            deleting.countDown()
+            check(finishDelete.await(10, TimeUnit.SECONDS))
+        })
+        Executors.newFixedThreadPool(2).use { executor ->
+            val sweep = executor.submit {
+                procedure.removeOrphanFiles(sessionFor("maint_user"), AllowAllAccessControl(), null, null, "7d", false)
+            }
+            try {
+                assertThat(deleting.await(10, TimeUnit.SECONDS)).isTrue()
+                val registration = executor.submit {
+                    registering.countDown()
+                    registry.register(registration("memory:///warehouse"))
+                }
+                assertThat(registering.await(10, TimeUnit.SECONDS)).isTrue()
+                assertThatThrownBy { registration.get(200, TimeUnit.MILLISECONDS) }.isInstanceOf(TimeoutException::class.java)
+                finishDelete.countDown()
+                registration.get(10, TimeUnit.SECONDS)
+                sweep.get(10, TimeUnit.SECONDS)
+            }
+            finally {
+                finishDelete.countDown()
+            }
+        }
+    }
+
+    private fun registration(path: String, catalogName: String = "sibling_cat") =
+        DucklakeStorageRootRegistry.RegisteredCatalogRoot(
+                nodeId = "node-1",
+                catalogName = catalogName,
+                registrationId = UUID.randomUUID(),
+                visitRoots = { _, visit -> visit(path) },
+                contextSupplier = { StorageRootContext(FileSystemConfig()) })
+
+    private fun sweepProcedure(
+            registry: DucklakeStorageRootRegistry,
+            onList: () -> Unit = {},
+            onDelete: () -> Unit,
+    ): DucklakeRemoveOrphanFilesProcedure {
+        val catalog = Proxy.newProxyInstance(
+                DucklakeCatalog::class.java.classLoader,
+                arrayOf(DucklakeCatalog::class.java)) { _, method, args ->
+            when (method.name) {
+                "readSession" -> (args[0] as Supplier<*>).get()
+                "isEncrypted" -> false
+                "getCurrentSnapshotId" -> 1L
+                "getCleanupDataPath" -> "memory:///warehouse"
+                "listRetainedFileReferencePage", "listScheduledFileReferencePage" -> emptyList<Any>()
+                else -> throw AssertionError("Unexpected catalog.${method.name}")
+            }
+        } as DucklakeCatalog
+        val orphan = Location.of("memory:///warehouse/ducklake-aged.parquet")
+        val fileSystem = Proxy.newProxyInstance(
+                TrinoFileSystem::class.java.classLoader,
+                arrayOf(TrinoFileSystem::class.java)) { _, method, args ->
+            when (method.name) {
+                "listFiles" -> {
+                    onList()
+                    val files = listOf(FileEntry(orphan, 1, Instant.EPOCH, Optional.empty())).iterator()
+                    object : FileIterator {
+                        override fun hasNext() = files.hasNext()
+                        override fun next() = files.next()
+                    }
+                }
+                "deleteFiles" -> {
+                    assertThat(args[0]).isEqualTo(listOf(orphan))
+                    onDelete()
+                }
+                else -> throw AssertionError("Unexpected filesystem.${method.name}")
+            }
+        } as TrinoFileSystem
+        val fsFactory = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity) = fileSystem
+        }
+        val config = DucklakeConfig()
+                .setMaintenanceAdminUsers("maint_user")
+                .setRemoveOrphanFilesStorageRootOwnership("dedicated")
+        val fsConfig = FileSystemConfig()
+        val handle = DucklakeCatalogStorageRootHandle(registry, "node-1", "self_cat", config, emptyMap(), fsConfig, fsFactory)
+        return DucklakeRemoveOrphanFilesProcedure(catalog, fsFactory, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle)
     }
 
     private fun sessionFor(user: String, groups: Set<String> = emptySet()): ConnectorSession =

@@ -1,0 +1,189 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package dev.brikk.ducklake.trino.plugin
+
+import dev.brikk.ducklake.catalog.DucklakeCleanupLimits.MAX_PATH_LENGTH
+import dev.brikk.ducklake.trino.plugin.DucklakeStorageRootRegistry.Companion.failIsolation
+import java.sql.Connection
+import java.sql.DriverManager
+import java.sql.ResultSet
+import java.util.Properties
+
+/**
+ * Reads only the format 1.0 fields needed to identify a sibling's current storage directories.
+ * Catalog 0.20.0's public planning pages require format 1.1. Use the same direct JDBC database
+ * and credentials as the sibling, with one consistent snapshot for the root and all location pages.
+ */
+internal class DucklakeSiblingStorageLocations(config: DucklakeConfig) {
+    private val url = config.getCatalogDatabaseUrl()
+    private val user = config.getCatalogDatabaseUser()
+    private val password = config.getCatalogDatabasePassword()
+    private val configuredRoot = config.getDataPath()
+    private val format = config.getCatalogFormatVersion()
+
+    fun visitRoots(budget: Budget, visit: (String) -> Unit) {
+        configuredRoot?.takeIf { it.isNotBlank() }?.let(visit)
+        val jdbcUrl = checkNotNull(url) { "Missing sibling catalog JDBC URL" }
+        val usesJdbcIsolation = jdbcUrl.startsWith("jdbc:postgresql:") || jdbcUrl.startsWith("jdbc:mysql:")
+        // A separate connection must reach the same database. In-memory DuckDB and the catalog
+        // library's wrapped Quack URLs do not have that guarantee.
+        val fileDuckDb = jdbcUrl.startsWith("jdbc:duckdb:/")
+        check(format == "1.0" && (usesJdbcIsolation || fileDuckDb)) {
+            "Sibling catalog does not have a supported format 1.0 direct JDBC metadata route"
+        }
+        val properties = Properties()
+        user?.let { properties.setProperty("user", it) }
+        password?.let { properties.setProperty("password", it) }
+        DriverManager.getConnection(jdbcUrl, properties).use { connection ->
+            if (usesJdbcIsolation) {
+                connection.transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ
+                connection.isReadOnly = true
+            }
+            connection.autoCommit = false
+            check(readGlobalMetadata(connection, "version") == format) {
+                "Sibling catalog metadata format does not match the mounted format"
+            }
+            val root = readGlobalMetadata(connection, "data_path") ?: configuredRoot
+            visit(checkNotNull(root) { "No discoverable sibling data_path" })
+            val snapshot = readHead(connection)
+            visitPages(connection, SCHEMA_PAGE, snapshot, budget) { row ->
+                visit(resolveScope(root, row, 2))
+            }
+            visitPages(connection, TABLE_PAGE, snapshot, budget) { row ->
+                check(row.getObject(4) != null) { "Current sibling table has no current schema" }
+                val schemaRoot = resolveScope(root, row, 5)
+                visit(resolveScope(schemaRoot, row, 2))
+            }
+            connection.rollback()
+        }
+    }
+
+    private fun readGlobalMetadata(connection: Connection, key: String): String? =
+        connection.prepareStatement(
+                "SELECT substr(m.value, 1, $PATH_PROBE_LENGTH) FROM ducklake_metadata m " +
+                        "WHERE m.key = ? AND m.scope IS NULL LIMIT 2").use { statement ->
+            statement.setString(1, key)
+            statement.executeQuery().use { rows ->
+                val value = if (rows.next()) rows.getString(1) else null
+                check(!rows.next()) { "Duplicate sibling catalog metadata key: $key" }
+                value
+            }
+        }
+
+    private fun readHead(connection: Connection): Long =
+        connection.prepareStatement("SELECT snapshot_id FROM ducklake_snapshot ORDER BY snapshot_id DESC LIMIT 1").use { statement ->
+            statement.executeQuery().use { rows ->
+                check(rows.next())
+                val snapshot = rows.getLong(1)
+                check(!rows.wasNull() && snapshot >= 0) { "Missing sibling catalog head snapshot" }
+                snapshot
+            }
+        }
+
+    private fun visitPages(
+            connection: Connection,
+            sql: String,
+            snapshot: Long,
+            budget: Budget,
+            visitRow: (ResultSet) -> Unit,
+    ) {
+        connection.prepareStatement(sql).use { statement ->
+            statement.setLong(1, snapshot)
+            var afterId = -1L
+            while (true) {
+                val limit = budget.nextPageLimit()
+                statement.setLong(2, afterId)
+                // Inspect one extra key so duplicate current IDs cannot hide across page boundaries.
+                statement.setInt(3, limit + 1)
+                statement.executeQuery().use { rows ->
+                    repeat(limit) {
+                        if (!rows.next()) return
+                        val id = rows.getLong(1)
+                        check(id > afterId) { "Sibling storage location cursor did not advance" }
+                        budget.consumeItem()
+                        visitRow(rows)
+                        afterId = id
+                    }
+                    if (!rows.next()) return
+                    check(rows.getLong(1) > afterId) { "Duplicate current sibling storage location ID" }
+                }
+            }
+        }
+    }
+
+    private fun resolveScope(parent: String, row: ResultSet, pathColumn: Int): String {
+        val path = row.getString(pathColumn) ?: return parent
+        check(path.length <= MAX_PATH_LENGTH) { "Sibling scope path exceeds the path-length limit" }
+        if (path.isBlank()) return parent
+        val relative = row.getBoolean(pathColumn + 1)
+        check(!row.wasNull()) { "Sibling scope path has no relative flag" }
+        if (!relative) return path
+        val separator = if (parent.endsWith('/')) "" else "/"
+        check(parent.length + separator.length + path.length <= MAX_PATH_LENGTH) {
+            "Resolved sibling scope path exceeds the path-length limit"
+        }
+        return "$parent$separator$path"
+    }
+
+    internal class Budget(
+            private val batchSize: Int,
+            private var remainingItems: Long,
+            private var remainingPathChars: Long,
+            private val checkNotCancelled: () -> Unit,
+    ) {
+        private var remainingPages = MAX_LOCATION_PAGES
+
+        fun nextPageLimit(): Int {
+            checkNotCancelled()
+            if (remainingPages == 0) failIsolation("sibling storage location page budget exhausted")
+            remainingPages--
+            return minOf(batchSize.toLong(), remainingItems + 1).toInt()
+        }
+
+        fun consumeItem() {
+            checkNotCancelled()
+            if (remainingItems == 0L) failIsolation("sibling storage location item budget exhausted")
+            remainingItems--
+        }
+
+        fun chargePath(path: String) {
+            if (path.length > remainingPathChars) failIsolation("sibling storage location path-size budget exhausted")
+            remainingPathChars -= path.length
+        }
+    }
+
+    private companion object {
+        const val MAX_LOCATION_PAGES = 10_000
+        const val PATH_PROBE_LENGTH = MAX_PATH_LENGTH + 1
+        const val SCHEMA_PAGE = """
+            WITH head(id) AS (SELECT CAST(? AS DECIMAL(19, 0)))
+            SELECT s.schema_id, substr(s.path, 1, $PATH_PROBE_LENGTH), s.path_is_relative
+            FROM ducklake_schema s CROSS JOIN head
+            WHERE s.begin_snapshot <= head.id AND (s.end_snapshot IS NULL OR s.end_snapshot > head.id)
+              AND s.schema_id > ?
+            ORDER BY s.schema_id LIMIT ?
+        """
+        const val TABLE_PAGE = """
+            WITH head(id) AS (SELECT CAST(? AS DECIMAL(19, 0)))
+            SELECT t.table_id, substr(t.path, 1, $PATH_PROBE_LENGTH), t.path_is_relative,
+                   s.schema_id, substr(s.path, 1, $PATH_PROBE_LENGTH), s.path_is_relative
+            FROM ducklake_table t CROSS JOIN head
+            LEFT JOIN ducklake_schema s ON s.schema_id = t.schema_id AND s.begin_snapshot <= head.id
+              AND (s.end_snapshot IS NULL OR s.end_snapshot > head.id)
+            WHERE t.begin_snapshot <= head.id AND (t.end_snapshot IS NULL OR t.end_snapshot > head.id)
+              AND t.table_id > ?
+            ORDER BY t.table_id LIMIT ?
+        """
+    }
+}

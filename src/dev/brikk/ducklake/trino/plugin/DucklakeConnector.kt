@@ -65,7 +65,7 @@ class DucklakeConnector @Inject constructor(
             .map { ClassLoaderSafeConnectorTableFunction(it, javaClass.classLoader) }
             .toSet()
 
-    init {
+    internal fun registerStorageRoot() {
         storageRootHandle.register()
     }
 
@@ -131,11 +131,15 @@ class DucklakeConnector @Inject constructor(
 
     override fun shutdown() {
         try {
-            storageRootHandle.unregister()
             lifeCycleManager.stop()
         }
         finally {
-            catalog.close()
+            try {
+                catalog.close()
+            }
+            finally {
+                storageRootHandle.unregister()
+            }
         }
     }
 }

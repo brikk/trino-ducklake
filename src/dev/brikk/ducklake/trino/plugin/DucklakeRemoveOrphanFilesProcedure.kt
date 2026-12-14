@@ -82,6 +82,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    all retained data/delete references ([DucklakeCatalog.listRetainedFileReferencePage]) plus
  *    all scheduled-deletion queue entries including young and undated rows
  *    ([DucklakeCatalog.listScheduledFileReferencePage]).
+ *  - Checks registered sibling connectors' warehouse, current schema, and current table locations
+ *    before enumeration and again afterward under a registration lock held through deletion.
+ *    Sibling location checks have their own bounded page, item, and path-size budgets.
  *  - Aggregate traversal across retained data/delete references, scheduled references, and listed
  *    filesystem entries is bounded by `ducklake.cleanup.max-reference-files` (paged in chunks of
  *    `ducklake.cleanup.batch-size`), and resolved path lengths and aggregate resolved path sizes
@@ -145,7 +148,6 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             pathIdentity,
             fileSystemConfig,
             DucklakeCatalogStorageRootHandle.standaloneForTesting(
-                    catalog = catalog,
                     config = config,
                     fileSystemConfig = fileSystemConfig,
                     fileSystemFactory = fileSystemFactory,
@@ -207,10 +209,19 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         checkNotCancelled()
         val cutoff: Instant = Instant.now().minusMillis(retention.toMillis())
 
-        val plan = planKnownOwnership(session, schemaName, tableName)
+        val isolationBudget = DucklakeSiblingStorageLocations.Budget(
+                batchSize, maxReferenceFiles, options.maxResolvedPathChars, ::checkNotCancelled)
+        val plan = storageRootHandle.withStableRegistrations {
+            planKnownOwnership(session, schemaName, tableName, isolationBudget)
+        }
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
         val batch = findOrphans(session, fileSystem, plan, cutoff)
-        applyBatch(fileSystem, plan, batch, dryRun)
+        storageRootHandle.withStableRegistrations {
+            checkNotCancelled()
+            // Catalogs may mount and sibling locations may change while the filesystem is listed.
+            storageRootHandle.validateOrphanSweepIsolation(plan.catalogRoot, plan.scanRoot, session.identity, isolationBudget)
+            applyBatch(fileSystem, plan, batch, dryRun)
+        }
     }
 
     private fun requireDedicatedStorageRootOwnership() {
@@ -224,8 +235,12 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         }
     }
 
-    private fun planKnownOwnership(session: ConnectorSession, schemaName: String?, tableName: String?): OwnershipPlan =
-            catalog.queryReadSession(session.queryId) {
+    private fun planKnownOwnership(
+            session: ConnectorSession,
+            schemaName: String?,
+            tableName: String?,
+            isolationBudget: DucklakeSiblingStorageLocations.Budget,
+    ): OwnershipPlan = catalog.queryReadSession(session.queryId) {
         checkNotCancelled()
         DucklakeEncryptedCatalogGuard.requireUnencrypted(catalog)
         val snapshotId = catalog.currentSnapshotId
@@ -239,14 +254,14 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             throw TrinoException(GENERIC_USER_ERROR,
                     "remove_orphan_files cannot resolve a bounded scan path; no files were deleted")
         }
-        storageRootHandle.validateOrphanSweepIsolation(root, scanRoot, session.identity)
+        storageRootHandle.validateOrphanSweepIsolation(root, scanRoot, session.identity, isolationBudget)
         val rootKey = cleanupKey(scanRoot)
         val knownPaths = mutableSetOf<Key>()
         val budget = TraversalBudget(maxReferenceFiles, options.maxResolvedPathChars)
         budget.chargePath(scanRoot)
         collectRetainedReferences(root, rootKey, knownPaths, budget)
         collectScheduledReferences(root, rootKey, knownPaths, budget)
-        OwnershipPlan(snapshotId, scanRoot, rootKey, scopeLabel, knownPaths, budget)
+        OwnershipPlan(snapshotId, root, scanRoot, rootKey, scopeLabel, knownPaths, budget)
     }
 
     private fun resolveScanScope(
@@ -818,6 +833,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
 
     private data class OwnershipPlan(
             val snapshotId: Long,
+            val catalogRoot: String?,
             val scanRoot: String,
             val rootKey: Key,
             val scopeLabel: String,

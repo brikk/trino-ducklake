@@ -355,6 +355,39 @@ class TestDucklakeCatalogMaintenanceAccessControl : AbstractTestQueryFramework()
     }
 
     @Test
+    fun siblingCustomTableLocationUnderDedicatedRootRefusesSweep() {
+        val siblingCatalog = "custom_location_sibling"
+        val siblingDir = Files.createDirectories(rootDir.resolve(siblingCatalog))
+        mountCatalog(distributedQueryRunner, siblingCatalog, siblingDir, "$siblingDir/", emptyMap())
+        val maintIso = sessionFor("maint_admin", ISOLATED_CATALOG)
+        val sibling = sessionFor("maint_admin", siblingCatalog)
+        val table = "sibling_custom_location"
+        val tableDir = Files.createDirectories(isolatedCatalog.dataDir.resolve(table))
+        val tableName = "$siblingCatalog.$SCHEMA.$table"
+        computeActual(sibling, "CREATE TABLE $tableName (id INTEGER) WITH (location = 'file://$tableDir/')")
+        try {
+            computeActual(sibling, "INSERT INTO $tableName VALUES (42)")
+            val liveFile = Files.walk(tableDir).use { paths ->
+                paths.filter { it.fileName.toString().endsWith(".parquet") }.findFirst().orElseThrow()
+            }
+            Files.setLastModifiedTime(liveFile, FileTime.from(Instant.now().minus(10, ChronoUnit.DAYS)))
+            for (dryRun in listOf(true, false)) {
+                assertTrinoExceptionThrownBy {
+                    computeActual(maintIso,
+                            "CALL $ISOLATED_CATALOG.system.remove_orphan_files(dry_run => $dryRun)")
+                }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("overlaps DuckLake catalog '$siblingCatalog'")
+            }
+            assertThat(liveFile).exists()
+            assertThat(computeScalar(sibling, "SELECT id FROM $tableName")).isEqualTo(42)
+            // Restore the timestamp so shared fixture sweeps cannot act on this test's file.
+            Files.setLastModifiedTime(liveFile, FileTime.from(Instant.now()))
+        }
+        finally {
+            tryDropTable(siblingCatalog, table)
+        }
+    }
+
+    @Test
     fun isolatedRootSucceedsWithCrossCatalogNormalizationGroupAllowlistAndEncryptedPlaintextControls() {
         val maintIso = sessionFor("maint_admin", ISOLATED_CATALOG)
         val groupIso = sessionFor("group_admin", ISOLATED_CATALOG, groups = setOf("maint_ops"))

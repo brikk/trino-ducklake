@@ -371,18 +371,21 @@ internal object DucklakeParquetPromotedCoercion {
      * signs, fractional-second trailing-zero trimming, and `Int.MIN_VALUE` / `Long.MIN_VALUE`
      * without signed-negation overflow.
      */
-    internal fun formatDuckdbInterval(months: Int, days: Int, micros: Long): String {
+    internal fun formatDuckdbInterval(months: Int, days: Int, micros: Long): String =
+        formatDuckdbInterval(months.toLong(), days.toLong(), micros)
+
+    internal fun formatDuckdbInterval(months: Long, days: Long, micros: Long): String {
         val years = months / MONTHS_PER_YEAR
         val remMonths = months % MONTHS_PER_YEAR
         val parts = ArrayList<String>(4)
-        if (years != 0) {
-            parts += if (years == 1 || years == -1) "$years year" else "$years years"
+        if (years != 0L) {
+            parts += if (years == 1L || years == -1L) "$years year" else "$years years"
         }
-        if (remMonths != 0) {
-            parts += if (remMonths == 1 || remMonths == -1) "$remMonths month" else "$remMonths months"
+        if (remMonths != 0L) {
+            parts += if (remMonths == 1L || remMonths == -1L) "$remMonths month" else "$remMonths months"
         }
-        if (days != 0) {
-            parts += if (days == 1 || days == -1) "$days day" else "$days days"
+        if (days != 0L) {
+            parts += if (days == 1L || days == -1L) "$days day" else "$days days"
         }
         if (micros != 0L || parts.isEmpty()) {
             parts += formatIntervalMicros(micros)

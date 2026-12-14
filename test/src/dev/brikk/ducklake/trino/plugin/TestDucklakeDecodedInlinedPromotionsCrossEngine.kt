@@ -263,4 +263,311 @@ class TestDucklakeDecodedInlinedPromotionsCrossEngine : AbstractDucklakeCrossEng
             tryDropTable(table)
         }
     }
+
+    private fun seedLocalDuckDbIntervalFixture(
+        attachUri: String,
+        dataDir: java.nio.file.Path,
+        sharedValues: String,
+        mixedSeedValues: String,
+    ): Pair<List<List<Any?>>, List<List<Any?>>> {
+        DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+            conn.createStatement().use { st ->
+                st.execute("INSTALL ducklake; LOAD ducklake")
+                st.execute(
+                    "ATTACH '$attachUri' AS lake " +
+                        "(DATA_PATH '$dataDir', DUCKLAKE_VERSION '1.0', AUTOMATIC_MIGRATION FALSE, DATA_INLINING_ROW_LIMIT 100)",
+                )
+                st.execute("CREATE TABLE lake.main.t_inline (id INT, iv INTERVAL)")
+                st.execute("CREATE TABLE lake.main.t_parquet (id INT, iv INTERVAL)")
+                st.execute(
+                    "CALL lake.set_option('data_inlining_row_limit', 0, schema => 'main', table_name => 't_parquet')",
+                )
+                st.execute("INSERT INTO lake.main.t_inline VALUES $sharedValues, (7, INTERVAL '1 day' + INTERVAL '250 milliseconds')")
+                st.execute("DELETE FROM lake.main.t_inline WHERE id = 7")
+                st.execute("INSERT INTO lake.main.t_parquet VALUES $sharedValues")
+
+                st.execute("CREATE TABLE lake.main.t_mixed_inline (id INT, iv INTERVAL)")
+                st.execute("CREATE TABLE lake.main.t_mixed_flushed (id INT, iv INTERVAL)")
+                st.execute("INSERT INTO lake.main.t_mixed_inline VALUES $mixedSeedValues")
+                st.execute("INSERT INTO lake.main.t_mixed_flushed VALUES $mixedSeedValues")
+
+                // Populate mixed-sign, negative-fraction & microsecond intervals directly in the
+                // native inlined tables (DuckDB's INSERT guards Parquet compatibility, while
+                // DuckDB reads native inlined INTERVAL rows with mixed signs/negative fractions).
+                for (bareName in listOf("t_mixed_inline", "t_mixed_flushed")) {
+                    val inlinedName = st.executeQuery(
+                        "SELECT i.table_name FROM __ducklake_metadata_lake.ducklake_inlined_data_tables i " +
+                            "JOIN __ducklake_metadata_lake.ducklake_table t ON t.table_id = i.table_id " +
+                            "WHERE t.table_name = '$bareName' AND t.end_snapshot IS NULL",
+                    ).use { rs -> check(rs.next()); rs.getString(1) }
+                    st.execute(
+                        "UPDATE __ducklake_metadata_lake.\"$inlinedName\" " +
+                            "SET iv = INTERVAL '2 months' - INTERVAL '3 days' + INTERVAL '1 hour 2 minutes 3 seconds 450 milliseconds' WHERE id = 3",
+                    )
+                    st.execute(
+                        "UPDATE __ducklake_metadata_lake.\"$inlinedName\" " +
+                            "SET iv = INTERVAL '-3 months' + INTERVAL '1 day' - INTERVAL '500 milliseconds' WHERE id = 4",
+                    )
+                    st.execute(
+                        "UPDATE __ducklake_metadata_lake.\"$inlinedName\" " +
+                            "SET iv = INTERVAL '2 months' - INTERVAL '3 days' + INTERVAL '100 hours' + INTERVAL '123456 microseconds' WHERE id = 5",
+                    )
+                    st.execute(
+                        "UPDATE __ducklake_metadata_lake.\"$inlinedName\" " +
+                            "SET iv = INTERVAL '-1 microsecond' WHERE id = 6",
+                    )
+                }
+
+                val expectedShared = st.executeQuery("SELECT id, CAST(iv AS VARCHAR) FROM lake.main.t_parquet ORDER BY id").use { rs ->
+                    buildList { while (rs.next()) add(listOf(rs.getObject(1), rs.getObject(2))) }
+                }
+                val expectedMixed = st.executeQuery(
+                    "SELECT id, CAST(iv AS VARCHAR) FROM lake.main.t_mixed_inline ORDER BY id",
+                ).use { rs ->
+                    buildList { while (rs.next()) add(listOf(rs.getObject(1), rs.getObject(2))) }
+                }
+                return expectedShared to expectedMixed
+            }
+        }
+    }
+
+    @Test
+    fun inlinedIntervalsMatchParquetAndDuckDbAcrossEqualityFilterJoinCdcAndFlush() {
+        dev.brikk.ducklake.catalog.TestingDucklakeLocalDuckDbCatalogFixture().use { fixture ->
+            val dir = fixture.catalogDirectory("decoded-inline-intervals")
+            java.nio.file.Files.createDirectories(dir)
+            val dbFile = dir.resolve("lake.db")
+            val dataDir = dir.resolve("data")
+            val attachUri = "ducklake:${dbFile.toAbsolutePath()}"
+            val jdbcUrl = "jdbc:duckdb:${dbFile.toAbsolutePath()}"
+
+            val sharedValues =
+                """
+                (1, INTERVAL '1 day'),
+                (2, INTERVAL '3 months'),
+                (3, INTERVAL '0 seconds'),
+                (4, INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6 seconds 789 milliseconds'),
+                (5, INTERVAL '123 milliseconds'),
+                (6, NULL::INTERVAL)
+                """.trimIndent()
+            val mixedSeedValues =
+                """
+                (1, INTERVAL '1 day'),
+                (2, INTERVAL '3 months'),
+                (3, INTERVAL '1 day'),
+                (4, INTERVAL '1 day'),
+                (5, INTERVAL '1 day'),
+                (6, INTERVAL '1 day'),
+                (7, NULL::INTERVAL)
+                """.trimIndent()
+
+            val (expectedSharedDuckDb, expectedMixedDuckDb) =
+                seedLocalDuckDbIntervalFixture(attachUri, dataDir, sharedValues, mixedSeedValues)
+
+            val session = io.trino.testing.TestingSession.testSessionBuilder().setCatalog("lake").setSchema("main").build()
+            io.trino.testing.DistributedQueryRunner.builder(session).setWorkerCount(0).build().use { runner ->
+                runner.installPlugin(DucklakePlugin())
+                runner.createCatalog(
+                    "lake",
+                    "ducklake",
+                    mapOf(
+                        "ducklake.catalog.database-url" to jdbcUrl,
+                        "ducklake.data-path" to dataDir.toString(),
+                        "fs.hadoop.enabled" to "true",
+                    ),
+                )
+
+                // Verify t_inline and t_mixed_* stayed inlined (0 data files), while t_parquet is file-backed (1 data file).
+                assertThat(runner.execute("SELECT count(*) FROM \"t_inline\$files\"").onlyValue).isEqualTo(0L)
+                assertThat(runner.execute("SELECT count(*) FROM \"t_parquet\$files\"").onlyValue).isEqualTo(1L)
+                assertThat(runner.execute("SELECT count(*) FROM \"t_mixed_inline\$files\"").onlyValue).isEqualTo(0L)
+                assertThat(runner.execute("SELECT count(*) FROM \"t_mixed_flushed\$files\"").onlyValue).isEqualTo(0L)
+
+                val inlineRows = runner.execute("SELECT id, iv FROM t_inline ORDER BY id").materializedRows.map { it.fields }
+                val parquetRows = runner.execute("SELECT id, iv FROM t_parquet ORDER BY id").materializedRows.map { it.fields }
+                assertThat(inlineRows).isEqualTo(expectedSharedDuckDb)
+                assertThat(parquetRows).isEqualTo(expectedSharedDuckDb)
+                assertThat(inlineRows.map { it[1] }).containsExactly(
+                    "1 day",
+                    "3 months",
+                    "00:00:00",
+                    "1 year 2 months 3 days 04:05:06.789",
+                    "00:00:00.123",
+                    null,
+                )
+
+                // Equality & JOIN between inlined and DuckDB-written Parquet tables.
+                assertThat(
+                    runner.execute("SELECT i.id, p.id FROM t_inline i JOIN t_parquet p ON i.iv = p.iv ORDER BY i.id")
+                        .materializedRows.map { it.fields },
+                ).containsExactly(listOf(1, 1), listOf(2, 2), listOf(3, 3), listOf(4, 4), listOf(5, 5))
+                assertThat(
+                    runner.execute("SELECT count(*) FROM t_inline i JOIN t_parquet p ON i.id = p.id WHERE i.iv IS NOT DISTINCT FROM p.iv").onlyValue,
+                ).isEqualTo(6L)
+
+                // Filters match identically on inline and Parquet tables.
+                for ((predicate, expectedId) in listOf(
+                    "iv = '1 day'" to 1,
+                    "iv = '3 months'" to 2,
+                    "iv = '00:00:00'" to 3,
+                    "iv = '1 year 2 months 3 days 04:05:06.789'" to 4,
+                    "iv = '00:00:00.123'" to 5,
+                    "iv IS NULL" to 6,
+                )) {
+                    assertThat(runner.execute("SELECT id FROM t_inline WHERE $predicate").onlyValue).isEqualTo(expectedId)
+                    assertThat(runner.execute("SELECT id FROM t_parquet WHERE $predicate").onlyValue).isEqualTo(expectedId)
+                }
+
+                // CDC over inline intervals (insertions + deletions).
+                val endSnap = runner.execute("SELECT max(snapshot_id) FROM \"t_inline\$snapshots\"").onlyValue as Long
+                assertThat(
+                    runner.execute(
+                        "SELECT id, iv FROM TABLE(lake.system.table_insertions('main', 't_inline', 1, $endSnap)) ORDER BY id",
+                    ).materializedRows.map { it.fields },
+                ).isEqualTo(expectedSharedDuckDb + listOf(listOf(7, "1 day 00:00:00.25")))
+                assertThat(
+                    runner.execute(
+                        "SELECT id, iv FROM TABLE(lake.system.table_deletions('main', 't_inline', 1, $endSnap))",
+                    ).materializedRows.map { it.fields },
+                ).containsExactly(listOf(7, "1 day 00:00:00.25"))
+
+                // Flush t_inline -> Parquet preserves exact interval text and JOIN with DuckDB Parquet.
+                runner.execute("CALL lake.system.flush_inlined_data(schema_name => 'main', table_name => 't_inline')")
+                assertThat(runner.execute("SELECT count(*) FROM \"t_inline\$files\"").onlyValue).isEqualTo(1L)
+                assertThat(runner.execute("SELECT id, iv FROM t_inline ORDER BY id").materializedRows.map { it.fields })
+                    .isEqualTo(expectedSharedDuckDb)
+                assertThat(
+                    runner.execute("SELECT count(*) FROM t_inline i JOIN t_parquet p ON i.iv = p.iv").onlyValue,
+                ).isEqualTo(5L)
+
+                // Mixed-sign, negative-fraction & microsecond intervals: inline vs flushed Parquet + CDC.
+                assertThat(runner.execute("SELECT id, iv FROM t_mixed_inline ORDER BY id").materializedRows.map { it.fields })
+                    .isEqualTo(expectedMixedDuckDb)
+                val mixedEnd = runner.execute("SELECT max(snapshot_id) FROM \"t_mixed_inline\$snapshots\"").onlyValue as Long
+                assertThat(
+                    runner.execute(
+                        "SELECT id, iv FROM TABLE(lake.system.table_insertions('main', 't_mixed_inline', 1, $mixedEnd)) ORDER BY id",
+                    ).materializedRows.map { it.fields },
+                ).isEqualTo(expectedMixedDuckDb)
+
+                runner.execute("CALL lake.system.flush_inlined_data(schema_name => 'main', table_name => 't_mixed_flushed')")
+                assertThat(runner.execute("SELECT count(*) FROM \"t_mixed_flushed\$files\"").onlyValue).isEqualTo(1L)
+                assertThat(
+                    runner.execute("SELECT i.id, p.id FROM t_mixed_inline i JOIN t_mixed_flushed p ON i.iv = p.iv ORDER BY i.id")
+                        .materializedRows.map { it.fields },
+                ).containsExactly(listOf(1, 1), listOf(2, 2), listOf(3, 3), listOf(4, 4), listOf(5, 5), listOf(6, 6))
+                assertThat(
+                    runner.execute(
+                        "SELECT count(*) FROM t_mixed_inline i JOIN t_mixed_flushed p ON i.id = p.id " +
+                            "WHERE i.iv IS NOT DISTINCT FROM p.iv",
+                    ).onlyValue,
+                ).isEqualTo(7L)
+                for ((predicate, expectedId) in listOf(
+                    "iv = '1 day'" to 1,
+                    "iv = '3 months'" to 2,
+                    "iv = '2 months -3 days 01:02:03.45'" to 3,
+                    "iv = '-3 months 1 day -00:00:00.5'" to 4,
+                    "iv = '2 months -3 days 100:00:00.123456'" to 5,
+                    "iv = '-00:00:00.000001'" to 6,
+                    "iv IS NULL" to 7,
+                )) {
+                    assertThat(runner.execute("SELECT id FROM t_mixed_inline WHERE $predicate").onlyValue).isEqualTo(expectedId)
+                    assertThat(runner.execute("SELECT id FROM t_mixed_flushed WHERE $predicate").onlyValue).isEqualTo(expectedId)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun postgresInlinedIntervalsMatchParquetAndDuckDbAcrossEqualityFilterJoinAndFlush() {
+        val bareInline = "iv_pg_inline"
+        val bareParquet = "iv_pg_parquet"
+        val tInline = "test_schema.$bareInline"
+        val tParquet = "test_schema.$bareParquet"
+        val sharedValues =
+            """
+            (1, INTERVAL '1 day'),
+            (2, INTERVAL '3 months'),
+            (3, INTERVAL '0 seconds'),
+            (4, INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6 seconds 789 milliseconds'),
+            (5, INTERVAL '123 milliseconds'),
+            (6, NULL::INTERVAL)
+            """.trimIndent()
+        try {
+            val sStart: Long
+            val sEnd: Long
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { st ->
+                    st.execute("CREATE TABLE ducklake_db.$tInline (id INT, iv INTERVAL)")
+                    st.execute("CREATE TABLE ducklake_db.$tParquet (id INT, iv INTERVAL)")
+                    st.execute(
+                        "CALL ducklake_db.set_option('data_inlining_row_limit', 100, " +
+                            "schema => 'test_schema', table_name => '$bareInline')",
+                    )
+                    st.execute(
+                        "CALL ducklake_db.set_option('data_inlining_row_limit', 0, " +
+                            "schema => 'test_schema', table_name => '$bareParquet')",
+                    )
+                    sStart = latestSnapshot()
+                    st.execute("INSERT INTO ducklake_db.$tInline VALUES $sharedValues, (7, INTERVAL '1 day'), (8, INTERVAL '1 day')")
+                    st.execute("INSERT INTO ducklake_db.$tParquet VALUES $sharedValues")
+                    sEnd = latestSnapshot()
+                }
+            }
+            assertRowsStayedInlined(bareInline, 8L)
+            assertRowsWrittenToParquet(bareParquet)
+
+            // Store mixed-sign & negative-fraction PostgreSQL INTERVAL values in rows 7 & 8.
+            val catalog = getIsolatedCatalog()
+            DriverManager.getConnection(catalog.jdbcUrl, catalog.user, catalog.password).use { pg ->
+                val inlinedName = pg.prepareStatement(
+                    "SELECT i.table_name FROM ducklake_inlined_data_tables i " +
+                        "JOIN ducklake_table t ON t.table_id = i.table_id " +
+                        "WHERE t.table_name = ? AND t.end_snapshot IS NULL",
+                ).use { ps ->
+                    ps.setString(1, bareInline)
+                    ps.executeQuery().use { rs -> check(rs.next()); rs.getString(1) }
+                }
+                pg.createStatement().use { st ->
+                    st.execute("""UPDATE "$inlinedName" SET iv = INTERVAL '2 months -3 days 01:02:03.45' WHERE id = 7""")
+                    st.execute("""UPDATE "$inlinedName" SET iv = INTERVAL '-3 months 1 day -00:00:00.5' WHERE id = 8""")
+                }
+            }
+
+            val duckdbExpected = duckdbRows("SELECT id, CAST(iv AS VARCHAR) FROM ducklake_db.$tInline ORDER BY id")
+            assertThat(computeActual("SELECT id, iv FROM $tInline ORDER BY id").materializedRows.map { it.fields })
+                .isEqualTo(duckdbExpected)
+            assertThat(
+                computeActual("SELECT i.id, p.id FROM $tInline i JOIN $tParquet p ON i.iv = p.iv ORDER BY i.id")
+                    .materializedRows.map { it.fields },
+            ).containsExactly(listOf(1, 1), listOf(2, 2), listOf(3, 3), listOf(4, 4), listOf(5, 5))
+            assertThat(
+                computeScalar("SELECT count(*) FROM $tInline i JOIN $tParquet p ON i.id = p.id WHERE i.iv IS NOT DISTINCT FROM p.iv"),
+            ).isEqualTo(6L)
+            for ((predicate, expectedId) in listOf(
+                "iv = '1 day'" to 1,
+                "iv = '3 months'" to 2,
+                "iv = '2 months -3 days 01:02:03.45'" to 7,
+                "iv = '-3 months 1 day -00:00:00.5'" to 8,
+                "iv IS NULL" to 6,
+            )) {
+                assertThat(computeScalar("SELECT id FROM $tInline WHERE $predicate")).isEqualTo(expectedId)
+            }
+            assertThat(
+                computeActual(
+                    "SELECT id, iv FROM TABLE(ducklake.system.table_insertions('test_schema', '$bareInline', ${sStart + 1}, $sEnd)) ORDER BY id",
+                ).materializedRows.map { it.fields },
+            ).isEqualTo(duckdbExpected)
+
+            computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bareInline')")
+            assertRowsWrittenToParquet(bareInline)
+            assertThat(computeActual("SELECT id, iv FROM $tInline ORDER BY id").materializedRows.map { it.fields })
+                .isEqualTo(duckdbExpected)
+            assertThat(computeScalar("SELECT count(*) FROM $tInline i JOIN $tParquet p ON i.iv = p.iv")).isEqualTo(5L)
+        }
+        finally {
+            tryDropTable(tInline)
+            tryDropTable(tParquet)
+        }
+    }
 }

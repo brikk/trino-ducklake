@@ -68,9 +68,19 @@ class TestDucklakeDecodedValueConverter {
     }
 
     @Test
-    fun intervalTextKeepsIndependentComponents() {
-        val value = DucklakeDecodedValueConverter.convert(DucklakeInterval(2, -3, 360000123456L), VARCHAR) as Slice
-        assertThat(value.toStringUtf8()).isEqualTo("2 months -3 days 360000123456 microseconds")
+    fun intervalTextMatchesDuckDbGrammarWithIndependentComponents() {
+        assertThat((DucklakeDecodedValueConverter.convert(DucklakeInterval(0, 1, 0), VARCHAR) as Slice).toStringUtf8())
+            .isEqualTo("1 day")
+        assertThat((DucklakeDecodedValueConverter.convert(DucklakeInterval(3, 0, 0), VARCHAR) as Slice).toStringUtf8())
+            .isEqualTo("3 months")
+        assertThat((DucklakeDecodedValueConverter.convert(DucklakeInterval(0, 0, 0), VARCHAR) as Slice).toStringUtf8())
+            .isEqualTo("00:00:00")
+        assertThat((DucklakeDecodedValueConverter.convert(DucklakeInterval(2, -3, 360000123456L), VARCHAR) as Slice).toStringUtf8())
+            .isEqualTo("2 months -3 days 100:00:00.123456")
+        assertThat((DucklakeDecodedValueConverter.convert(DucklakeInterval(-3, 1, -500_000L), VARCHAR) as Slice).toStringUtf8())
+            .isEqualTo("-3 months 1 day -00:00:00.5")
+        assertThat((DucklakeDecodedValueConverter.convert(DucklakeInterval(0, 0, -1L), VARCHAR) as Slice).toStringUtf8())
+            .isEqualTo("-00:00:00.000001")
     }
 
     @Test

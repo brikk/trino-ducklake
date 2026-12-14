@@ -101,7 +101,7 @@ internal object DucklakeDecodedValueConverter {
             array(elements, type, mapping as? InlinedTextFieldMapping.Container)
         }
         value is DucklakeInterval ->
-            Slices.utf8Slice("${value.months} months ${value.days} days ${value.micros} microseconds")
+            Slices.utf8Slice(DucklakeParquetPromotedCoercion.formatDuckdbInterval(value.months, value.days, value.micros))
         type is VarcharType -> Slices.utf8Slice(toVarchar(value))
         else -> Slices.utf8Slice(toVarchar(value))
     }

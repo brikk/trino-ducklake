@@ -28,6 +28,7 @@ import io.trino.spi.connector.ColumnMetadata
 import io.trino.spi.connector.SchemaTableName
 import io.trino.spi.connector.SchemaTablePrefix
 import java.util.Locale
+import java.util.Optional
 
 /**
  * Column metadata loaded for one `(tableId, snapshotId)` from a single
@@ -194,9 +195,12 @@ internal data class DucklakeTableColumns(
             val (tableColumns, allColumns) = load(catalog, tableId, snapshotId)
             return tableColumns.stream()
                     .map { column ->
+                        val trinoType = typeConverter.toTrinoType(column, allColumns)
                         ColumnMetadata.builder()
                                 .setName(column.columnName)
-                                .setType(typeConverter.toTrinoType(column, allColumns))
+                                .setType(trinoType)
+                                .setDefaultValue(Optional.ofNullable(
+                                        DucklakeCurrentDefaultTranslator.toTrinoDefault(column, trinoType)))
                                 .setNullable(column.nullsAllowed)
                                 .build()
                     }

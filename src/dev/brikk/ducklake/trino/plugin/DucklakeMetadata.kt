@@ -214,9 +214,12 @@ class DucklakeMetadata internal constructor(
 
             val columnMetadata: ImmutableList.Builder<ColumnMetadata> = ImmutableList.builder()
             for (column in columns) {
+                val trinoType = typeConverter.toTrinoType(column, allColumns)
                 columnMetadata.add(ColumnMetadata.builder()
                         .setName(column.columnName)
-                        .setType(typeConverter.toTrinoType(column, allColumns))
+                        .setType(trinoType)
+                        .setDefaultValue(Optional.ofNullable(
+                                DucklakeCurrentDefaultTranslator.toTrinoDefault(column, trinoType)))
                         .setNullable(column.nullsAllowed)
                         .setComment(Optional.ofNullable(columnComments[column.columnId]))
                         .build())
@@ -306,17 +309,19 @@ class DucklakeMetadata internal constructor(
 
             val columnHandles: ImmutableMap.Builder<String, ColumnHandle> = ImmutableMap.builder()
             for (column in columns) {
+                val trinoType = typeConverter.toTrinoType(column, allColumns)
                 columnHandles.put(
                         column.columnName,
                         DucklakeColumnHandle(
                                 column.columnId,
                                 column.columnName,
-                                typeConverter.toTrinoType(column, allColumns),
+                                trinoType,
                                 column.nullsAllowed,
                                 // Rows predating an ADD COLUMN ... DEFAULT must project the
                                 // initial default, not NULL (upstream issue 1135 semantics).
                                 column.initialDefault,
-                                DucklakeColumnHandle.catalogTypeMetadata(column.columnType)))
+                                DucklakeColumnHandle.catalogTypeMetadata(column.columnType),
+                                DucklakeCurrentDefaultTranslator.toTrinoDefault(column, trinoType)))
             }
             for (kind in EXPOSED_VIRTUAL_COLUMNS) {
                 columnHandles.put(kind.columnName, kind.columnHandle())
@@ -335,6 +340,7 @@ class DucklakeMetadata internal constructor(
         return ColumnMetadata.builder()
                 .setName(ducklakeColumnHandle.columnName)
                 .setType(ducklakeColumnHandle.columnType)
+                .setDefaultValue(Optional.ofNullable(ducklakeColumnHandle.defaultValue))
                 .setNullable(ducklakeColumnHandle.nullable)
                 .setHidden(ducklakeColumnHandle.isVirtual())
                 .build()

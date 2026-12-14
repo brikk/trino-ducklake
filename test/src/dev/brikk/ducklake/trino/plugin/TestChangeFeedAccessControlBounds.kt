@@ -491,6 +491,23 @@ class TestChangeFeedAccessControlBounds {
                     else emptyList()
                 },
                 textBudget = okBudget)).hasSize(1)
+
+        // 4. Current-default fields (defaultValue, defaultValueType, defaultValueDialect) also charge the budget.
+        val oversizedCurrentDefault = "x".repeat(1024)
+        for (column in listOf(
+                DucklakeColumn(1L, 1L, null, 10L, 0L, "c", "varchar", true, null, null, oversizedCurrentDefault, "literal", "duckdb"),
+                DucklakeColumn(1L, 1L, null, 10L, 0L, "c", "varchar", true, null, null, "ok", oversizedCurrentDefault, "duckdb"),
+                DucklakeColumn(1L, 1L, null, 10L, 0L, "c", "varchar", true, null, null, "ok", "literal", oversizedCurrentDefault))) {
+            assertThatThrownBy {
+                BoundedVersionHistory.drainColumnVersions(
+                        fetch = { after, _ -> if (after == null) listOf(column) else emptyList() },
+                        textBudget = VersionHistoryTextBudget(maxTextBytes = 2048L))
+            }
+                    .isInstanceOf(TrinoException::class.java)
+                    .hasMessageContaining("text budget")
+                    .extracting { (it as TrinoException).errorCode }
+                    .isEqualTo(NOT_SUPPORTED.toErrorCode())
+        }
     }
 
     private fun countingControl(

@@ -118,7 +118,13 @@ internal class DucklakeColumnTreeCache(
 
     private fun retainedSizeBytes(tree: List<DucklakeColumn>): Long =
         256L + tree.sumOf { column ->
-            256L + 2L * (column.columnName.length + column.columnType.length + (column.initialDefault?.length ?: 0))
+            256L + 2L * (
+                column.columnName.length +
+                    column.columnType.length +
+                    (column.initialDefault?.length ?: 0) +
+                    (column.defaultValue?.length ?: 0) +
+                    (column.defaultValueType?.length ?: 0) +
+                    (column.defaultValueDialect?.length ?: 0))
         }
 
     private companion object {

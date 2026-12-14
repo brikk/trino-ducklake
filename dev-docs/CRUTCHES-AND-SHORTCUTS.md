@@ -38,6 +38,26 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
 - **Owner:** `DucklakeCleanupOldFilesProcedure.kt`; limits in `DucklakeConfig.kt`; design in
   [DESIGN-shared-file-ownership.md](DESIGN-shared-file-ownership.md).
 
+## External storage-root exclusivity for `remove_orphan_files`
+
+- **Shortcut:** `remove_orphan_files` is disabled by default and requires both a configured
+  maintenance admin (`ducklake.maintenance.admin-users` / `admin-groups`) and explicit
+  `ducklake.remove-orphan-files.storage-root-ownership=dedicated`. Before scanning or deleting,
+  `DucklakeStorageRootRegistry` canonicalizes local/file/bare/symlink/S3/GCS/Azure/HDFS roots
+  and refuses overlap with any discoverable sibling DuckLake catalog mounted on the same Trino
+  server node, any scan root outside the catalog's dedicated root, or any catalog whose
+  canonical root cannot be verified. However, Trino's connector SPI does not expose non-DuckLake
+  Trino catalogs, other Trino clusters, or external engines (DuckDB, Spark, DataFusion, etc.).
+- **Cost:** enabling `dedicated` mode on a storage root shared with a non-DuckLake Trino catalog
+  or an external engine cannot be detected automatically by the connector; operators must
+  maintain external storage-root exclusivity by deployment contract.
+- **Real fix:** a storage-layer or cross-engine root ownership/lease marker checked jointly by
+  all writers and cleaners sharing a lakehouse storage prefix.
+- **Removal criterion:** such a cross-engine ownership/lease protocol exists and is enforced by
+  all participating engines.
+- **Owner:** `DucklakeStorageRootRegistry.kt`, `DucklakeRemoveOrphanFilesProcedure.kt`,
+  `DucklakeConfig.kt`.
+
 ## Unbounded maintenance catalog reads
 
 `remove_orphan_files` now pages retained data/delete references and scheduled-deletion queue

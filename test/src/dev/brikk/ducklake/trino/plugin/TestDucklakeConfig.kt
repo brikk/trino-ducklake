@@ -15,12 +15,15 @@ package dev.brikk.ducklake.trino.plugin
 
 import com.google.inject.ConfigurationException
 import dev.brikk.ducklake.catalog.DucklakeCatalogConfig
+import dev.brikk.ducklake.trino.plugin.DucklakeOrphanStorageRootOwnership.DEDICATED
+import dev.brikk.ducklake.trino.plugin.DucklakeOrphanStorageRootOwnership.DISABLED
 import dev.brikk.ducklake.trino.plugin.DucklakeTemporalPartitionEncoding.CALENDAR
 import dev.brikk.ducklake.trino.plugin.DucklakeTemporalPartitionEncoding.EPOCH
 import io.airlift.configuration.ConfigBinder.configBinder
 import io.airlift.configuration.ConfigurationFactory
 import io.airlift.configuration.ConfigurationInspector
 import io.airlift.units.Duration
+import io.trino.spi.security.ConnectorIdentity
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -279,6 +282,61 @@ class TestDucklakeConfig {
                         .`as`("cleanup reference-file limit %s is invalid", value)
                         .isInstanceOf(ConfigurationException::class.java)
                         .hasMessageContaining("ducklake.cleanup.max-reference-files")
+            }
+        }
+    }
+
+    @Test
+    fun testMaintenanceAdminAllowlistAndOrphanRootOwnershipDefaultsAndValidation() {
+        ConfigurationFactory(mapOf(
+                "ducklake.catalog.database-url" to "jdbc:postgresql://example.invalid/ducklake")).use { factory ->
+            val config = factory.build(DucklakeConfig::class.java)
+            assertThat(config.getMaintenanceAdminUsers()).isEmpty()
+            assertThat(config.getMaintenanceAdminGroups()).isEmpty()
+            assertThat(config.hasMaintenanceAdminsConfigured()).isFalse()
+            assertThat(config.isMaintenanceAdmin(ConnectorIdentity.ofUser("admin"))).isFalse()
+            assertThat(config.getRemoveOrphanFilesStorageRootOwnership()).isEqualTo(DISABLED)
+        }
+
+        ConfigurationFactory(mapOf(
+                "ducklake.catalog.database-url" to "jdbc:postgresql://example.invalid/ducklake",
+                "ducklake.maintenance.admin-users" to " alice , bob ",
+                "ducklake.maintenance.admin-groups" to " ops_admins, lake_maint ",
+                "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated")).use { factory ->
+            val config = factory.build(DucklakeConfig::class.java)
+            assertThat(config.getMaintenanceAdminUsers()).containsExactlyInAnyOrder("alice", "bob")
+            assertThat(config.getMaintenanceAdminGroups()).containsExactlyInAnyOrder("ops_admins", "lake_maint")
+            assertThat(config.hasMaintenanceAdminsConfigured()).isTrue()
+            assertThat(config.isMaintenanceAdmin(ConnectorIdentity.ofUser("alice"))).isTrue()
+            assertThat(config.isMaintenanceAdmin(ConnectorIdentity.ofUser("ALICE"))).isFalse()
+            assertThat(config.isMaintenanceAdmin(
+                    ConnectorIdentity.forUser("carol").withGroups(setOf("lake_maint")).build())).isTrue()
+            assertThat(config.isMaintenanceAdmin(
+                    ConnectorIdentity.forUser("carol").withGroups(setOf("other")).build())).isFalse()
+            assertThat(config.getRemoveOrphanFilesStorageRootOwnership()).isEqualTo(DEDICATED)
+        }
+
+        for (property in listOf("ducklake.maintenance.admin-users", "ducklake.maintenance.admin-groups")) {
+            for (invalid in listOf("*", "alice,*", "alice,,bob", ",alice", "alice,")) {
+                ConfigurationFactory(mapOf(
+                        "ducklake.catalog.database-url" to "jdbc:postgresql://example.invalid/ducklake",
+                        property to invalid)).use { factory ->
+                    assertThatThrownBy { factory.build(DucklakeConfig::class.java) }
+                            .`as`("%s=%s must be rejected", property, invalid)
+                            .isInstanceOf(ConfigurationException::class.java)
+                            .hasStackTraceContaining(property)
+                }
+            }
+        }
+
+        for (invalidMode in listOf("true", "enabled", "shared", "auto", "")) {
+            ConfigurationFactory(mapOf(
+                    "ducklake.catalog.database-url" to "jdbc:postgresql://example.invalid/ducklake",
+                    "ducklake.remove-orphan-files.storage-root-ownership" to invalidMode)).use { factory ->
+                assertThatThrownBy { factory.build(DucklakeConfig::class.java) }
+                        .`as`("storage-root-ownership=%s must be rejected", invalidMode)
+                        .isInstanceOf(ConfigurationException::class.java)
+                        .hasStackTraceContaining("ducklake.remove-orphan-files.storage-root-ownership")
             }
         }
     }

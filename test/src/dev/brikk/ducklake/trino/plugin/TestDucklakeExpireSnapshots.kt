@@ -55,7 +55,9 @@ class TestDucklakeExpireSnapshots : AbstractTestQueryFramework() {
         val config = DucklakeTestCatalogEnvironment.createPostgresCatalog(dbName, "$dataDir/")
         dev.brikk.ducklake.catalog.JdbcDucklakeCatalog(config.toCatalogConfig()).use { it.createSchema("test_schema") }
         return DucklakeQueryRunner.builder().useCatalog(config)
-            .addConnectorProperty("ducklake.maintenance.min-retention", "0s").build()
+            .addConnectorProperty("ducklake.maintenance.min-retention", "0s")
+            .addConnectorProperty("ducklake.maintenance.admin-users", "user")
+            .build()
     }
 
     @AfterAll

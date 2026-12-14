@@ -10,12 +10,6 @@ records which are still open. Accepted restrictions and their removal criteria a
 
 Wrong values, unsafe behaviour, or a supported operation that fails.
 
-### Security and maintenance safety
-
-- [ ] RV-02 catalog-wide follow-up: table-scoped procedures now enforce table/column privileges,
-  row filters and masks before work. Apply the pending maintenance-admin decision to
-  `expire_snapshots`, `cleanup_old_files` and `remove_orphan_files`.
-
 ### Values, history and transactions
 
 - [ ] RV-17a: current column defaults are not exposed through `ColumnMetadata`, so Trino INSERT

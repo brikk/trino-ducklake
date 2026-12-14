@@ -57,7 +57,7 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
     override fun createQueryRunner(): QueryRunner {
         isolatedConfig = createIsolatedCatalogConfig("historical-pin-mutations")
         baseConnectorProperties = DucklakeTestCatalogEnvironment.connectorProperties(isolatedConfig) +
-                mapOf("fs.hadoop.enabled" to "true")
+                mapOf("fs.hadoop.enabled" to "true", "ducklake.maintenance.admin-users" to "user")
 
         val defaultSession = testSessionBuilder()
                 .setCatalog(UNPINNED_CATALOG)
@@ -450,12 +450,24 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
 
             // Control: procedures work normally on an unpinned session and catalog.
             computeActual("CALL $UNPINNED_CATALOG.system.expire_snapshots(snapshot_ids => ARRAY[], dry_run => true)")
-            computeActual("CALL $UNPINNED_CATALOG.system.remove_orphan_files(schema_name => '$SCHEMA', table_name => '$table', retention_threshold => '7d', dry_run => true)")
             computeActual("CALL $UNPINNED_CATALOG.system.cleanup_old_files(retention_threshold => '7d', dry_run => true)")
             computeActual("CALL $UNPINNED_CATALOG.system.flush_inlined_data(schema_name => '$SCHEMA', table_name => '$table')")
             computeActual("CALL $UNPINNED_CATALOG.system.rewrite_data_files(schema_name => '$SCHEMA', table_name => '$table')")
             computeActual("CALL $UNPINNED_CATALOG.system.add_files(schema_name => '$SCHEMA', table_name => '$table', files => ARRAY['$fileUri'])")
             assertQuery("SELECT id, label FROM $table ORDER BY id", "VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+
+            // Dedicated non-overlapping catalog control for remove_orphan_files.
+            val dedicatedProps = DucklakeTestCatalogEnvironment.connectorProperties(createIsolatedCatalogConfig("historical-pin-dedicated-orphan")) +
+                    mapOf("fs.hadoop.enabled" to "true", "ducklake.maintenance.admin-users" to "user",
+                            "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated")
+            val dedicated = "ducklake_unpinned_orphan_ctrl"
+            queryRunner.createCatalog(dedicated, "ducklake", dedicatedProps)
+            computeActual("CREATE TABLE $dedicated.$SCHEMA.$table (id INTEGER)")
+            assertPinRefused(testSessionBuilder().setCatalog(dedicated).setSchema(SCHEMA)
+                    .setCatalogSessionProperty(dedicated, READ_SNAPSHOT_ID, "1").build(),
+                    "CALL $dedicated.system.remove_orphan_files(schema_name => '$SCHEMA', table_name => '$table', retention_threshold => '7d', dry_run => true)",
+                    READ_SNAPSHOT_ID)
+            computeActual("CALL $dedicated.system.remove_orphan_files(schema_name => '$SCHEMA', table_name => '$table', retention_threshold => '7d', dry_run => true)")
         }
         finally {
             tryDropTable(table)
@@ -746,8 +758,6 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
         }
     }
 
-    private data class SnapshotPoint(val snapshotId: Long, val pinTimestamp: Instant)
-
     private fun captureSnapshotPoint(runner: QueryRunner, tableForSnapshots: String): SnapshotPoint {
         val result = runner.execute(
                 "SELECT snapshot_id, snapshot_time FROM $UNPINNED_CATALOG.$SCHEMA.\"$tableForSnapshots\$snapshots\" " +
@@ -759,13 +769,6 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
         // Adding 2ms places pinTimestamp strictly after snapshotId while advanceClockPast ensures
         // the subsequent evolution snapshot occurs strictly after pinTimestamp.
         return SnapshotPoint(snapshotId, snapshotTime.plusMillis(2))
-    }
-
-    private fun advanceClockPast(target: Instant) {
-        val deadline = target.plusMillis(15)
-        while (Instant.now().isBefore(deadline)) {
-            Thread.sleep(5)
-        }
     }
 
     companion object {
@@ -782,25 +785,34 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
         private const val CAT_ID_VIEW = "cat_pin_id_view"
         private const val CAT_TS_TABLE = "cat_pin_ts_table"
         private const val CAT_TS_VIEW = "cat_pin_ts_view"
-
-        @Throws(Exception::class)
-        private fun createIsolatedCatalogConfig(testName: String): DucklakeConfig {
-            val isolated: DucklakeCatalogGenerator.IsolatedCatalog = when (DucklakeTestCatalogEnvironment.selectedBackend()) {
-                DucklakeTestCatalogBackend.POSTGRES ->
-                    DucklakeCatalogGenerator.generateIsolatedPostgreSqlCatalog(
-                            DucklakeTestCatalogEnvironment.getServer(), testName)
-                DucklakeTestCatalogBackend.DUCKDB_LOCAL ->
-                    DucklakeCatalogGenerator.generateIsolatedLocalDuckDbCatalog(
-                            DucklakeTestCatalogEnvironment.getLocalDuckDbFixture(), testName)
-                DucklakeTestCatalogBackend.DUCKDB_QUACK ->
-                    DucklakeCatalogGenerator.generateIsolatedDuckDbQuackCatalog(
-                            DucklakeTestCatalogEnvironment.getQuackServer(), testName)
-            }
-            return DucklakeConfig()
-                    .setCatalogDatabaseUrl(isolated.jdbcUrl)
-                    .setDataPath(isolated.dataDir.toAbsolutePath().toString())
-                    .setCatalogDatabaseUser(isolated.user)
-                    .setCatalogDatabasePassword(isolated.password)
-        }
     }
+}
+
+private data class SnapshotPoint(val snapshotId: Long, val pinTimestamp: Instant)
+
+private fun advanceClockPast(target: Instant) {
+    val deadline = target.plusMillis(15)
+    while (Instant.now().isBefore(deadline)) {
+        Thread.sleep(5)
+    }
+}
+
+@Throws(Exception::class)
+private fun createIsolatedCatalogConfig(testName: String): DucklakeConfig {
+    val isolated: DucklakeCatalogGenerator.IsolatedCatalog = when (DucklakeTestCatalogEnvironment.selectedBackend()) {
+        DucklakeTestCatalogBackend.POSTGRES ->
+            DucklakeCatalogGenerator.generateIsolatedPostgreSqlCatalog(
+                    DucklakeTestCatalogEnvironment.getServer(), testName)
+        DucklakeTestCatalogBackend.DUCKDB_LOCAL ->
+            DucklakeCatalogGenerator.generateIsolatedLocalDuckDbCatalog(
+                    DucklakeTestCatalogEnvironment.getLocalDuckDbFixture(), testName)
+        DucklakeTestCatalogBackend.DUCKDB_QUACK ->
+            DucklakeCatalogGenerator.generateIsolatedDuckDbQuackCatalog(
+                    DucklakeTestCatalogEnvironment.getQuackServer(), testName)
+    }
+    return DucklakeConfig()
+            .setCatalogDatabaseUrl(isolated.jdbcUrl)
+            .setDataPath(isolated.dataDir.toAbsolutePath().toString())
+            .setCatalogDatabaseUser(isolated.user)
+            .setCatalogDatabasePassword(isolated.password)
 }

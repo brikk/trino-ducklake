@@ -27,6 +27,7 @@ import io.trino.spi.TrinoException
 import io.trino.spi.connector.ColumnSchema
 import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSession
+import io.trino.spi.connector.SchemaRoutineName
 import io.trino.spi.connector.SchemaTableName
 import io.trino.spi.procedure.Procedure
 import io.trino.spi.security.AccessDeniedException
@@ -57,8 +58,8 @@ internal object DucklakeProcedureSupport {
 
     /**
      * A `system.<name>` procedure bound to the public method [methodName] of [target] taking
-     * `(ConnectorSession, *parameterTypes)`. Catalog-wide and orphan maintenance procedures remain
-     * on this registration until the catalog-wide maintenance authorization policy is decided.
+     * `(ConnectorSession, *parameterTypes)`. All shipped `system.*` procedures use
+     * [authorizedSystemProcedure] so Trino injects the catalog-bound [ConnectorAccessControl].
      */
     fun systemProcedure(
             name: String,
@@ -173,6 +174,36 @@ internal object DucklakeProcedureSupport {
     /** Canonical Trino [SchemaTableName] (`Locale.ENGLISH` lowercase schema and table names). */
     fun normalizeTableTarget(schemaName: String, tableName: String): SchemaTableName =
         SchemaTableName(schemaName, tableName)
+
+    /**
+     * Catalog-wide maintenance authorization enforced before any catalog metadata/data access or
+     * filesystem work for `expire_snapshots`, `cleanup_old_files`, and `remove_orphan_files`.
+     *
+     * Requires BOTH:
+     * 1. Trino [ConnectorAccessControl.checkCanExecuteProcedure] on `system.<procedureName>`, and
+     * 2. Membership in this catalog's configured maintenance-admin allowlist
+     *    (`ducklake.maintenance.admin-users` / `ducklake.maintenance.admin-groups`).
+     *
+     * Fails closed when the allowlist is empty (the default).
+     */
+    fun checkCatalogMaintenanceAuthorization(
+            session: ConnectorSession,
+            accessControl: ConnectorAccessControl,
+            procedureName: String,
+            config: DucklakeConfig,
+    ) {
+        accessControl.checkCanExecuteProcedure(null, SchemaRoutineName(SYSTEM_SCHEMA, procedureName))
+        if (!config.isMaintenanceAdmin(session.identity)) {
+            val reason = if (!config.hasMaintenanceAdminsConfigured()) {
+                "no maintenance admins are configured for this catalog " +
+                        "(set ducklake.maintenance.admin-users or ducklake.maintenance.admin-groups)"
+            }
+            else {
+                "user '${session.user}' is not in the configured maintenance admin allowlist for this catalog"
+            }
+            AccessDeniedException.denyExecuteProcedure("$SYSTEM_SCHEMA.$procedureName", reason)
+        }
+    }
 
     /**
      * Target-table INSERT check via Trino's injected [ConnectorAccessControl] (bound to the

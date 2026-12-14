@@ -13,6 +13,7 @@ package dev.brikk.ducklake.trino.plugin
 import dev.brikk.ducklake.catalog.ExpireSnapshotsResult
 import dev.brikk.ducklake.catalog.DucklakeExpiryCleanupIncompleteException
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.TrinoException
 import io.trino.testing.connector.TestingConnectorSession.SESSION
@@ -84,7 +85,8 @@ class TestDucklakeCatalogMaintenance {
             "FOR EACH ROW EXECUTE FUNCTION trial_fail_cleanup()")
         try {
             val failure = catchThrowable {
-                DucklakeExpireSnapshotsProcedure(catalog, config).expireSnapshots(SESSION, null, ids.toList(), false)
+                DucklakeExpireSnapshotsProcedure(catalog, config)
+                        .expireSnapshots(SESSION, AllowAllAccessControl(), null, ids.toList(), false)
             }
             assertThat(failure).isInstanceOf(TrinoException::class.java)
                 .hasMessageContaining("expiry is committed").hasMessageContaining("cleanUpExpiredObjects")
@@ -193,7 +195,9 @@ class TestDucklakeCatalogMaintenance {
     private fun withLake(action: (DistributedQueryRunner, JdbcDucklakeCatalog) -> Unit) {
         val server = DucklakeTestCatalogEnvironment.getServer()
         val database = "trial_" + UUID.randomUUID().toString().replace("-", "")
-        config = DucklakeTestCatalogEnvironment.createPostgresCatalog(database, "$data/").setDataPath(data.toString())
+        config = DucklakeTestCatalogEnvironment.createPostgresCatalog(database, "$data/")
+                .setDataPath(data.toString())
+                .setMaintenanceAdminUsers("user")
         DucklakeTestCatalogEnvironment.createDuckdbConnection(server.getDuckDbAttachUri(database), "$data/").use { connection ->
             connection.createStatement().use { statement ->
                 statement.execute("CALL lake.set_option('data_inlining_row_limit',0)")
@@ -201,6 +205,7 @@ class TestDucklakeCatalogMaintenance {
         }
         DucklakeQueryRunner.builder().useCatalog(config).amendSession { it.setSchema("main") }.setWorkerCount(2)
             .addConnectorProperty("ducklake.maintenance.min-retention", "0s")
+            .addConnectorProperty("ducklake.maintenance.admin-users", "user")
             .addCoordinatorProperty("node-scheduler.include-coordinator", "false").build().use { runner ->
                 JdbcDucklakeCatalog(config.toCatalogConfig()).use { catalog -> action(runner, catalog) }
             }

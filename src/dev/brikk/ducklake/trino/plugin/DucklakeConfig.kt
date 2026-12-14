@@ -21,6 +21,7 @@ import io.airlift.configuration.ConfigDescription
 import io.airlift.configuration.ConfigSecuritySensitive
 import io.airlift.units.Duration
 import io.airlift.units.MinDuration
+import io.trino.spi.security.ConnectorIdentity
 import jakarta.validation.constraints.AssertTrue
 import jakarta.validation.constraints.Max
 import jakarta.validation.constraints.Min
@@ -50,7 +51,11 @@ class DucklakeConfig {
     private var temporalPartitionEncoding: DucklakeTemporalPartitionEncoding = DucklakeTemporalPartitionEncoding.CALENDAR
     private var temporalPartitionEncodingReadLeniency: Boolean = true
     private var removeOrphanFilesMinRetention: Duration = Duration.valueOf("7d")
+    private var removeOrphanFilesStorageRootOwnership: DucklakeOrphanStorageRootOwnership =
+            DucklakeOrphanStorageRootOwnership.DISABLED
     private var maintenanceMinRetention: Duration = Duration.valueOf("7d")
+    private var maintenanceAdminUsers: Set<String> = emptySet()
+    private var maintenanceAdminGroups: Set<String> = emptySet()
     private var cleanupBatchSize: Int = 256
     private var cleanupMaxReferenceFiles: Long = 1_000_000L
     private var writeMaxOpenPartitionWriters: Int = DucklakePageSink.DEFAULT_MAX_OPEN_PARTITION_WRITERS
@@ -333,6 +338,24 @@ class DucklakeConfig {
     }
 
     @NotNull
+    fun getRemoveOrphanFilesStorageRootOwnership(): DucklakeOrphanStorageRootOwnership =
+        removeOrphanFilesStorageRootOwnership
+
+    @Config("ducklake.remove-orphan-files.storage-root-ownership")
+    @ConfigDescription("Storage-root ownership mode for remove_orphan_files: disabled (default, refuses " +
+            "remove_orphan_files) or dedicated (operator attests this catalog exclusively owns a dedicated, " +
+            "non-overlapping storage root; still validated against sibling DuckLake catalogs on the same server).")
+    fun setRemoveOrphanFilesStorageRootOwnership(value: String?): DucklakeConfig {
+        this.removeOrphanFilesStorageRootOwnership = if (value == null) {
+            DucklakeOrphanStorageRootOwnership.DISABLED
+        }
+        else {
+            DucklakeOrphanStorageRootOwnership.fromString(value)
+        }
+        return this
+    }
+
+    @NotNull
     @MinDuration("0s")
     fun getMaintenanceMinRetention(): Duration {
         return maintenanceMinRetention
@@ -345,6 +368,55 @@ class DucklakeConfig {
     fun setMaintenanceMinRetention(maintenanceMinRetention: Duration): DucklakeConfig {
         this.maintenanceMinRetention = maintenanceMinRetention
         return this
+    }
+
+    @NotNull
+    fun getMaintenanceAdminUsers(): Set<String> = maintenanceAdminUsers
+
+    @Config("ducklake.maintenance.admin-users")
+    @ConfigDescription("Comma-separated allowlist of Trino user names authorized to run catalog-wide " +
+            "maintenance procedures (expire_snapshots, cleanup_old_files, remove_orphan_files) in addition to " +
+            "Trino EXECUTE permission. Empty by default (fail closed); wildcards are rejected.")
+    fun setMaintenanceAdminUsers(value: String?): DucklakeConfig {
+        this.maintenanceAdminUsers = parseAllowlist(value, "ducklake.maintenance.admin-users")
+        return this
+    }
+
+    @NotNull
+    fun getMaintenanceAdminGroups(): Set<String> = maintenanceAdminGroups
+
+    @Config("ducklake.maintenance.admin-groups")
+    @ConfigDescription("Comma-separated allowlist of Trino group names authorized to run catalog-wide " +
+            "maintenance procedures (expire_snapshots, cleanup_old_files, remove_orphan_files) in addition to " +
+            "Trino EXECUTE permission. Empty by default (fail closed); wildcards are rejected.")
+    fun setMaintenanceAdminGroups(value: String?): DucklakeConfig {
+        this.maintenanceAdminGroups = parseAllowlist(value, "ducklake.maintenance.admin-groups")
+        return this
+    }
+
+    fun hasMaintenanceAdminsConfigured(): Boolean =
+        maintenanceAdminUsers.isNotEmpty() || maintenanceAdminGroups.isNotEmpty()
+
+    fun isMaintenanceAdmin(identity: ConnectorIdentity): Boolean =
+        identity.user in maintenanceAdminUsers ||
+                (maintenanceAdminGroups.isNotEmpty() && identity.groups.any { it in maintenanceAdminGroups })
+
+    private fun parseAllowlist(value: String?, propertyName: String): Set<String> {
+        if (value.isNullOrBlank()) {
+            return emptySet()
+        }
+        val entries = LinkedHashSet<String>()
+        for (raw in value.split(',')) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) {
+                throw IllegalArgumentException("Invalid $propertyName value '$value': empty allowlist entry")
+            }
+            if (trimmed == "*") {
+                throw IllegalArgumentException("Invalid $propertyName value '$value': wildcard '*' is not permitted")
+            }
+            entries.add(trimmed)
+        }
+        return java.util.Collections.unmodifiableSet(entries)
     }
 
     @Min(1)

@@ -22,11 +22,12 @@ import dev.brikk.ducklake.catalog.DucklakeScheduledFileReference
 import dev.brikk.ducklake.catalog.DucklakeTableFilePathRef
 import dev.brikk.ducklake.trino.plugin.DucklakeFilePathIdentity.Key
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.DEFAULT_RETENTION
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.authorizedSystemProcedure
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkCatalogMaintenanceAuthorization
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.parseRetention
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireSchemaForTable
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveSchema
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveTable
-import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.systemProcedure
 import io.airlift.log.Logger
 import io.airlift.slice.Slices.utf8Slice
 import io.airlift.units.Duration
@@ -41,6 +42,7 @@ import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT
 import io.trino.spi.StandardErrorCode.USER_CANCELED
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.procedure.Procedure
 import io.trino.spi.type.BooleanType.BOOLEAN
@@ -112,9 +114,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 class DucklakeRemoveOrphanFilesProcedure internal constructor(
         private val catalog: DucklakeCatalog,
         private val fileSystemFactory: DucklakeFileSystemFactory,
-        config: DucklakeConfig,
+        private val config: DucklakeConfig,
         private val pathIdentity: DucklakeFilePathIdentity,
         private val fileSystemConfig: FileSystemConfig,
+        private val storageRootHandle: DucklakeCatalogStorageRootHandle,
         private val options: EnumerationOptions = EnumerationOptions(),
 ) : Provider<Procedure> {
     @Inject
@@ -124,9 +127,34 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             config: DucklakeConfig,
             pathIdentity: DucklakeFilePathIdentity,
             fileSystemConfig: FileSystemConfig,
-    ) : this(catalog, fileSystemFactory, config, pathIdentity, fileSystemConfig, EnumerationOptions())
+            storageRootHandle: DucklakeCatalogStorageRootHandle,
+    ) : this(catalog, fileSystemFactory, config, pathIdentity, fileSystemConfig, storageRootHandle, EnumerationOptions())
+
+    internal constructor(
+            catalog: DucklakeCatalog,
+            fileSystemFactory: DucklakeFileSystemFactory,
+            config: DucklakeConfig,
+            pathIdentity: DucklakeFilePathIdentity,
+            fileSystemConfig: FileSystemConfig,
+            options: EnumerationOptions = EnumerationOptions(),
+            localRootOverride: Path? = null,
+    ) : this(
+            catalog,
+            fileSystemFactory,
+            config,
+            pathIdentity,
+            fileSystemConfig,
+            DucklakeCatalogStorageRootHandle.standaloneForTesting(
+                    catalog = catalog,
+                    config = config,
+                    fileSystemConfig = fileSystemConfig,
+                    fileSystemFactory = fileSystemFactory,
+                    localRootOverride = localRootOverride),
+            options)
 
     private val minRetention: Duration = config.getRemoveOrphanFilesMinRetention()
+    private val storageRootOwnership: DucklakeOrphanStorageRootOwnership =
+            config.getRemoveOrphanFilesStorageRootOwnership()
     private val configuredDataPath: String? = config.getDataPath()
     private val batchSize = config.getCleanupBatchSize().also {
         require(it in 1..DucklakeCleanupLimits.MAX_BATCH_SIZE) { "Invalid cleanup batch size" }
@@ -146,7 +174,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
     }
 
     override fun get(): Procedure =
-        systemProcedure(
+        authorizedSystemProcedure(
                 "remove_orphan_files",
                 listOf(
                         // schema_name / table_name are OPTIONAL: the more you supply, the narrower
@@ -165,11 +193,14 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
     @Suppress("unused") // invoked via MethodHandle
     fun removeOrphanFiles(
             session: ConnectorSession,
+            accessControl: ConnectorAccessControl,
             schemaName: String?,
             tableName: String?,
             retentionThreshold: String?,
             dryRun: Boolean,
     ) {
+        checkCatalogMaintenanceAuthorization(session, accessControl, "remove_orphan_files", config)
+        requireDedicatedStorageRootOwnership()
         requireSchemaForTable(schemaName, tableName)
         val retention = parseRetention(retentionThreshold, minRetention, "ducklake.remove-orphan-files.min-retention",
                 "refusing to delete recently-written files")
@@ -180,6 +211,17 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
         val batch = findOrphans(session, fileSystem, plan, cutoff)
         applyBatch(fileSystem, plan, batch, dryRun)
+    }
+
+    private fun requireDedicatedStorageRootOwnership() {
+        if (storageRootOwnership != DucklakeOrphanStorageRootOwnership.DEDICATED) {
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    "remove_orphan_files is disabled by default because orphan deletion requires dedicated " +
+                            "non-overlapping storage-root ownership; set " +
+                            "ducklake.remove-orphan-files.storage-root-ownership=dedicated only when no other " +
+                            "catalog or external writer shares this catalog's storage root")
+        }
     }
 
     private fun planKnownOwnership(session: ConnectorSession, schemaName: String?, tableName: String?): OwnershipPlan =
@@ -197,6 +239,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             throw TrinoException(GENERIC_USER_ERROR,
                     "remove_orphan_files cannot resolve a bounded scan path; no files were deleted")
         }
+        storageRootHandle.validateOrphanSweepIsolation(root, scanRoot, session.identity)
         val rootKey = cleanupKey(scanRoot)
         val knownPaths = mutableSetOf<Key>()
         val budget = TraversalBudget(maxReferenceFiles, options.maxResolvedPathChars)

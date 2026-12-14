@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.trino.testing.QueryRunner
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import java.nio.file.Files
@@ -29,6 +30,13 @@ import java.sql.DriverManager
  */
 class TestDucklakeEncryptedCatalogGuard : AbstractDucklakeCrossEngineTest() {
     override fun isolatedCatalogName(): String = "encrypted-catalog-guard"
+
+    override fun createQueryRunner(): QueryRunner =
+        DucklakeQueryRunner.builder()
+                .useIsolatedCatalog(isolatedCatalogName())
+                .addConnectorProperty("ducklake.maintenance.admin-users", "user")
+                .addConnectorProperty("ducklake.remove-orphan-files.storage-root-ownership", "dedicated")
+                .build()
 
     @Test
     fun encryptedLakeFailsClearlyBeforeDataReadButKeepsMetadataAccessible()

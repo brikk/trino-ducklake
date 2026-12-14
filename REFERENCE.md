@@ -24,7 +24,10 @@ Set these in `etc/catalog/<catalog>.properties` on the Trino nodes.
 | `ducklake.default-snapshot-id` | Unset | Catalog-wide read snapshot pin |
 | `ducklake.default-snapshot-timestamp` | Unset | Read pin as an ISO-8601 instant |
 | `ducklake.remove-orphan-files.min-retention` | `7d` | Minimum orphan-file age |
+| `ducklake.remove-orphan-files.storage-root-ownership` | `disabled` | Ownership mode for `remove_orphan_files`: `disabled` (default, refuses live and dry-run calls) or `dedicated` (operator attests exclusive non-overlapping storage-root ownership; validated against discoverable DuckLake catalogs in the same Trino server) |
 | `ducklake.maintenance.min-retention` | `7d` | Retention floor for age-based expiration/cleanup |
+| `ducklake.maintenance.admin-users` | Unset (empty) | Comma-separated Trino usernames authorized for catalog-wide maintenance (`expire_snapshots`, `cleanup_old_files`, `remove_orphan_files`) in addition to Trino `EXECUTE`; empty fails closed; wildcards (`*`) are rejected |
+| `ducklake.maintenance.admin-groups` | Unset (empty) | Comma-separated Trino groups authorized for catalog-wide maintenance (`expire_snapshots`, `cleanup_old_files`, `remove_orphan_files`) in addition to Trino `EXECUTE`; empty fails closed; wildcards (`*`) are rejected |
 | `ducklake.cleanup.batch-size` | `256` | Selected requests per `cleanup_old_files` call and reference page size for `cleanup_old_files` and `remove_orphan_files`; range 1–1024 |
 | `ducklake.cleanup.max-reference-files` | `1000000` | Retained-reference work budget per `cleanup_old_files` call and aggregate reference/filesystem traversal budget per `remove_orphan_files` call; range 1–10000000 |
 | `ducklake.read.max-physical-rows` | `1000000` | Most live inlined rows `flush_inlined_data` loads for one table; range 1–10000000 |
@@ -278,9 +281,25 @@ outcomes rather than returning structured result tables.
 
 ### Operational safety
 
-- Treat procedure execution as a trusted-operator privilege, including authority
-  over supplied file paths. Do not assume per-table access checks are enforced by
-  the procedure's EXECUTE permission.
+- Table-scoped procedures (`add_files`, `rewrite_data_files`, `flush_inlined_data`)
+  enforce Trino `EXECUTE` plus normalized target table/column write privileges and fail
+  closed on active row filters or column masks. Still treat `add_files` as a trusted
+  privilege over supplied file paths.
+- Catalog-wide maintenance procedures (`expire_snapshots`, `cleanup_old_files`,
+  `remove_orphan_files`) require **both** Trino `EXECUTE` permission on the procedure
+  **and** membership in this catalog's configured maintenance-admin allowlist
+  (`ducklake.maintenance.admin-users` or `ducklake.maintenance.admin-groups`). The
+  allowlist is empty by default (fail closed), rejects wildcards, matches exact
+  Trino user/group names per catalog, and is never satisfied by per-table grants.
+- `remove_orphan_files` is disabled by default (`ducklake.remove-orphan-files.storage-root-ownership=disabled`)
+  and requires both maintenance-admin authorization and explicit `dedicated` ownership mode.
+  Before listing or deleting (including `dry_run => true`), it validates canonical storage-root
+  non-overlap against every discoverable DuckLake catalog on the same Trino server, rejects
+  custom table/schema locations outside the catalog's dedicated root, and fails closed if
+  canonical root isolation cannot be established. Because Trino's connector SPI cannot inspect
+  non-DuckLake catalogs or external engines (DuckDB, Spark, other Trino clusters), operators
+  must still guarantee externally that no other writer shares the storage root before enabling
+  `dedicated` mode.
 - Flush inlined rows before DELETE/UPDATE/MERGE. Explicit flush of an unsupported
   partitioned table errors; wider flush scopes skip partitioned tables. A table whose
   live inlined rows exceed `ducklake.read.max-physical-rows` is refused before anything

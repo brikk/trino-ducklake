@@ -32,6 +32,7 @@ import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.local.LocalFileSystemFactory
 import io.trino.filesystem.manager.FileSystemConfig
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.TrinoException
@@ -78,6 +79,7 @@ class TestDucklakeCleanupOldFiles {
         warehouse = Files.createDirectories(root.resolve("warehouse"))
         config = DucklakeTestCatalogEnvironment.createLocalCatalog(root.resolve("catalog.db"), warehouse)
                 .setMaintenanceMinRetention(Duration.valueOf("0s"))
+                .setMaintenanceAdminUsers("user")
                 .setCleanupBatchSize(2)
                 .setCleanupMaxReferenceFiles(32)
         // Bootstrap with a physical path, then use the native filesystem's rooted namespace.
@@ -661,7 +663,7 @@ class TestDucklakeCleanupOldFiles {
         }
         DucklakeCleanupOldFilesProcedure(catalog, factory, config,
                 DucklakeFilePathIdentity(FileSystemConfig().setLocalEnabled(true)))
-                .cleanupOldFiles(SESSION, "0s", dryRun)
+                .cleanupOldFiles(SESSION, AllowAllAccessControl(), "0s", dryRun)
     }
 
     private fun createTable(name: String): Long {

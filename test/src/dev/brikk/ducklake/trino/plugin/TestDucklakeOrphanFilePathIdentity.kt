@@ -24,6 +24,7 @@ import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.local.LocalFileSystemFactory
 import io.trino.filesystem.manager.FileSystemConfig
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.TrinoException
 import io.trino.spi.security.ConnectorIdentity
@@ -56,6 +57,13 @@ class TestDucklakeOrphanFilePathIdentity {
     fun setUp() {
         warehouse = Files.createDirectories(root.resolve("warehouse"))
         config = DucklakeTestCatalogEnvironment.createLocalCatalog(root.resolve("catalog.db"), warehouse)
+                .setMaintenanceAdminUsers("user")
+                .setRemoveOrphanFilesStorageRootOwnership("dedicated")
+        DriverManager.getConnection(config.getCatalogDatabaseUrl()).use { connection ->
+            connection.createStatement().use {
+                it.execute("UPDATE ducklake_metadata SET value = 'local:///warehouse/' WHERE key = 'data_path'")
+            }
+        }
         catalog = JdbcDucklakeCatalog(config.toCatalogConfig())
         catalog.createSchema("test_schema")
         catalog.createTable("test_schema", "t", listOf(TableColumnSpec.leaf("id", "int32", true)),
@@ -89,7 +97,7 @@ class TestDucklakeOrphanFilePathIdentity {
                 fileSystem.deleteFiles(locations)
             }
         }
-        procedure(observing).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false)
+        procedure(observing).removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false)
         paths.forEach { assertThat(warehouse.resolve(it.substringAfterLast('/'))).exists() }
         assertThat(orphan).doesNotExist()
         assertThat(deleted).containsExactly(Location.of("local:///warehouse/ducklake-live name.parquet"))
@@ -100,7 +108,7 @@ class TestDucklakeOrphanFilePathIdentity {
         catalog.createTable("test_schema", "t", listOf(TableColumnSpec.leaf("id", "int32", true)),
                 null, TableLocationSpec(tableLocation.toString(), false))
         plantOrphan("ducklake-second-orphan.parquet")
-        procedure(fileSystem).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false)
+        procedure(fileSystem).removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false)
         paths.forEach { assertThat(warehouse.resolve(it.substringAfterLast('/'))).exists() }
         assertThat(warehouse.resolve("ducklake-second-orphan.parquet")).doesNotExist()
     }
@@ -117,7 +125,7 @@ class TestDucklakeOrphanFilePathIdentity {
                 statement.executeUpdate()
             }
         }
-        procedure(fileSystem).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false)
+        procedure(fileSystem).removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false)
         assertThat(scheduled).exists()
         assertThat(orphan).doesNotExist()
     }
@@ -150,7 +158,7 @@ class TestDucklakeOrphanFilePathIdentity {
                 fileSystem.deleteDirectory(location)
             }
         }
-        procedure(interleaved).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false)
+        procedure(interleaved).removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false)
         assertThat(orphan).doesNotExist()
         assertThat(newFile).exists()
         assertThat(Files.readAllBytes(newFile)).containsExactly(*content)
@@ -175,7 +183,7 @@ class TestDucklakeOrphanFilePathIdentity {
                 throw AssertionError("No deletion may occur after an invalid listing")
             }
         }
-        assertThatThrownBy { procedure(invalidListing).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false) }
+        assertThatThrownBy { procedure(invalidListing).removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false) }
                 .hasMessageContaining("noncanonical local/Hadoop paths")
         assertThat(orphan).exists()
     }
@@ -189,7 +197,7 @@ class TestDucklakeOrphanFilePathIdentity {
         val member = plantOrphan("ducklake-ds.lance/data/part-0.lance")
         Files.createDirectories(warehouse.resolve("ducklake-ds.lance2"))
         val sibling = plantOrphan("ducklake-ds.lance2/ducklake-sibling.parquet")
-        procedure(fileSystem).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false)
+        procedure(fileSystem).removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false)
         assertThat(member).exists()
         assertThat(sibling).doesNotExist()
     }
@@ -211,7 +219,7 @@ class TestDucklakeOrphanFilePathIdentity {
                 deleted += locations
             }
         }
-        procedure(manyOrphans).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false)
+        procedure(manyOrphans).removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false)
         assertThat(deleted).hasSize(DucklakeRemoveOrphanFilesProcedure.MAX_ORPHANS_PER_CALL)
         // Full bounded enumeration continues past the deletion cap so late invalid entries or budget
         // exhaustion cannot be hidden behind an early break.
@@ -236,7 +244,7 @@ class TestDucklakeOrphanFilePathIdentity {
             }
         }
         config.setCleanupMaxReferenceFiles(DucklakeRemoveOrphanFilesProcedure.MAX_ORPHANS_PER_CALL.toLong())
-        assertThatThrownBy { procedure(manyOrphans).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false) }
+        assertThatThrownBy { procedure(manyOrphans).removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false) }
                 .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
                     assertThat(failure.errorCode).isEqualTo(GENERIC_USER_ERROR.toErrorCode())
                     assertThat(failure.message).contains("max-reference-files=", "no files were deleted")
@@ -267,7 +275,7 @@ class TestDucklakeOrphanFilePathIdentity {
                 throw AssertionError("No deletion may occur when an entry past the deletion cap is invalid")
             }
         }
-        assertThatThrownBy { procedure(invalidAfterCap).removeOrphanFiles(SESSION, "test_schema", "t", "7d", false) }
+        assertThatThrownBy { procedure(invalidAfterCap).removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false) }
                 .hasMessageContaining("noncanonical local/Hadoop paths")
     }
 
@@ -282,7 +290,8 @@ class TestDucklakeOrphanFilePathIdentity {
                 config,
                 DucklakeFilePathIdentity(fsConfig),
                 fsConfig,
-                DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(allowCustomLocalIterator = true))
+                DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(allowCustomLocalIterator = true),
+                localRootOverride = root)
     }
 
     private fun plantOrphan(relative: String): Path {

@@ -23,8 +23,9 @@ import dev.brikk.ducklake.catalog.DucklakeScheduledFileReference
 import dev.brikk.ducklake.catalog.DucklakeTableFilePathRef
 import dev.brikk.ducklake.trino.plugin.DucklakeFilePathIdentity.Key
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.DEFAULT_RETENTION
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.authorizedSystemProcedure
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkCatalogMaintenanceAuthorization
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.parseRetention
-import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.systemProcedure
 import io.airlift.log.Logger
 import io.airlift.slice.Slices.utf8Slice
 import io.airlift.units.Duration
@@ -33,6 +34,7 @@ import io.trino.filesystem.TrinoFileSystem
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.procedure.Procedure
 import io.trino.spi.type.BooleanType.BOOLEAN
@@ -64,7 +66,7 @@ import java.util.TreeMap
 class DucklakeCleanupOldFilesProcedure @Inject constructor(
         private val catalog: DucklakeCatalog,
         private val fileSystemFactory: DucklakeFileSystemFactory,
-        config: DucklakeConfig,
+        private val config: DucklakeConfig,
         private val pathIdentity: DucklakeFilePathIdentity,
 ) : Provider<Procedure> {
     private val minRetention: Duration = config.getMaintenanceMinRetention()
@@ -77,7 +79,7 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
     }
 
     override fun get(): Procedure =
-        systemProcedure(
+        authorizedSystemProcedure(
                 "cleanup_old_files",
                 listOf(
                         Procedure.Argument("RETENTION_THRESHOLD", VARCHAR, false, utf8Slice(DEFAULT_RETENTION)),
@@ -90,9 +92,11 @@ class DucklakeCleanupOldFilesProcedure @Inject constructor(
     @Suppress("unused") // invoked via MethodHandle
     fun cleanupOldFiles(
             session: ConnectorSession,
+            accessControl: ConnectorAccessControl,
             retentionThreshold: String?,
             dryRun: Boolean,
     ) {
+        checkCatalogMaintenanceAuthorization(session, accessControl, "cleanup_old_files", config)
         val retention = parseRetention(retentionThreshold, minRetention, "ducklake.maintenance.min-retention",
                 "refusing to delete recently-scheduled files")
         val cutoff: Instant = Instant.now().minusMillis(retention.toMillis())

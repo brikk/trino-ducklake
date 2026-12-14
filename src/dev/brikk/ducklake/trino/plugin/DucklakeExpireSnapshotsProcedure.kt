@@ -18,14 +18,16 @@ import com.google.inject.Provider
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.ExpireSnapshotsResult
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.DEFAULT_RETENTION
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.authorizedSystemProcedure
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkCatalogMaintenanceAuthorization
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.parseRetention
-import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.systemProcedure
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.translatingCatalogExceptions
 import io.airlift.log.Logger
 import io.airlift.slice.Slices.utf8Slice
 import io.airlift.units.Duration
 import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
 import io.trino.spi.TrinoException
+import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.procedure.Procedure
 import io.trino.spi.type.ArrayType
@@ -57,12 +59,12 @@ import java.time.Instant
  */
 class DucklakeExpireSnapshotsProcedure @Inject constructor(
         private val catalog: DucklakeCatalog,
-        config: DucklakeConfig,
+        private val config: DucklakeConfig,
 ) : Provider<Procedure> {
     private val minRetention: Duration = config.getMaintenanceMinRetention()
 
     override fun get(): Procedure =
-        systemProcedure(
+        authorizedSystemProcedure(
                 "expire_snapshots",
                 listOf(
                         Procedure.Argument("RETENTION_THRESHOLD", VARCHAR, false, utf8Slice(DEFAULT_RETENTION)),
@@ -77,10 +79,12 @@ class DucklakeExpireSnapshotsProcedure @Inject constructor(
     @Suppress("unused") // invoked via MethodHandle
     fun expireSnapshots(
             session: ConnectorSession,
+            accessControl: ConnectorAccessControl,
             retentionThreshold: String?,
             snapshotIds: List<Long>?,
             dryRun: Boolean,
     ) {
+        checkCatalogMaintenanceAuthorization(session, accessControl, "expire_snapshots", config)
         // Selection is chosen by whether the caller PASSED snapshot_ids at all, not by whether the
         // resulting set is non-empty: an explicit empty array means "expire nothing", and must NOT
         // silently widen into retention-threshold expiry (which would drop every old non-latest

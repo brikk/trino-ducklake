@@ -15,7 +15,9 @@ package dev.brikk.ducklake.trino.plugin
 
 import com.google.inject.Binder
 import com.google.inject.Module
+import com.google.inject.Provides
 import com.google.inject.Scopes
+import com.google.inject.Singleton
 import com.google.inject.multibindings.Multibinder
 import com.google.inject.multibindings.OptionalBinder.newOptionalBinder
 import dev.brikk.ducklake.catalog.DucklakeCatalog
@@ -24,6 +26,7 @@ import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import io.airlift.configuration.ConfigBinder.configBinder
 import io.airlift.json.JsonCodecBinder.jsonCodecBinder
 import io.trino.filesystem.cache.SplitAffinityProvider
+import io.trino.filesystem.manager.FileSystemConfig
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorPageSinkProvider
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorPageSourceProviderFactory
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorSplitManager
@@ -38,8 +41,31 @@ import io.trino.spi.function.table.ConnectorTableFunction
 import io.trino.spi.procedure.Procedure
 import org.weakref.jmx.guice.ExportBinder.newExporter
 
-class DucklakeModule(catalogConfig: Map<String, String>) : Module {
+class DucklakeModule(
+        private val catalogName: String,
+        private val nodeId: String,
+        catalogConfig: Map<String, String>,
+        private val storageRootRegistry: DucklakeStorageRootRegistry,
+) : Module {
     private val catalogConfig: Map<String, String> = catalogConfig.toMap()
+
+    @Provides
+    @Singleton
+    fun provideStorageRootHandle(
+            catalog: DucklakeCatalog,
+            config: DucklakeConfig,
+            fileSystemConfig: FileSystemConfig,
+            fileSystemFactory: DucklakeFileSystemFactory,
+    ): DucklakeCatalogStorageRootHandle =
+        DucklakeCatalogStorageRootHandle(
+                registry = storageRootRegistry,
+                nodeId = nodeId,
+                catalogName = catalogName,
+                catalog = catalog,
+                configuredDataPath = config.getDataPath(),
+                catalogConfig = catalogConfig,
+                fileSystemConfig = fileSystemConfig,
+                fileSystemFactory = fileSystemFactory)
 
     override fun configure(binder: Binder) {
         configBinder(binder).bindConfig(DucklakeConfig::class.java)

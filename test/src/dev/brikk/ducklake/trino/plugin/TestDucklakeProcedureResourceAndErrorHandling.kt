@@ -338,10 +338,13 @@ class TestDucklakeProcedureResourceAndErrorHandling {
                 else -> error("Unexpected catalog call: $method")
             }
         }
-        val expireProcedure = DucklakeExpireSnapshotsProcedure(expireCatalog, DucklakeConfig())
+        val expireProcedure = DucklakeExpireSnapshotsProcedure(
+                expireCatalog,
+                DucklakeConfig().setMaintenanceAdminUsers("user"))
+        val allowAll = AllowAllAccessControl()
         for (invoke in listOf<() -> Unit>(
-                { expireProcedure.expireSnapshots(SESSION, null, listOf(1L, 2L), false) },
-                { expireProcedure.get().methodHandle.invoke(SESSION, null, listOf(1L, 2L), false) })) {
+                { expireProcedure.expireSnapshots(SESSION, allowAll, null, listOf(1L, 2L), false) },
+                { expireProcedure.get().methodHandle.invoke(null, listOf(1L, 2L), false, SESSION, allowAll) })) {
             assertThatThrownBy { invoke() }.isInstanceOfSatisfying(TrinoException::class.java) { mapped ->
                 assertThat(mapped.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
                 assertThat(mapped.errorCode).isNotEqualTo(TRANSACTION_CONFLICT.toErrorCode())

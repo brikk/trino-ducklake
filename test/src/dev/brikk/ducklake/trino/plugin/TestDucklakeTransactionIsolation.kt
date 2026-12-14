@@ -16,6 +16,7 @@ package dev.brikk.ducklake.trino.plugin
 import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.READ_SNAPSHOT_ID
 import io.trino.Session
 import io.trino.spi.transaction.IsolationLevel
+import io.trino.testing.QueryRunner
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -35,6 +36,12 @@ import org.junit.jupiter.api.parallel.ExecutionMode
 @Execution(ExecutionMode.SAME_THREAD)
 class TestDucklakeTransactionIsolation : AbstractDucklakeIntegrationTest() {
     override fun isolatedCatalogName(): String = "transaction-isolation"
+
+    override fun createQueryRunner(): QueryRunner =
+        DucklakeQueryRunner.builder()
+                .useIsolatedCatalog(isolatedCatalogName())
+                .addConnectorProperty("ducklake.maintenance.admin-users", "user")
+                .build()
 
     @Test
     fun serializableTransactionIsolatesRepeatedReadsSeparateTablesMetadataAndChangeFeedAcrossConcurrentCommits() {

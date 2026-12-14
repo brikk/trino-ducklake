@@ -40,6 +40,7 @@ import io.trino.filesystem.local.LocalFileSystem
 import io.trino.filesystem.local.LocalFileSystemFactory
 import io.trino.filesystem.manager.FileSystemConfig
 import io.trino.filesystem.switching.SwitchingFileSystemFactory
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
@@ -99,6 +100,8 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
         warehouse = Files.createDirectories(root.resolve("warehouse"))
         config = DucklakeTestCatalogEnvironment.createLocalCatalog(root.resolve("catalog.db"), warehouse)
                 .setRemoveOrphanFilesMinRetention(Duration.valueOf("7d"))
+                .setMaintenanceAdminUsers("user")
+                .setRemoveOrphanFilesStorageRootOwnership("dedicated")
                 .setCleanupBatchSize(2)
                 .setCleanupMaxReferenceFiles(64)
         sql("UPDATE ducklake_metadata SET value = 'local:///warehouse/' WHERE key = 'data_path'")
@@ -401,8 +404,9 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
         // be treated as a verified native-local route.
         val arbitraryDefault = DefaultDucklakeFileSystemFactory(TrinoFileSystemFactory { fileSystem }, emptyMap())
         val proc1 = DucklakeRemoveOrphanFilesProcedure(
-                catalog, arbitraryDefault, config, DucklakeFilePathIdentity(fsConfig), fsConfig)
-        assertThatThrownBy { proc1.removeOrphanFiles(SESSION, "test_schema", "t", "7d", false) }
+                catalog, arbitraryDefault, config, DucklakeFilePathIdentity(fsConfig), fsConfig,
+                localRootOverride = root)
+        assertThatThrownBy { proc1.removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false) }
                 .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
                     assertThat(failure.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
                     assertThat(failure.message).contains("no bounded enumeration route", "no files were deleted")
@@ -414,8 +418,9 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
             override fun create(identity: ConnectorIdentity): TrinoFileSystem = localSubclass
         }
         val proc2 = DucklakeRemoveOrphanFilesProcedure(
-                catalog, subclassFactory, config, DucklakeFilePathIdentity(fsConfig), fsConfig)
-        assertThatThrownBy { proc2.removeOrphanFiles(SESSION, "test_schema", "t", "7d", false) }
+                catalog, subclassFactory, config, DucklakeFilePathIdentity(fsConfig), fsConfig,
+                localRootOverride = root)
+        assertThatThrownBy { proc2.removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false) }
                 .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
                     assertThat(failure.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
                     assertThat(failure.message).contains("no bounded enumeration route", "no files were deleted")
@@ -426,8 +431,9 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
             override fun create(identity: ConnectorIdentity): TrinoFileSystem = nativeLocalFactory.create(identity)
         }
         val proc3 = DucklakeRemoveOrphanFilesProcedure(
-                catalog, directFactory, config, DucklakeFilePathIdentity(fsConfig), fsConfig)
-        proc3.removeOrphanFiles(SESSION, "test_schema", "t", "7d", false)
+                catalog, directFactory, config, DucklakeFilePathIdentity(fsConfig), fsConfig,
+                localRootOverride = root)
+        proc3.removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false)
         assertThat(orphan).doesNotExist()
     }
 
@@ -445,6 +451,8 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
                 .addConnectorProperty("fs.hadoop.enabled", "false")
                 .addConnectorProperty("fs.local.enabled", "true")
                 .addConnectorProperty("local.location", root.toString())
+                .addConnectorProperty("ducklake.maintenance.admin-users", "user")
+                .addConnectorProperty("ducklake.remove-orphan-files.storage-root-ownership", "dedicated")
                 .build().use { runner ->
                     runner.execute("CREATE TABLE test_schema.engine_t AS SELECT 42 AS id")
                     val orphan = plantAged("test_schema/engine_t/ducklake-engine-orphan.parquet")
@@ -502,7 +510,7 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
                 DucklakeFilePathIdentity(s3Config),
                 s3Config)
 
-        s3Proc.removeOrphanFiles(SESSION, "test_schema", "t", "7d", false)
+        s3Proc.removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false)
 
         assertThat(s3Deleted).containsExactlyInAnyOrder(realOrphan, lanceMember)
     }
@@ -560,7 +568,7 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
             onDirectoryExists = null
             procedure.shutdown()
         }
-        assertThatThrownBy { procedure.removeOrphanFiles(SESSION, "test_schema", "t", "7d", false) }
+        assertThatThrownBy { procedure.removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false) }
                 .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
                     assertThat(failure.errorCode).isEqualTo(USER_CANCELED.toErrorCode())
                     assertThat(failure.message).contains("cancelled", "no files were deleted")
@@ -755,7 +763,8 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
                 config,
                 DucklakeFilePathIdentity(fsConfig),
                 fsConfig,
-                options)
+                options,
+                localRootOverride = root)
     }
 
     private fun removeOrphans(
@@ -766,7 +775,7 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
             allowCustomLocalIterator: Boolean = false,
     ) {
         newProcedure(maxResolvedPathChars, allowCustomLocalIterator)
-                .removeOrphanFiles(SESSION, schema, table, "7d", dryRun)
+                .removeOrphanFiles(SESSION, AllowAllAccessControl(), schema, table, "7d", dryRun)
     }
 
     private fun resetCounters() {

@@ -26,6 +26,7 @@ import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.local.LocalFileSystemFactory
 import io.trino.filesystem.manager.FileSystemConfig
+import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.TrinoException
 import io.trino.spi.security.ConnectorIdentity
@@ -69,6 +70,8 @@ class TestDucklakeMaintenanceIoErrorHandling {
         warehouse = Files.createDirectories(root.resolve("warehouse"))
         config = DucklakeTestCatalogEnvironment.createLocalCatalog(root.resolve("catalog.db"), warehouse)
                 .setMaintenanceMinRetention(Duration.valueOf("0s"))
+                .setMaintenanceAdminUsers("user")
+                .setRemoveOrphanFilesStorageRootOwnership("dedicated")
                 .setCleanupBatchSize(8)
                 .setCleanupMaxReferenceFiles(64)
         sql("UPDATE ducklake_metadata SET value = 'local:///warehouse/' WHERE key = 'data_path'")
@@ -549,7 +552,7 @@ class TestDucklakeMaintenanceIoErrorHandling {
                 factory,
                 config,
                 DucklakeFilePathIdentity(FileSystemConfig().setLocalEnabled(true)))
-                .cleanupOldFiles(SESSION, "0s", dryRun)
+                .cleanupOldFiles(SESSION, AllowAllAccessControl(), "0s", dryRun)
     }
 
     private fun runRemoveOrphans(fileSystem: TrinoFileSystem, dryRun: Boolean = false) {
@@ -560,8 +563,9 @@ class TestDucklakeMaintenanceIoErrorHandling {
                 config,
                 DucklakeFilePathIdentity(FileSystemConfig().setLocalEnabled(true)),
                 FileSystemConfig().setLocalEnabled(true),
-                DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(allowCustomLocalIterator = true))
-                .removeOrphanFiles(SESSION, "test_schema", "t", "7d", dryRun)
+                DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(allowCustomLocalIterator = true),
+                localRootOverride = root)
+                .removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", dryRun)
     }
 
     private fun fixedFsFactory(fileSystem: TrinoFileSystem): DucklakeFileSystemFactory =

@@ -147,40 +147,40 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
                                     false, false, false, "parquet", session, allowAll)
                 },
                 "expire_snapshots (retention)" to {
-                    expireProc.expireSnapshots(session, "7d", null, false)
+                    expireProc.expireSnapshots(session, allowAll, "7d", null, false)
                 },
                 "expire_snapshots (explicit ids, dry_run)" to {
-                    expireProc.expireSnapshots(session, "7d", listOf(1L), true)
+                    expireProc.expireSnapshots(session, allowAll, "7d", listOf(1L), true)
                 },
                 "expire_snapshots (empty explicit ids)" to {
-                    expireProc.expireSnapshots(session, "7d", emptyList(), false)
+                    expireProc.expireSnapshots(session, allowAll, "7d", emptyList(), false)
                 },
                 "expire_snapshots (guarded handle)" to {
                     DucklakeProcedureSupport.guardWritable(expireProc.get(), resolver).methodHandle
-                            .invoke(session, "7d", listOf(1L), false)
+                            .invoke("7d", listOf(1L), false, session, allowAll)
                 },
                 "cleanup_old_files (live)" to {
-                    cleanupProc.cleanupOldFiles(session, "7d", false)
+                    cleanupProc.cleanupOldFiles(session, allowAll, "7d", false)
                 },
                 "cleanup_old_files (dry_run)" to {
-                    cleanupProc.cleanupOldFiles(session, "7d", true)
+                    cleanupProc.cleanupOldFiles(session, allowAll, "7d", true)
                 },
                 "cleanup_old_files (guarded handle)" to {
                     DucklakeProcedureSupport.guardWritable(cleanupProc.get(), resolver).methodHandle
-                            .invoke(session, "7d", false)
+                            .invoke("7d", false, session, allowAll)
                 },
                 "remove_orphan_files (table scope, live)" to {
-                    orphanProc.removeOrphanFiles(session, "main", "t", "7d", false)
+                    orphanProc.removeOrphanFiles(session, allowAll, "main", "t", "7d", false)
                 },
                 "remove_orphan_files (schema scope, dry_run)" to {
-                    orphanProc.removeOrphanFiles(session, "main", null, "7d", true)
+                    orphanProc.removeOrphanFiles(session, allowAll, "main", null, "7d", true)
                 },
                 "remove_orphan_files (catalog scope, live)" to {
-                    orphanProc.removeOrphanFiles(session, null, null, "7d", false)
+                    orphanProc.removeOrphanFiles(session, allowAll, null, null, "7d", false)
                 },
                 "remove_orphan_files (guarded handle)" to {
                     DucklakeProcedureSupport.guardWritable(orphanProc.get(), resolver).methodHandle
-                            .invoke(session, "main", "t", "7d", false)
+                            .invoke("main", "t", "7d", false, session, allowAll)
                 })
 
         for ((label, action) in cases) {
@@ -411,16 +411,16 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
         assertThat(harness.committedAddFiles).hasSize(1)
 
         // 4. expire_snapshots
-        harness.expireProcedure().expireSnapshots(session, "7d", listOf(1L), false)
+        harness.expireProcedure().expireSnapshots(session, allowAll, "7d", listOf(1L), false)
         assertThat(harness.expiredSnapshotSets).containsExactly(setOf(1L))
 
         // 5. cleanup_old_files
-        harness.cleanupProcedure().cleanupOldFiles(session, "0s", false)
+        harness.cleanupProcedure().cleanupOldFiles(session, allowAll, "0s", false)
         assertThat(harness.removedScheduledEntries).hasSize(1)
         assertThat(harness.memoryFs.newInputFile(Location.of(harness.scheduledFilePath)).exists()).isFalse()
 
         // 6. remove_orphan_files
-        harness.orphanProcedure().removeOrphanFiles(session, "main", "t", "0s", false)
+        harness.orphanProcedure().removeOrphanFiles(session, allowAll, "main", "t", "0s", false)
         assertThat(harness.deletedOrphanLocations).containsExactly(Location.of(harness.orphanFilePath))
 
         // 7. All three CDC table functions analyze, split, and open a page source cleanly.
@@ -503,7 +503,9 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
         val config: DucklakeConfig = DucklakeConfig()
                 .setDataPath("memory:///")
                 .setMaintenanceMinRetention(Duration(0.0, TimeUnit.SECONDS))
+                .setMaintenanceAdminUsers("user")
                 .setRemoveOrphanFilesMinRetention(Duration(0.0, TimeUnit.SECONDS))
+                .setRemoveOrphanFilesStorageRootOwnership("dedicated")
         val memoryFs = MemoryFileSystem()
         val file1Path = "memory:///main/t/f1.parquet"
         val file2Path = "memory:///main/t/f2.parquet"

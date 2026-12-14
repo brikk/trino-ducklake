@@ -102,7 +102,9 @@ class TestDucklakeCatalogMaintenanceS3Aliases {
             val scheduledAlias = "s3a://lake-access-abc-ol-s3alias/warehouse/ducklake-scheduled.parquet"
             catalog.commitInsert(tableId, listOf(DucklakeWriteFragment(
                     retainedAlias, false, "parquet", 3, 0, 1, emptyList(), emptyMap(), null, null)))
-            val sweep = procedure(catalog, config, storage)
+            // This filesystem double represents a fixed bucket; the routing integration test uses real S3 factories.
+            val sweep = procedure(catalog, config, storage, options =
+                    DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(s3FactoryCheckOverride = { true }))
 
             assertTrinoExceptionThrownBy { runSweep(sweep) }
                     .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("unresolved S3 access-point alias")
@@ -116,6 +118,10 @@ class TestDucklakeCatalogMaintenanceS3Aliases {
             storage.assertUntouched()
 
             execute(config, "UPDATE ducklake_files_scheduled_for_deletion SET path = ? WHERE path = ?", scheduled, scheduledAlias)
+            assertTrinoExceptionThrownBy { runSweep(procedure(catalog, config, storage)) }
+                    .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("verified native single-endpoint route")
+            storage.assertUntouched()
+
             runSweep(sweep)
             assertThat(storage.listCalls).isEqualTo(1)
             assertThat(storage.deletions).containsExactly(Location.of(orphan))
@@ -139,10 +145,13 @@ class TestDucklakeCatalogMaintenanceS3Aliases {
             config: DucklakeConfig,
             storage: DucklakeFileSystemFactory,
             registry: DucklakeStorageRootRegistry = DucklakeStorageRootRegistry(),
+            options: DucklakeRemoveOrphanFilesProcedure.EnumerationOptions =
+                    DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(),
     ): DucklakeRemoveOrphanFilesProcedure {
         val handle = DucklakeCatalogStorageRootHandle(
                 registry, "node-1", "self_cat", catalog, config, emptyMap(), fsConfig, storage)
-        return DucklakeRemoveOrphanFilesProcedure(catalog, storage, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle)
+        return DucklakeRemoveOrphanFilesProcedure(
+                catalog, storage, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle, options)
     }
 
     private fun runSweep(sweep: DucklakeRemoveOrphanFilesProcedure) {

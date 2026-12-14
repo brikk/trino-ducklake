@@ -49,6 +49,9 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   (including S3 access-point aliases and ARNs)
   or a scan root outside the dedicated root. The
   final check and deletion take exclusive access against connector registration and `add_files`.
+  S3 orphan sweeps require the unmapped native S3 factory. Security mapping can choose different
+  endpoints for the scan prefix and a candidate object, so it is refused before listing.
+  The configured endpoint must serve a single backing store for both operations.
   `add_files` takes shared access before testing file existence and holds it through commit.
   Native local ownership and listing checks use filesystem file keys in addition to real paths.
   Missing references use the nearest existing parent's file key and the unresolved suffix.

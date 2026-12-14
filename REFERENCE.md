@@ -304,6 +304,10 @@ outcomes rather than returning structured result tables.
   potentially aliased because an S3 interoperability endpoint can address GCS objects.
   S3 maintenance requires ordinary bucket authorities. Access-point aliases, ARNs, endpoint
   hostnames, and other unverifiable authorities are refused in roots and retained or scheduled paths.
+  S3 orphan sweeps also require a verified native, single-endpoint route. Security mapping,
+  cross-region routing, configured proxies, and endpoint path overrides are refused before listing.
+  A fixed endpoint override is supported only when it serves one backing store consistently for
+  both listing and deletion; endpoint-side rewrites or backend switches are outside this check.
   Sibling metadata checks support direct PostgreSQL, MySQL, and file-backed DuckDB catalogs.
   Use qualified storage URIs for orphan sweeping. Unqualified paths, including absolute paths,
   are refused because Hadoop's effective default filesystem can come from the classpath.

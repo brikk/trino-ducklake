@@ -64,6 +64,7 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.time.Instant
+import java.util.Locale
 import java.util.Optional
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -90,6 +91,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    ([DucklakeCatalog.listScheduledFileReferencePage]).
  *  - Verifies the sweeping catalog's bounded owner history before using relative references
  *    and again before deletion. The latest owner row cannot resolve a moved historical location.
+ *  - S3 listing and deletion must use the same verified, unmapped native route.
  *  - Checks registered sibling connectors' warehouse, retained ownership and scheduled file paths
  *    before enumeration and again afterward under a registration lock held through deletion.
  *    The final check also compares the file keys of native local candidates and their ancestors
@@ -230,6 +232,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         val plan = storageRootHandle.withSharedStorageAccess {
             planKnownOwnership(session, schemaName, tableName, isolationBudget)
         }
+        requireVerifiedS3SweepRoute(plan.scanRoot)
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
         val batch = findOrphans(session, fileSystem, plan, cutoff)
         storageRootHandle.withExclusiveStorageAccess {
@@ -243,6 +246,18 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                     plan.catalogRoot, plan.scanRoot, session.identity, isolationBudget, batch.localFiles + directoryKeys,
                     plan::verifyLocalBacking)
             applyBatch(fileSystem, plan, batch, dryRun)
+        }
+    }
+
+    private fun requireVerifiedS3SweepRoute(scanRoot: String) {
+        val scheme = Location.of(scanRoot).scheme().orElse("")
+        if (!DucklakeS3BucketIdentity.isS3Scheme(scheme)) return
+
+        storageRootHandle.requireStaticS3Configuration()
+        val fixedRoute = options.s3FactoryCheckOverride?.invoke()
+                ?: ((fileSystemFactory as? DefaultDucklakeFileSystemFactory)?.hasSingleNativeS3Route() == true)
+        if (scheme != scheme.lowercase(Locale.ENGLISH) || !fixedRoute) {
+            DucklakeStorageRootRegistry.failIsolation("S3 orphan sweeps require a verified native single-endpoint route")
         }
     }
 
@@ -810,6 +825,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             val maxResolvedPathChars: Long = DEFAULT_MAX_RESOLVED_PATH_CHARS,
             val allowCustomLocalIterator: Boolean = false,
             val localMountTable: DucklakeLocalMountTable = DucklakeLocalMountTable(),
+            val s3FactoryCheckOverride: (() -> Boolean)? = null,
     )
 
     private class LocalDirFrame(

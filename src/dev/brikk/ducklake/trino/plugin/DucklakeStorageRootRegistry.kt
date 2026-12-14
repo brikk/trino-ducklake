@@ -25,6 +25,7 @@ import io.trino.spi.StandardErrorCode.USER_CANCELED
 import io.trino.spi.TrinoException
 import io.trino.spi.security.ConnectorIdentity
 import java.io.IOException
+import java.net.URI
 import java.nio.file.Path
 import java.util.Locale
 import java.util.UUID
@@ -423,6 +424,36 @@ class DucklakeCatalogStorageRootHandle internal constructor(
     internal fun <T> withExclusiveStorageAccess(action: () -> T): T = registry.withExclusiveStorageAccess(action)
 
     internal fun <T> withSharedStorageAccess(action: () -> T): T = registry.withSharedStorageAccess(action)
+
+    internal fun requireStaticS3Configuration() {
+        val securityMapping = catalogConfig.any { (name, value) ->
+            name.startsWith("s3.security-mapping.") &&
+                    (name != "s3.security-mapping.enabled" || !value.equals("false", ignoreCase = true))
+        }
+        if (securityMapping) {
+            DucklakeStorageRootRegistry.failIsolation("S3 security mapping can route listing and deletion to different endpoints")
+        }
+        if (catalogConfig["s3.cross-region-access"]?.equals("false", ignoreCase = true) == false ||
+                "s3.http-proxy" in catalogConfig) {
+            DucklakeStorageRootRegistry.failIsolation("S3 cross-region access and proxy routing cannot prove a single endpoint")
+        }
+        catalogConfig["s3.endpoint"]?.let(::verifyFixedS3Endpoint)
+    }
+
+    private fun verifyFixedS3Endpoint(raw: String) {
+        val endpoint = try {
+            URI.create(raw)
+        }
+        catch (e: IllegalArgumentException) {
+            DucklakeStorageRootRegistry.failIsolation("invalid S3 endpoint URI", e)
+        }
+        val hostEndpoint = endpoint.scheme in setOf("http", "https") && endpoint.host != null && endpoint.rawUserInfo == null
+        val plainPath = endpoint.rawPath.isNullOrEmpty() || endpoint.rawPath == "/"
+        val pathOverride = !plainPath || endpoint.rawQuery != null || endpoint.rawFragment != null
+        if (!hostEndpoint || pathOverride) {
+            DucklakeStorageRootRegistry.failIsolation("S3 orphan sweeps require a fixed endpoint without a path override")
+        }
+    }
 
     @Suppress("TooGenericExceptionCaught") // A metadata read or path resolution failure must abort the sweep.
     internal fun verifyOwnHistory(root: String?, snapshotId: Long, budget: Budget) {

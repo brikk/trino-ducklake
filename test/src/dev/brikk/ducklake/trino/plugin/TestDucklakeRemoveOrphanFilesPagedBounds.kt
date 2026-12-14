@@ -508,7 +508,8 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
                 DefaultDucklakeFileSystemFactory(TrinoFileSystemFactory { s3Fs }, emptyMap()),
                 config,
                 DucklakeFilePathIdentity(s3Config),
-                s3Config)
+                s3Config,
+                EnumerationOptions(s3FactoryCheckOverride = { true }))
 
         s3Proc.removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false)
 

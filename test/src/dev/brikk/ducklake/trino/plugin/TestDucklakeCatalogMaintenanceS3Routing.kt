@@ -44,6 +44,14 @@ class TestDucklakeCatalogMaintenanceS3Routing {
                     ]}
                 """.trimIndent())
 
+                runner(config, listingEndpoint.url, attestRoute = false).use { runner ->
+                    assertTrinoExceptionThrownBy { runner.execute("CALL system.remove_orphan_files()") }
+                            .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("S3 orphan sweep route is unverified")
+                }
+                runner(config, null).use { runner ->
+                    assertTrinoExceptionThrownBy { runner.execute("CALL system.remove_orphan_files()") }
+                            .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("explicit s3.endpoint")
+                }
                 runner(config, listingEndpoint.url, mapping).use { runner ->
                     assertTrinoExceptionThrownBy { runner.execute("CALL system.remove_orphan_files()") }
                             .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("S3 security mapping", "no files were deleted")
@@ -78,17 +86,25 @@ class TestDucklakeCatalogMaintenanceS3Routing {
         return config
     }
 
-    private fun runner(config: DucklakeConfig, endpoint: String, mapping: Path? = null): DistributedQueryRunner {
+    private fun runner(
+            config: DucklakeConfig,
+            endpoint: String?,
+            mapping: Path? = null,
+            attestRoute: Boolean = true,
+    ): DistributedQueryRunner {
         val builder = DucklakeQueryRunner.builder().useCatalog(config)
                 .addConnectorProperty("fs.hadoop.enabled", "false")
                 .addConnectorProperty("fs.s3.enabled", "true")
-                .addConnectorProperty("s3.endpoint", endpoint)
                 .addConnectorProperty("s3.region", "us-east-1")
                 .addConnectorProperty("s3.path-style-access", "true")
                 .addConnectorProperty("s3.aws-access-key", "test-key")
                 .addConnectorProperty("s3.aws-secret-key", "test-secret")
                 .addConnectorProperty("ducklake.maintenance.admin-users", "user")
                 .addConnectorProperty("ducklake.remove-orphan-files.storage-root-ownership", "dedicated")
+        endpoint?.let { builder.addConnectorProperty("s3.endpoint", it) }
+        if (attestRoute) {
+            builder.addConnectorProperty("ducklake.remove-orphan-files.s3-route-verification", "isolated")
+        }
         if (mapping != null) {
             builder.addConnectorProperty("s3.security-mapping.enabled", "true")
                     .addConnectorProperty("s3.security-mapping.config-file", mapping.toString())

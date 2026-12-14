@@ -502,13 +502,18 @@ class TestDucklakeRemoveOrphanFilesPagedBounds {
             }
         }
         sql("UPDATE ducklake_metadata SET value = 's3://ducklake-archive.lance/' WHERE key = 'data_path'")
+        config.setRemoveOrphanFilesS3RouteVerification(DucklakeOrphanS3RouteVerification.ISOLATED)
         val s3Config = FileSystemConfig().setS3Enabled(true)
+        val factory = DefaultDucklakeFileSystemFactory(TrinoFileSystemFactory { s3Fs }, emptyMap())
+        val handle = DucklakeCatalogStorageRootHandle.standaloneForTesting(
+                catalog, config, s3Config, factory, catalogConfig = mapOf("s3.endpoint" to "https://archive.example"))
         val s3Proc = DucklakeRemoveOrphanFilesProcedure(
                 catalog,
-                DefaultDucklakeFileSystemFactory(TrinoFileSystemFactory { s3Fs }, emptyMap()),
+                factory,
                 config,
                 DucklakeFilePathIdentity(s3Config),
                 s3Config,
+                handle,
                 EnumerationOptions(s3FactoryCheckOverride = { true }))
 
         s3Proc.removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", false)

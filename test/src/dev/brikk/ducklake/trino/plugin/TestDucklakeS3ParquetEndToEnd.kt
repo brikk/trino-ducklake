@@ -124,6 +124,7 @@ class TestDucklakeS3ParquetEndToEnd : AbstractTestQueryFramework() {
                 "ducklake.data-path" to "s3://$BUCKET/data/",
                 "ducklake.remove-orphan-files.min-retention" to "0s",
                 "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated",
+                "ducklake.remove-orphan-files.s3-route-verification" to "isolated",
                 "ducklake.maintenance.min-retention" to "0s",
                 "ducklake.maintenance.admin-users" to "user",
                 "fs.native-s3.enabled" to "true",

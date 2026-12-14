@@ -304,10 +304,13 @@ outcomes rather than returning structured result tables.
   potentially aliased because an S3 interoperability endpoint can address GCS objects.
   S3 maintenance requires ordinary bucket authorities. Access-point aliases, ARNs, endpoint
   hostnames, and other unverifiable authorities are refused in roots and retained or scheduled paths.
-  S3 orphan sweeps also require a verified native, single-endpoint route. Security mapping,
-  cross-region routing, configured proxies, and endpoint path overrides are refused before listing.
-  A fixed endpoint override is supported only when it serves one backing store consistently for
-  both listing and deletion; endpoint-side rewrites or backend switches are outside this check.
+  S3 orphan sweeps default to `ducklake.remove-orphan-files.s3-route-verification=unverified`
+  and refuse to list or delete. Set `isolated` only with an explicit, fixed `s3.endpoint` and
+  after isolating the Trino process from inherited endpoint, proxy, and AWS profile overrides.
+  Known environment and JVM overrides, default AWS profile files, and inaccessible routing
+  settings cause refusal. Security mapping, cross-region routing, configured proxies, and
+  endpoint path overrides are also refused. Keep the route stable for the catalog lifetime:
+  the endpoint must consistently serve one backing store for listing and deletion.
   Sibling metadata checks support direct PostgreSQL, MySQL, and file-backed DuckDB catalogs.
   Use qualified storage URIs for orphan sweeping. Unqualified paths, including absolute paths,
   are refused because Hadoop's effective default filesystem can come from the classpath.

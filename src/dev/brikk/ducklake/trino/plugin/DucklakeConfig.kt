@@ -53,6 +53,7 @@ class DucklakeConfig {
     private var removeOrphanFilesMinRetention: Duration = Duration.valueOf("7d")
     private var removeOrphanFilesStorageRootOwnership: DucklakeOrphanStorageRootOwnership =
             DucklakeOrphanStorageRootOwnership.DISABLED
+    private var removeOrphanFilesS3RouteVerification = DucklakeOrphanS3RouteVerification.UNVERIFIED
     private var maintenanceMinRetention: Duration = Duration.valueOf("7d")
     private var maintenanceAdminUsers: Set<String> = emptySet()
     private var maintenanceAdminGroups: Set<String> = emptySet()
@@ -352,6 +353,18 @@ class DucklakeConfig {
         else {
             DucklakeOrphanStorageRootOwnership.fromString(value)
         }
+        return this
+    }
+
+    @NotNull
+    fun getRemoveOrphanFilesS3RouteVerification(): DucklakeOrphanS3RouteVerification =
+        removeOrphanFilesS3RouteVerification
+
+    @Config("ducklake.remove-orphan-files.s3-route-verification")
+    @ConfigDescription("S3 orphan sweep route policy: unverified (default, refuses S3 sweeps) or isolated " +
+            "(operator attests an explicit fixed S3 endpoint and isolation from inherited endpoint and proxy overrides).")
+    fun setRemoveOrphanFilesS3RouteVerification(value: DucklakeOrphanS3RouteVerification): DucklakeConfig {
+        removeOrphanFilesS3RouteVerification = value
         return this
     }
 

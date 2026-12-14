@@ -91,7 +91,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    ([DucklakeCatalog.listScheduledFileReferencePage]).
  *  - Verifies the sweeping catalog's bounded owner history before using relative references
  *    and again before deletion. The latest owner row cannot resolve a moved historical location.
- *  - S3 listing and deletion must use the same verified, unmapped native route.
+ *  - S3 listing and deletion must use the same verified, unmapped native route with an
+ *    explicit fixed endpoint and no inherited routing overrides.
  *  - Checks registered sibling connectors' warehouse, retained ownership and scheduled file paths
  *    before enumeration and again afterward under a registration lock held through deletion.
  *    The final check also compares the file keys of native local candidates and their ancestors
@@ -416,6 +417,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         if (plan.mounts.isInitialized()) {
             options.localMountTable.verifyUnchanged(plan.mounts.value, batch.nativeSweepRoot, ::checkNotCancelled)
         }
+        requireVerifiedS3SweepRoute(plan.scanRoot)
         if (orphans.isEmpty()) {
             log.info("remove_orphan_files: no orphans for %s", plan.scopeLabel)
             return

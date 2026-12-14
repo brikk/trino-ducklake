@@ -405,8 +405,18 @@ class DucklakeCatalogStorageRootHandle internal constructor(
         private val fileSystemFactory: DucklakeFileSystemFactory,
         private val localRootOverride: Path? = null,
         ownerHistoryCheckOverride: ((String?, Long, Budget) -> Unit)? = null,
+        private val s3RouteEnvironment: DucklakeS3RouteEnvironment = DucklakeS3RouteEnvironment(),
 ) {
     private val configuredDataPath = config.getDataPath()
+    private val s3RouteVerification = config.getRemoveOrphanFilesS3RouteVerification()
+    // The native client is long-lived. Removing an inherited override after startup does
+    // not prove that the already-created client was never configured with that override.
+    private val initialS3RouteProblem = if (s3RouteVerification == DucklakeOrphanS3RouteVerification.ISOLATED) {
+        s3RouteEnvironment.unverifiedReason()
+    }
+    else {
+        null
+    }
     private val registrationId = UUID.randomUUID()
     private val storageLocations = DucklakeStorageLocations(catalog, config)
     private val ownerHistoryCheck = ownerHistoryCheckOverride ?: storageLocations::verifyOwnerHistory
@@ -426,6 +436,10 @@ class DucklakeCatalogStorageRootHandle internal constructor(
     internal fun <T> withSharedStorageAccess(action: () -> T): T = registry.withSharedStorageAccess(action)
 
     internal fun requireStaticS3Configuration() {
+        if (s3RouteVerification != DucklakeOrphanS3RouteVerification.ISOLATED) {
+            DucklakeStorageRootRegistry.failIsolation("S3 orphan sweep route is unverified; " +
+                    "ducklake.remove-orphan-files.s3-route-verification=isolated requires operator attestation")
+        }
         val securityMapping = catalogConfig.any { (name, value) ->
             name.startsWith("s3.security-mapping.") &&
                     (name != "s3.security-mapping.enabled" || !value.equals("false", ignoreCase = true))
@@ -437,7 +451,13 @@ class DucklakeCatalogStorageRootHandle internal constructor(
                 "s3.http-proxy" in catalogConfig) {
             DucklakeStorageRootRegistry.failIsolation("S3 cross-region access and proxy routing cannot prove a single endpoint")
         }
-        catalogConfig["s3.endpoint"]?.let(::verifyFixedS3Endpoint)
+        val endpoint = catalogConfig["s3.endpoint"]?.takeIf { it.isNotBlank() }
+                ?: DucklakeStorageRootRegistry.failIsolation("S3 orphan sweeps require an explicit s3.endpoint")
+        verifyFixedS3Endpoint(endpoint)
+        val problem = initialS3RouteProblem ?: s3RouteEnvironment.unverifiedReason()
+        if (problem != null) {
+            DucklakeStorageRootRegistry.failIsolation("S3 orphan sweep route is unverified: $problem")
+        }
     }
 
     private fun verifyFixedS3Endpoint(raw: String) {

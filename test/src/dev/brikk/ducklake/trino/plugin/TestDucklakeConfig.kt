@@ -296,12 +296,14 @@ class TestDucklakeConfig {
             assertThat(config.hasMaintenanceAdminsConfigured()).isFalse()
             assertThat(config.isMaintenanceAdmin(ConnectorIdentity.ofUser("admin"))).isFalse()
             assertThat(config.getRemoveOrphanFilesStorageRootOwnership()).isEqualTo(DISABLED)
+            assertThat(config.getRemoveOrphanFilesS3RouteVerification()).isEqualTo(DucklakeOrphanS3RouteVerification.UNVERIFIED)
         }
 
         ConfigurationFactory(mapOf(
                 "ducklake.catalog.database-url" to "jdbc:postgresql://example.invalid/ducklake",
                 "ducklake.maintenance.admin-users" to " alice , bob ",
                 "ducklake.maintenance.admin-groups" to " ops_admins, lake_maint ",
+                "ducklake.remove-orphan-files.s3-route-verification" to "isolated",
                 "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated")).use { factory ->
             val config = factory.build(DucklakeConfig::class.java)
             assertThat(config.getMaintenanceAdminUsers()).containsExactlyInAnyOrder("alice", "bob")
@@ -314,6 +316,7 @@ class TestDucklakeConfig {
             assertThat(config.isMaintenanceAdmin(
                     ConnectorIdentity.forUser("carol").withGroups(setOf("other")).build())).isFalse()
             assertThat(config.getRemoveOrphanFilesStorageRootOwnership()).isEqualTo(DEDICATED)
+            assertThat(config.getRemoveOrphanFilesS3RouteVerification()).isEqualTo(DucklakeOrphanS3RouteVerification.ISOLATED)
         }
 
         for (property in listOf("ducklake.maintenance.admin-users", "ducklake.maintenance.admin-groups")) {

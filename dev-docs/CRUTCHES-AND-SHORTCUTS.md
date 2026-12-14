@@ -51,7 +51,11 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   final check and deletion take exclusive access against connector registration and `add_files`.
   S3 orphan sweeps require the unmapped native S3 factory. Security mapping can choose different
   endpoints for the scan prefix and a candidate object, so it is refused before listing.
-  The configured endpoint must serve a single backing store for both operations.
+  S3 routes default to `unverified`; `ducklake.remove-orphan-files.s3-route-verification=isolated`
+  attests an explicit `s3.endpoint` and process isolation from inherited endpoint/proxy overrides.
+  Known environment/JVM routing settings and AWS profile files cause refusal, as does inability
+  to inspect them. The endpoint must serve a single backing store for both operations; keep
+  routing isolation in place from catalog startup until shutdown.
   `add_files` takes shared access before testing file existence and holds it through commit.
   Native local ownership and listing checks use filesystem file keys in addition to real paths.
   Missing references use the nearest existing parent's file key and the unresolved suffix.

@@ -34,10 +34,12 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.lang.reflect.Proxy
+import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
 import java.time.Instant
 import java.util.Optional
+import java.util.Properties
 import java.util.UUID
 
 class TestDucklakeCatalogMaintenanceS3Aliases {
@@ -85,10 +87,7 @@ class TestDucklakeCatalogMaintenanceS3Aliases {
 
     @Test
     fun retainedAndScheduledS3AliasesAbortButPlainBucketsCanSweep() {
-        val fixture = DucklakeTestCatalogEnvironment.createLocalCatalog(tempDir.resolve("catalog.db"), tempDir.resolve("data"))
-        val config = fixture.setDataPath(root).setMaintenanceAdminUsers("maint_user")
-                .setRemoveOrphanFilesStorageRootOwnership("dedicated")
-        execute(config, "UPDATE ducklake_metadata SET value = ? WHERE key = 'data_path'", root)
+        val config = isolatedS3Catalog()
         val retained = "${root}ducklake-retained.parquet"
         val scheduled = "${root}ducklake-scheduled.parquet"
         val orphan = "${root}ducklake-orphan.parquet"
@@ -128,6 +127,57 @@ class TestDucklakeCatalogMaintenanceS3Aliases {
         }
     }
 
+    @Test
+    fun refusesInheritedS3RouteOverridesEvenWithFixedEndpointAndOptIn() {
+        val config = isolatedS3Catalog()
+        val storage = RecordingStorage(emptyList())
+        val options = DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(s3FactoryCheckOverride = { true })
+        JdbcDucklakeCatalog(config.toCatalogConfig()).use { catalog ->
+            for (name in listOf("AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AWS_PROFILE", "AWS_CONFIG_FILE", "HTTPS_PROXY")) {
+                val environment = DucklakeS3RouteEnvironment(
+                        environment = { mapOf(name to "inherited-test-value") }, properties = ::Properties, sdkHome = { tempDir.toString() })
+                assertTrinoExceptionThrownBy { runSweep(procedure(catalog, config, storage, options = options, routeEnvironment = environment)) }
+                        .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("inherited environment override '$name'")
+            }
+            for (name in listOf("aws.endpointUrl.s3", "aws.profile", "aws.configFile", "http.proxyHost")) {
+                val environment = DucklakeS3RouteEnvironment(environment = { emptyMap() },
+                        properties = { Properties().apply { setProperty(name, "inherited-test-value") } },
+                        sdkHome = { tempDir.toString() })
+                assertTrinoExceptionThrownBy { runSweep(procedure(catalog, config, storage, options = options, routeEnvironment = environment)) }
+                        .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("inherited JVM override '$name'")
+            }
+
+            val inherited = mutableMapOf("AWS_ENDPOINT_URL_S3" to "http://inherited.example")
+            val startupEnvironment = DucklakeS3RouteEnvironment(
+                    environment = { inherited.toMap() }, properties = ::Properties, sdkHome = { tempDir.toString() })
+            val sweep = procedure(catalog, config, storage, options = options, routeEnvironment = startupEnvironment)
+            inherited.clear()
+            assertTrinoExceptionThrownBy { runSweep(sweep) }
+                    .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("inherited environment override 'AWS_ENDPOINT_URL_S3'")
+
+            val profiles = Files.createDirectory(tempDir.resolve(".aws"))
+            Files.writeString(profiles.resolve("config"), "[default]\nendpoint_url = http://inherited.example\n")
+            val defaultProfile = DucklakeS3RouteEnvironment(
+                    environment = { emptyMap() }, properties = ::Properties, sdkHome = { tempDir.toString() })
+            assertTrinoExceptionThrownBy { runSweep(procedure(catalog, config, storage, options = options, routeEnvironment = defaultProfile)) }
+                    .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("default AWS profile file '.aws/config'")
+
+            val unreadable = DucklakeS3RouteEnvironment(environment = { throw SecurityException("unavailable") })
+            assertTrinoExceptionThrownBy { runSweep(procedure(catalog, config, storage, options = options, routeEnvironment = unreadable)) }
+                    .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("cannot inspect inherited S3")
+            storage.assertUntouched()
+        }
+    }
+
+    private fun isolatedS3Catalog(): DucklakeConfig {
+        val fixture = DucklakeTestCatalogEnvironment.createLocalCatalog(tempDir.resolve("catalog.db"), tempDir.resolve("data"))
+        val config = fixture.setDataPath(root).setMaintenanceAdminUsers("maint_user")
+                .setRemoveOrphanFilesStorageRootOwnership("dedicated")
+                .setRemoveOrphanFilesS3RouteVerification(DucklakeOrphanS3RouteVerification.ISOLATED)
+        execute(config, "UPDATE ducklake_metadata SET value = ? WHERE key = 'data_path'", root)
+        return config
+    }
+
     private fun execute(config: DucklakeConfig, sql: String, vararg values: String) {
         DriverManager.getConnection(config.getCatalogDatabaseUrl()).use { connection ->
             connection.prepareStatement(sql).use { statement ->
@@ -147,9 +197,11 @@ class TestDucklakeCatalogMaintenanceS3Aliases {
             registry: DucklakeStorageRootRegistry = DucklakeStorageRootRegistry(),
             options: DucklakeRemoveOrphanFilesProcedure.EnumerationOptions =
                     DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(),
+            routeEnvironment: DucklakeS3RouteEnvironment = DucklakeS3RouteEnvironment(),
     ): DucklakeRemoveOrphanFilesProcedure {
         val handle = DucklakeCatalogStorageRootHandle(
-                registry, "node-1", "self_cat", catalog, config, emptyMap(), fsConfig, storage)
+                registry, "node-1", "self_cat", catalog, config, mapOf("s3.endpoint" to "https://fixed.example"), fsConfig, storage,
+                s3RouteEnvironment = routeEnvironment)
         return DucklakeRemoveOrphanFilesProcedure(
                 catalog, storage, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle, options)
     }

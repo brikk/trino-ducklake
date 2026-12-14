@@ -30,6 +30,7 @@ import org.apache.hadoop.fs.FileSystem as HadoopFileSystem
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.io.StringReader
 import java.lang.reflect.Proxy
 import java.net.URI
 import java.net.URLClassLoader
@@ -38,6 +39,7 @@ import java.nio.file.Path
 import java.nio.file.attribute.FileTime
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Supplier
 
 class TestDucklakeCatalogMaintenanceStorageRoutes {
@@ -90,6 +92,31 @@ class TestDucklakeCatalogMaintenanceStorageRoutes {
                     "node-1", "self_cat", UUID.randomUUID(), qualifiedRoot, bareRoot,
                     { throw AssertionError("An unqualified scan root has no proven filesystem context") })
         }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("unqualified storage root", "scan root")
+    }
+
+    @Test
+    fun s3InteropEndpointRefusesOverlapWithGcsRetainedObject() {
+        val registry = DucklakeStorageRootRegistry()
+        registry.register(RegisteredCatalogRoot(
+                nodeId = "node-1",
+                catalogName = "gcs_sibling",
+                registrationId = UUID.randomUUID(),
+                visitRoots = { _, visit ->
+                    visit("gs://shared-bucket/sibling/")
+                    visit("gs://shared-bucket/warehouse/ducklake-retained.parquet")
+                },
+                contextSupplier = { StorageRootContext(FileSystemConfig().setGcsEnabled(true)) }))
+        val factory = object : DucklakeFileSystemFactory {
+            override fun create(identity: ConnectorIdentity): TrinoFileSystem =
+                throw AssertionError("An S3/GCS interoperability overlap must not reach filesystem creation")
+        }
+        val root = "s3://shared-bucket/warehouse/"
+        val procedure = procedure(root, root, registry, FileSystemConfig().setS3Enabled(true), factory,
+                mapOf("s3.endpoint" to "https://storage.googleapis.com", "s3.path-style-access" to "true"))
+        for (dryRun in listOf(false, true)) {
+            assertTrinoExceptionThrownBy { sweep(procedure, dryRun) }
+                    .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("overlaps DuckLake catalog 'gcs_sibling'")
+        }
     }
 
     @Test
@@ -155,21 +182,50 @@ class TestDucklakeCatalogMaintenanceStorageRoutes {
         assertThat(orphan).doesNotExist()
     }
 
+    @Test
+    fun nativeSweepIgnoresUnrelatedMountsAppearingOrDisappearingBeforeDeletion() {
+        val warehouse = Files.createDirectory(tempDir.resolve("warehouse"))
+        val root = "local:///warehouse/"
+        val covering = "1 0 0:1 / / rw - ext4 /dev/source rw\n"
+        val unrelated = "2 1 0:2 / /isolated-unrelated-overlay rw - overlay overlay rw\n"
+        val changed = covering + unrelated
+        for ((before, after) in listOf(covering to changed, changed to covering)) {
+            val orphan = Files.writeString(warehouse.resolve("ducklake-aged.parquet"), "unfinished")
+            Files.setLastModifiedTime(orphan, FileTime.from(Instant.EPOCH))
+            val reads = AtomicInteger()
+            val mountTable = DucklakeLocalMountTable {
+                StringReader(if (reads.getAndIncrement() == 0) before else after)
+            }
+            val procedure = procedure(root, root, DucklakeStorageRootRegistry(),
+                    FileSystemConfig().setLocalEnabled(true), DefaultDucklakeFileSystemFactory(LocalFileSystemFactory(tempDir)),
+                    options = DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(localMountTable = mountTable))
+
+            sweep(procedure, dryRun = false)
+
+            assertThat(reads.get()).isEqualTo(2)
+            assertThat(orphan).doesNotExist()
+        }
+    }
+
     private fun procedure(
             root: String,
             configuredRoot: String?,
             registry: DucklakeStorageRootRegistry,
             fsConfig: FileSystemConfig,
             factory: DucklakeFileSystemFactory,
+            catalogProperties: Map<String, String> = emptyMap(),
+            options: DucklakeRemoveOrphanFilesProcedure.EnumerationOptions =
+                    DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(),
     ): DucklakeRemoveOrphanFilesProcedure {
         val catalog = stubOrphanSweepCatalog(root)
         val config = DucklakeConfig().setDataPath(configuredRoot)
                 .setMaintenanceAdminUsers("maint_user")
                 .setRemoveOrphanFilesStorageRootOwnership("dedicated")
         val handle = DucklakeCatalogStorageRootHandle(
-                registry, "node-1", "self_cat", catalog, config, emptyMap(), fsConfig, factory,
+                registry, "node-1", "self_cat", catalog, config, catalogProperties, fsConfig, factory,
                 ownerHistoryCheckOverride = { _, _, _ -> })
-        return DucklakeRemoveOrphanFilesProcedure(catalog, factory, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle)
+        return DucklakeRemoveOrphanFilesProcedure(
+                catalog, factory, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle, options)
     }
 
     private fun sweep(procedure: DucklakeRemoveOrphanFilesProcedure, dryRun: Boolean) {

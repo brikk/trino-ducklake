@@ -235,6 +235,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
         val localAtBaseCtx = StorageRootContext(FileSystemConfig().setLocalEnabled(true), localRootPath = baseDir)
         val localAtLakeCtx = StorageRootContext(FileSystemConfig().setLocalEnabled(true), localRootPath = lakeDir)
         val s3Ctx = StorageRootContext(FileSystemConfig().setS3Enabled(true))
+        val gcsCtx = StorageRootContext(FileSystemConfig().setGcsEnabled(true))
 
         // Overlapping pairs (identical, nested, cross-scheme, trailing slash, symlink).
         val overlappingPairs = listOf(
@@ -249,6 +250,8 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 Pair("s3://my-bucket/lake" to s3Ctx, "s3n://MY-BUCKET/lake/sub" to s3Ctx),
                 Pair("s3://my-bucket/" to s3Ctx, "s3://my-bucket/lake" to s3Ctx),
                 Pair("s3://my-bucket/lake" to s3Ctx, "s3://my-bucket/" to s3Ctx),
+                Pair("s3://my-bucket/lake" to s3Ctx, "gs://my-bucket/lake/sub" to gcsCtx),
+                Pair("gs://my-bucket/lake" to gcsCtx, "s3a://my-bucket/lake/sub" to s3Ctx),
                 Pair("abfs://cont@acct.dfs.core.windows.net/lake" to localAtHostRootCtx,
                         "wasbs://CONT@acct.blob.core.windows.net/lake/sub/" to localAtHostRootCtx))
 
@@ -292,6 +295,8 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 Pair("local:///lake" to localAtBaseCtx, "local:///lake2" to localAtBaseCtx),
                 Pair("s3://my-bucket/lake" to s3Ctx, "s3://my-bucket/lake2" to s3Ctx),
                 Pair("s3://bucket-a/lake" to s3Ctx, "s3://bucket-b/lake" to s3Ctx),
+                Pair("s3://my-bucket/lake" to s3Ctx, "gs://my-bucket/lake2" to gcsCtx),
+                Pair("gs://bucket-a/lake" to gcsCtx, "s3://bucket-b/lake" to s3Ctx),
                 Pair("s3://my-bucket/lake" to s3Ctx, lakeDir.toUri().toString() to localAtHostRootCtx))
 
         for ((selfSpec, siblingSpec) in disjointPairs) {

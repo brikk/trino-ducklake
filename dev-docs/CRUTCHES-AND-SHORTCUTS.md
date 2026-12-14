@@ -58,7 +58,9 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   subtrees elsewhere also block sweeps rather than assuming their aliases are unrelated.
   Native ownership and scan locations require verified local backing (ext2/3/4, XFS, or tmpfs).
   Network and other unverified filesystems can expose aliases with different file keys.
-  Operators must keep the mount namespace stable during a sweep.
+  Before deletion, native sweeps revalidate the effective mounts of checked storage paths and
+  look for new nested or subtree aliases. Unrelated mount changes do not invalidate those proofs.
+  Keep relevant storage mounts stable during the sweep; the two reads cannot see transient changes.
   An unpublished connector remains tracked
   until shutdown. The procedure refuses unqualified paths because Trino routes them through
   Hadoop's default filesystem, which can come from classpath resources. `local:///` and `file:///`
@@ -80,8 +82,9 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
 The pinned catalog library exposes bounded schema/table location pages only for its opt-in
 format 1.1 reader. `DucklakeStorageLocations.kt` pages format 1.0 owner history in a
 consistent JDBC transaction and checks that its warehouse and head match the catalog read
-session used for retained data/delete references and scheduled-deletion paths. It refuses
-changed resolved owner locations across history because the library resolves relative
+session used for retained data/delete references and scheduled-deletion paths. PostgreSQL
+uses transaction-local repeatable-read isolation so transaction pooling preserves that view.
+It refuses changed resolved owner locations across history because the library resolves relative
 references using the latest owner row. This also applies to the sweeping catalog, which
 checks owner history both before building its retained file set and before deletion.
 Renames that preserve the resolved directories are allowed. Sibling SQL pages and reference

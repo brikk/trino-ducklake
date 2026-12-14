@@ -300,6 +300,8 @@ outcomes rather than returning structured result tables.
   storage location changes across retained versions, including in the sweeping catalog.
   The check rejects a scan root outside the
   catalog's dedicated root and fails closed if bounded verification cannot prove isolation.
+  S3 and GCS locations sharing a bucket and overlapping key prefixes are treated as
+  potentially aliased because an S3 interoperability endpoint can address GCS objects.
   Sibling metadata checks support direct PostgreSQL, MySQL, and file-backed DuckDB catalogs.
   Use qualified storage URIs for orphan sweeping. Unqualified paths, including absolute paths,
   are refused because Hadoop's effective default filesystem can come from the classpath.
@@ -315,7 +317,8 @@ outcomes rather than returning structured result tables.
   its destination is elsewhere. Native catalog roots, retained paths, and sibling locations must
   have verifiable backing on ext2, ext3, ext4, XFS, or tmpfs. Network filesystems, FUSE, overlay,
   unknown filesystem types, and ambiguous stacked mounts are refused for those paths.
-  The mount table is checked again before deletion.
+  The mount table is checked again before deletion. Changes to unrelated mounts with
+  verifiably separate coverage do not block the sweep.
   On the same Trino server, `add_files` holds shared storage access from file validation
   through commit; orphan deletion holds exclusive access across the final isolation check.
   `remove_orphan_files` refuses any HDFS location found during isolation checks, including

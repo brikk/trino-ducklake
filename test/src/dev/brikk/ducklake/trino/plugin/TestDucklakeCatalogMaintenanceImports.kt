@@ -328,6 +328,16 @@ class TestDucklakeCatalogMaintenanceImports {
                 assertThat(candidate).exists()
                 assertThat(retained).exists()
 
+                val reads = AtomicInteger()
+                val lateSiblingMount = DucklakeLocalMountTable {
+                    StringReader(if (reads.getAndIncrement() == 0) noBindMounts() else noBindMounts() + right)
+                }
+                assertTrinoExceptionThrownBy { sweepWarehouse(lateSiblingMount, sweepRoot) }
+                        .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("unsupported filesystem 'nfs4'", siblingDir.toString())
+                assertThat(reads.get()).isEqualTo(2)
+                assertThat(candidate).exists()
+                assertThat(retained).exists()
+
                 sweepWarehouse(DucklakeLocalMountTable { StringReader(noBindMounts()) }, sweepRoot)
                 assertThat(candidate).doesNotExist()
                 assertThat(retained).exists()

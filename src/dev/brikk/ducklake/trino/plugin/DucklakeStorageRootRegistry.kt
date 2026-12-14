@@ -144,24 +144,27 @@ class DucklakeStorageRootRegistry {
         }
     }
 
-    internal data class CanonicalRoot(val namespace: String, val path: String, val local: Resolved? = null) {
+    internal data class CanonicalRoot(
+            val namespace: String,
+            val path: String,
+            val local: Resolved? = null,
+            val interoperableBucket: String? = null,
+    ) {
         fun overlaps(other: CanonicalRoot): Boolean {
-            if (namespace != other.namespace) {
+            // S3 and GCS routes can reach the same bucket through an interoperability endpoint.
+            val couldShareBucket = interoperableBucket != null && interoperableBucket == other.interoperableBucket
+            if (namespace != other.namespace && !couldShareBucket) {
                 return false
             }
             val sameLocalObject = local != null && local.identity == other.local?.identity
-            return sameLocalObject || isEqualOrUnder(other) || other.isEqualOrUnder(this)
+            return sameLocalObject || containsPath(other.path) || other.containsPath(path)
         }
 
-        fun isEqualOrUnder(ancestor: CanonicalRoot): Boolean {
-            if (namespace != ancestor.namespace) {
-                return false
-            }
-            if (ancestor.path.isEmpty()) {
-                return true
-            }
-            return path == ancestor.path || path.startsWith("${ancestor.path}/")
-        }
+        fun isEqualOrUnder(ancestor: CanonicalRoot): Boolean =
+            namespace == ancestor.namespace && ancestor.containsPath(path)
+
+        private fun containsPath(child: String): Boolean =
+            path.isEmpty() || child == path || child.startsWith("$path/")
     }
 
     internal data class StorageRootContext(
@@ -253,7 +256,7 @@ class DucklakeStorageRootRegistry {
         private fun canonicalizeS3(location: Location, label: String): CanonicalRoot {
             val bucket = requireBucketHost(location, "S3", label)
             val cleanPath = cleanCanonicalRelativePath(location.path(), label)
-            return CanonicalRoot("s3:$bucket", cleanPath)
+            return CanonicalRoot("s3:$bucket", cleanPath, interoperableBucket = bucket)
         }
 
         private fun canonicalizeNativeLocal(
@@ -282,7 +285,7 @@ class DucklakeStorageRootRegistry {
         private fun canonicalizeGcs(location: Location, label: String): CanonicalRoot {
             val bucket = requireBucketHost(location, "GCS", label)
             val cleanPath = cleanCanonicalRelativePath(location.path(), label)
-            return CanonicalRoot("gs:$bucket", cleanPath)
+            return CanonicalRoot("gs:$bucket", cleanPath, interoperableBucket = bucket)
         }
 
         private fun canonicalizeAzure(location: Location, label: String): CanonicalRoot {

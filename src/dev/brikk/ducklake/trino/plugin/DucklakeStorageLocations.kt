@@ -34,6 +34,7 @@ import java.util.Properties
 internal class DucklakeStorageLocations(
         private val catalog: DucklakeCatalog,
         config: DucklakeConfig,
+        private val openConnection: (String, Properties) -> Connection = DriverManager::getConnection,
 ) {
     private val url = config.getCatalogDatabaseUrl()
     private val user = config.getCatalogDatabaseUser()
@@ -69,22 +70,28 @@ internal class DucklakeStorageLocations(
     private fun withMetadataView(budget: Budget, action: (Connection, String, Long) -> Unit) {
         budget.checkActive()
         val jdbcUrl = checkNotNull(url) { "Missing catalog JDBC URL" }
-        val usesJdbcIsolation = jdbcUrl.startsWith("jdbc:postgresql:") || jdbcUrl.startsWith("jdbc:mysql:")
+        val postgres = jdbcUrl.startsWith("jdbc:postgresql:")
+        val mysql = jdbcUrl.startsWith("jdbc:mysql:")
         // A separate connection must reach the same database. In-memory DuckDB and the catalog
         // library's wrapped Quack URLs do not have that guarantee.
         val fileDuckDb = jdbcUrl.startsWith("jdbc:duckdb:/")
-        check(format == "1.0" && (usesJdbcIsolation || fileDuckDb)) {
+        check(format == "1.0" && (postgres || mysql || fileDuckDb)) {
             "Catalog does not have a supported format 1.0 direct JDBC metadata route"
         }
         val properties = Properties()
         user?.let { properties.setProperty("user", it) }
         password?.let { properties.setProperty("password", it) }
-        DriverManager.getConnection(jdbcUrl, properties).use { connection ->
-            if (usesJdbcIsolation) {
+        openConnection(jdbcUrl, properties).use { connection ->
+            if (mysql) {
                 connection.transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ
                 connection.isReadOnly = true
             }
             connection.autoCommit = false
+            if (postgres) {
+                connection.isReadOnly = true
+                // Session-level settings can be applied on a different backend by a transaction pooler.
+                connection.createStatement().use { it.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ") }
+            }
             check(readGlobalMetadata(connection, "version") == format) {
                 "Catalog metadata format does not match the mounted format"
             }

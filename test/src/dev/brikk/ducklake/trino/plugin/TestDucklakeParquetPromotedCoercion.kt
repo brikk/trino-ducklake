@@ -524,6 +524,26 @@ class TestDucklakeParquetPromotedCoercion {
     }
 
     @Test
+    fun mapCoercionRejectsWideIntegerTextKeysThatBothRoundToInfinity() {
+        val sourceType = MapType(VARCHAR, VARCHAR, typeOperators)
+        val targetType = MapType(REAL, VARCHAR, typeOperators)
+        val physicalKey = Types.required(PrimitiveTypeName.BINARY)
+                .`as`(LogicalTypeAnnotation.stringType()).named("key")
+        val keyCoercion = DucklakeParquetPromotedCoercion.primitiveCoercion(REAL, physicalKey)!!
+        val coercion = DucklakeParquetPromotedCoercion.mapCoercion(sourceType, targetType, keyCoercion, null)
+        val builder = sourceType.createBlockBuilder(null, 1) as MapBlockBuilder
+        builder.buildEntry<RuntimeException> { keys, values ->
+            VARCHAR.writeString(keys, "340282356779733661637539395458142568448")
+            VARCHAR.writeString(values, "rounds to infinity")
+            VARCHAR.writeString(keys, "340282366920938463463374607431768211455")
+            VARCHAR.writeString(values, "also rounds to infinity")
+        }
+        assertThatThrownBy { coercion.coerce(builder.build()) }
+                .isInstanceOf(io.trino.spi.block.DuplicateMapKeyException::class.java)
+                .hasMessageContaining("Duplicate map keys")
+    }
+
+    @Test
     fun mapCoercionRejectsDuplicateKeysAfterCoercionIncludingNestedMaps() {
         val dec18 = DecimalType.createDecimalType(18, 0)
         val readMapType = MapType(dec18, VARCHAR, typeOperators)

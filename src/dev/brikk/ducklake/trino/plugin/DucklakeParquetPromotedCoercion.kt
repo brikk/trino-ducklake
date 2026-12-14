@@ -16,6 +16,7 @@ package dev.brikk.ducklake.trino.plugin
 import io.airlift.slice.Slice
 import io.airlift.slice.Slices
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
+import io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.spi.TrinoException
@@ -52,6 +53,7 @@ import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntervalLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.StringLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation
 import org.apache.parquet.schema.PrimitiveType
@@ -69,6 +71,7 @@ import java.util.Locale
  *  - unsigned `INT32` / `INT64` (`INTEGER(8/16/32/64, false)`) -> wide `DECIMAL(p, s)` (including
  *    `DECIMAL(20, 0)` for DuckLake `uint64`)
  *  - signed/unsigned `INT32` / `INT64` -> `REAL` / `DOUBLE`
+ *  - UTF-8 wide-integer storage -> `REAL` / `DOUBLE`
  *  - `INT32 (DATE)` -> `TIMESTAMP(p)` (all short and long precisions)
  *  - `INT64 (TIMESTAMP(MILLIS))` -> long `TIMESTAMP(p) WITH TIME ZONE` (e.g. DuckLake `timestamptz`)
  *  - `FIXED_LEN_BYTE_ARRAY(12) (INTERVAL)` -> `VARCHAR` (decoded into DuckDB interval text rather
@@ -102,6 +105,7 @@ internal object DucklakeParquetPromotedCoercion {
     private const val UINT32_MAX_DIGITS = 10
     private const val UINT64_MAX_DIGITS = 20
     private const val UINT128_BITS = 128
+    private val WIDE_INTEGER_TEXT = Regex("0|-?[1-9][0-9]{0,38}")
     internal const val INTERVAL_BYTE_LENGTH = 12
     private const val MONTHS_PER_YEAR = 12
     private const val MICROS_PER_MILLI = 1_000L
@@ -242,6 +246,9 @@ internal object DucklakeParquetPromotedCoercion {
             annotation: org.apache.parquet.schema.LogicalTypeAnnotation?): DucklakeBlockCoercion? {
         if (annotation is DecimalLogicalTypeAnnotation) {
             return decimalToFloatingCoercion(targetType, primitiveName, annotation)
+        }
+        if (primitiveName == PrimitiveTypeName.BINARY && annotation is StringLogicalTypeAnnotation) {
+            return WideIntegerTextToFloating(targetType)
         }
         return integerToFloatingCoercion(targetType, primitiveName, annotation)
     }
@@ -675,6 +682,29 @@ internal object DucklakeParquetPromotedCoercion {
             }
             else {
                 REAL.writeFloat(builder, bigDecimalToFloat(readDecimal(readType, source, position)))
+            }
+        }
+    }
+
+    private class WideIntegerTextToFloating(override val targetType: Type) : DucklakeBlockCoercion {
+        override val readType: Type = VARCHAR
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+                return
+            }
+            val text = VARCHAR.getSlice(source, position).toStringUtf8()
+            val value = text.takeIf(WIDE_INTEGER_TEXT::matches)?.toBigInteger()
+            val rangeBits = if (text.startsWith('-')) UINT128_BITS - 1 else UINT128_BITS
+            if (value == null || value.bitLength() > rangeBits) {
+                throw TrinoException(INVALID_CAST_ARGUMENT, "Invalid 128-bit integer text for Parquet promotion to $targetType")
+            }
+            if (targetType == REAL) {
+                REAL.writeFloat(builder, bigIntegerToFloat(value))
+            }
+            else {
+                DOUBLE.writeDouble(builder, bigIntegerToDouble(value))
             }
         }
     }

@@ -22,19 +22,19 @@ import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
-import java.math.BigDecimal
+import java.nio.file.Files
+import java.nio.file.Path
 import java.sql.DriverManager
 
 /**
  * End-to-end cross-engine verification for decoded inline reads, CDC, and `flush_inlined_data`
  * covering:
- *  - `UHUGEINT -> DOUBLE/FLOAT` (including `+Infinity` matching DuckDB) and 38-/39-digit
+ *  - `UHUGEINT -> DOUBLE/FLOAT` (including `+Infinity` matching DuckDB) and 38-digit
  *    `HUGEINT -> DOUBLE/FLOAT` promotions across ordinary read, CDC, flush, post-flush current
  *    (Trino + DuckDB), and post-flush time-travel;
- *  - Duplicate map key detection after lossy key coercion (`MAP(DECIMAL(18,0), VARCHAR) ->
- *    MAP(FLOAT, VARCHAR)` and nested maps) pre-flush, on CDC, and post-flush while preserving
- *    pre-alter time-travel;
- *  - Refusal of flush when an evolved column cannot be written in a current-readable form;
+ *  - Duplicate map key detection on current reads, CDC, and flush preflight;
+ *  - Refusal of flush when an evolved column cannot be written for both readers, including
+ *    39-digit HUGEINT values outside Trino's historical DECIMAL(38, 0) range;
  *  - Catalog 0.21 fixes (`-nan`, binary32 `REAL`, malformed quoted `BLOB`) end-to-end.
  */
 @Execution(ExecutionMode.SAME_THREAD)
@@ -60,6 +60,10 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
                 ps.executeQuery().use { rs -> check(rs.next()); return rs.getString(1) }
             }
         }
+    }
+
+    private fun parquetFiles(): Set<Path> = Files.walk(getIsolatedCatalog().dataDir).use { paths ->
+        paths.filter { it.fileName.toString().endsWith(".parquet") }.toList().toSet()
     }
 
     private fun duckdbRows(sql: String): List<List<Any?>> {
@@ -117,8 +121,6 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
                             u_dbl UHUGEINT,
                             u_flt UHUGEINT,
                             h38_dbl HUGEINT,
-                            h39_dbl HUGEINT,
-                            h39_flt HUGEINT,
                             nested STRUCT(u UHUGEINT)
                         )
                         """.trimIndent(),
@@ -131,30 +133,21 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
                     st.execute(
                         """
                         INSERT INTO ducklake_db.$table VALUES
-                            (1, 0::UHUGEINT, 0::UHUGEINT, 99999999999999999999999999999999999999::HUGEINT,
-                             (-170141183460469231731687303715884105727::HUGEINT - 1::HUGEINT),
-                             (-170141183460469231731687303715884105727::HUGEINT - 1::HUGEINT),
-                             {'u': 0::UHUGEINT}),
+                            (1, 0::UHUGEINT, 0::UHUGEINT, 99999999999999999999999999999999999999::HUGEINT, {'u': 0::UHUGEINT}),
                             (2, '340282356779733661637539395458142568447'::UHUGEINT,
                              '340282356779733661637539395458142568447'::UHUGEINT,
                              -99999999999999999999999999999999999999::HUGEINT,
-                             170141183460469231731687303715884105727::HUGEINT,
-                             170141183460469231731687303715884105727::HUGEINT,
                              {'u': '340282366920938463463374607431768211455'::UHUGEINT}),
                             (3, '340282356779733661637539395458142568448'::UHUGEINT,
                              '340282356779733661637539395458142568448'::UHUGEINT,
                              42::HUGEINT,
-                             (1::HUGEINT << 100) + (1::HUGEINT << 46),
-                             (1::HUGEINT << 100) + (1::HUGEINT << 75),
                              {'u': 12345::UHUGEINT}),
                             (4, '340282366920938463463374607431768211455'::UHUGEINT,
                              '340282366920938463463374607431768211455'::UHUGEINT,
-                             NULL, NULL, NULL, NULL),
+                             NULL, NULL),
                             (5, '340282366920938463463374607431768211455'::UHUGEINT,
                              '340282366920938463463374607431768211455'::UHUGEINT,
                              7::HUGEINT,
-                             170141183460469231731687303715884105727::HUGEINT,
-                             170141183460469231731687303715884105727::HUGEINT,
                              {'u': 99::UHUGEINT})
                         """.trimIndent(),
                     )
@@ -165,15 +158,19 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
                     st.execute("ALTER TABLE ducklake_db.$table ALTER u_dbl TYPE DOUBLE")
                     st.execute("ALTER TABLE ducklake_db.$table ALTER u_flt TYPE FLOAT")
                     st.execute("ALTER TABLE ducklake_db.$table ALTER h38_dbl TYPE DOUBLE")
-                    st.execute("ALTER TABLE ducklake_db.$table ALTER h39_dbl TYPE DOUBLE")
-                    st.execute("ALTER TABLE ducklake_db.$table ALTER h39_flt TYPE FLOAT")
                     st.execute("ALTER TABLE ducklake_db.$table ALTER nested TYPE STRUCT(u DOUBLE)")
                     sEnd = latestSnapshot()
                 }
             }
             assertRowsStayedInlined(bare, 4L)
 
-            val selectExpr = "id, u_dbl, u_flt, h38_dbl, h39_dbl, h39_flt, nested.u"
+            val selectExpr = "id, u_dbl, u_flt, h38_dbl, nested.u"
+            val historicalTrino = "SELECT $selectExpr FROM $table FOR VERSION AS OF $sPreAlter ORDER BY id"
+            val historicalDuckdb = "SELECT id, u_dbl::VARCHAR, u_flt::VARCHAR, h38_dbl::DECIMAL(38,0), nested.u::VARCHAR " +
+                "FROM ducklake_db.$table AT (VERSION => $sPreAlter) ORDER BY id"
+            val historicalExact = duckdbRows(historicalDuckdb)
+            assertThat(computeActual(historicalTrino).materializedRows.map { it.fields })
+                .containsExactlyElementsOf(historicalExact)
             val duckdbPreFlush = duckdbRows("SELECT $selectExpr FROM ducklake_db.$table ORDER BY id")
             // Verify DuckDB's UHUGEINT -> FLOAT returns Float.MAX_VALUE at row 2 and +Infinity at rows 3 & 4.
             assertThat(duckdbPreFlush[1][2]).isEqualTo(Float.MAX_VALUE)
@@ -190,8 +187,6 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
                     "CAST('340282366920938463463374607431768211455'::UHUGEINT AS DOUBLE), " +
                     "CAST('340282366920938463463374607431768211455'::UHUGEINT AS FLOAT), " +
                     "7.0::DOUBLE, " +
-                    "CAST(170141183460469231731687303715884105727::HUGEINT AS DOUBLE), " +
-                    "CAST(170141183460469231731687303715884105727::HUGEINT AS FLOAT), " +
                     "99.0::DOUBLE",
             )
             val expectedAllInsertions = (duckdbPreFlush + deletedRow5).sortedBy { it[0] as Int }
@@ -204,8 +199,7 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
             assertFloatRowsBitEqual(preCdcIns, expectedAllInsertions, "pre-flush CDC insertions")
             assertFloatRowsBitEqual(preCdcDel, deletedRow5, "pre-flush CDC deletions")
 
-            // 3. Flush succeeds and writes current-readable Parquet for promoted UHUGEINT & 39-digit HUGEINT,
-            //    while keeping historical DECIMAL(38, 0) for 38-digit h38_dbl.
+            // Flush retains historical VARCHAR and DECIMAL(38, 0) storage.
             computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bare')")
             assertRowsWrittenToParquet(bare)
 
@@ -225,24 +219,9 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
             assertFloatRowsBitEqual(postCdcIns, expectedAllInsertions, "post-flush CDC insertions")
             assertFloatRowsBitEqual(postCdcDel, deletedRow5, "post-flush CDC deletions")
 
-            // 6. Post-flush time-travel:
-            //    - 38-digit h38_dbl kept historical DECIMAL(38, 0) so exact pre-alter time-travel succeeds!
-            //    - Non-promoted id column works at pre-alter snapshot (including deleted row 5).
-            //    - Promoted UHUGEINT / 39-digit HUGEINT columns fail loudly on pre-alter time-travel (never corrupt).
-            val tt38 = computeActual(
-                "SELECT id, h38_dbl FROM $table FOR VERSION AS OF $sPreAlter ORDER BY id",
-            ).materializedRows.map { it.fields }
-            assertThat(tt38).containsExactly(
-                listOf(1, BigDecimal("99999999999999999999999999999999999999")),
-                listOf(2, BigDecimal("-99999999999999999999999999999999999999")),
-                listOf(3, BigDecimal("42")),
-                listOf(4, null),
-                listOf(5, BigDecimal("7")),
-            )
-            assertThatThrownBy { computeActual("SELECT u_dbl FROM $table FOR VERSION AS OF $sPreAlter") }
-                .isInstanceOf(RuntimeException::class.java)
-            assertThatThrownBy { computeActual("SELECT h39_dbl FROM $table FOR VERSION AS OF $sPreAlter") }
-                .isInstanceOf(RuntimeException::class.java)
+            assertThat(computeActual(historicalTrino).materializedRows.map { it.fields })
+                .containsExactlyElementsOf(historicalExact)
+            assertThat(duckdbRows(historicalDuckdb)).containsExactlyElementsOf(historicalExact)
         }
         finally {
             tryDropTable(table)
@@ -250,7 +229,7 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
     }
 
     @Test
-    fun promotedMapDuplicateKeysFailLoudPreFlushCdcAndPostFlushWhilePreservingTimeTravel() {
+    fun promotedMapDuplicateKeysRefuseFlushWhilePreservingTimeTravel() {
         val bareDup = "prom_map_dup"
         val bareOk = "prom_map_ok"
         val bareUhugeDup = "prom_map_u128_dup"
@@ -322,40 +301,79 @@ class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDucklakeCrossE
             // Control table with distinct coerced keys succeeds.
             assertThat(computeScalar("SELECT cardinality(m) FROM $tOk")).isEqualTo(2L)
 
-            // 2. Flush of DECIMAL(18, 0) maps succeeds (writes historical MAP(DECIMAL(18, 0), VARCHAR)),
-            //    preserving pre-alter time-travel while post-flush current & CDC fail loudly via Parquet MapCoercion.
-            computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bareDup')")
-            computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bareOk')")
-            assertRowsWrittenToParquet(bareDup)
-            assertRowsWrittenToParquet(bareOk)
-
-            for (col in listOf("m", "r", "a", "mm")) {
-                assertThatThrownBy { computeActual("SELECT $col FROM $tDup") }
-                    .`as`("post-flush Parquet read of colliding $col")
-                    .hasMessageContaining("Duplicate map keys")
+            val filesBefore = parquetFiles()
+            for (bare in listOf(bareDup, bareUhugeDup)) {
                 assertThatThrownBy {
-                    computeActual("SELECT $col FROM TABLE(ducklake.system.table_insertions('test_schema', '$bareDup', ${sStart + 1}, $sEnd))")
-                }.`as`("post-flush CDC of colliding $col")
-                    .hasMessageContaining("Duplicate map keys")
+                    computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bare')")
+                }.hasMessageContaining("Duplicate map keys")
+                assertRowsStayedInlined(bare, 1L)
             }
+            assertThat(parquetFiles()).isEqualTo(filesBefore)
+            assertThat(computeScalar("SELECT element_at(m, '16777217') FROM $tUhugeDup FOR VERSION AS OF $sPreAlter"))
+                .isEqualTo("b")
+
+            computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bareOk')")
+            assertRowsWrittenToParquet(bareOk)
             assertThat(computeScalar("SELECT cardinality(m) FROM $tOk")).isEqualTo(2L)
-            // Post-flush time-travel to pre-alter snapshot preserves exact historical distinct keys!
             assertThat(computeScalar("SELECT element_at(m, DECIMAL '16777216') FROM $tDup FOR VERSION AS OF $sPreAlter"))
                 .isEqualTo("a")
             assertThat(computeScalar("SELECT element_at(m, DECIMAL '16777217') FROM $tDup FOR VERSION AS OF $sPreAlter"))
                 .isEqualTo("b")
-
-            // 3. Flush of MAP(UHUGEINT, VARCHAR) -> MAP(FLOAT, VARCHAR) with colliding keys refuses BEFORE
-            //    creating any Parquet file (cannot write promoted MAP(FLOAT, VARCHAR) with duplicate keys).
-            assertThatThrownBy {
-                computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bareUhugeDup')")
-            }.hasMessageContaining("Duplicate map keys")
-            assertRowsStayedInlined(bareUhugeDup, 1L)
         }
         finally {
             tryDropTable(tDup)
             tryDropTable(tOk)
             tryDropTable(tUhugeDup)
+        }
+    }
+
+    @Test
+    fun flushRefusesHugeintOutsideHistoricalDecimalRangeWithoutOpeningOutput() {
+        val bare = "prom_refuse_wide_hugeint"
+        val table = "test_schema.$bare"
+        val minHugeint = "-170141183460469231731687303715884105728"
+        try {
+            val sStart: Long
+            val sPreAlter: Long
+            val sEnd: Long
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { st ->
+                    st.execute("CREATE TABLE ducklake_db.$table (id INT, v STRUCT(h HUGEINT))")
+                    st.execute(
+                        "CALL ducklake_db.set_option('data_inlining_row_limit', 100, " +
+                            "schema => 'test_schema', table_name => '$bare')",
+                    )
+                    sStart = latestSnapshot()
+                    st.execute("INSERT INTO ducklake_db.$table VALUES (1, {'h': 42::HUGEINT})")
+                    st.execute("ALTER TABLE ducklake_db.$table ADD COLUMN extra INT")
+                    st.execute("INSERT INTO ducklake_db.$table VALUES (2, {'h': '$minHugeint'::HUGEINT}, 0)")
+                    sPreAlter = latestSnapshot()
+                    st.execute("ALTER TABLE ducklake_db.$table ALTER v TYPE STRUCT(h DOUBLE)")
+                    sEnd = latestSnapshot()
+                }
+            }
+            assertRowsStayedInlined(bare, 2L)
+            val historical = "SELECT v.h::VARCHAR FROM ducklake_db.$table AT (VERSION => $sPreAlter) ORDER BY id"
+            val current = "SELECT id, v.h FROM $table ORDER BY id"
+            val cdc = "SELECT id, v.h FROM TABLE(ducklake.system.table_insertions('test_schema', '$bare', " +
+                "${sStart + 1}, $sEnd)) ORDER BY id"
+            val expected = duckdbRows("SELECT id, v.h FROM ducklake_db.$table ORDER BY id")
+            assertThat(duckdbRows(historical)).containsExactly(listOf("42"), listOf(minHugeint))
+            assertFloatRowsBitEqual(computeActual(current).materializedRows.map { it.fields }, expected, "pre-refusal read")
+            assertFloatRowsBitEqual(computeActual(cdc).materializedRows.map { it.fields }, expected, "pre-refusal CDC")
+
+            val filesBefore = parquetFiles()
+            assertTrinoExceptionThrownBy {
+                computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bare')")
+            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("exceeds historical Trino DECIMAL(38, 0) precision")
+            assertRowsStayedInlined(bare, 2L)
+            assertThat(parquetFiles()).isEqualTo(filesBefore)
+            assertThat(duckdbRows(historical)).containsExactly(listOf("42"), listOf(minHugeint))
+            assertFloatRowsBitEqual(computeActual(current).materializedRows.map { it.fields }, expected, "post-refusal read")
+            assertFloatRowsBitEqual(computeActual(cdc).materializedRows.map { it.fields }, expected, "post-refusal CDC")
+        }
+        finally {
+            tryDropTable(table)
         }
     }
 

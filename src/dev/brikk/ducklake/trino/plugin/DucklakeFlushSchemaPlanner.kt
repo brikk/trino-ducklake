@@ -51,20 +51,12 @@ import java.math.RoundingMode
 import java.util.Locale
 
 /**
- * Plans the physical Parquet write column tree for one historical inlined schema version during
- * `flush_inlined_data`.
+ * Validates the historical Parquet write column tree before `flush_inlined_data` opens output.
  *
- * Keeps each historical column's shape, `column_id`, `column_name`, and historical type whenever
- * the written Parquet representation is readable at both the historical schema (time-travel) and
- * the current schema. When a promoted leaf cannot be written in its historical representation in a
- * form readable at the current schema (`uint128 -> float32/float64`, or `int128 -> float32/float64`
- * when any row exceeds 38 decimal digits), promotes that leaf to its current floating type so the
- * flushed file is exact and readable at the current schema. Refuses flush before opening any
- * Parquet file if any evolved leaf would produce a Parquet physical type unreadable at the current
- * schema.
+ * Files retain the historical types for time travel, including UTF-8 integers for `uint128`
+ * and DECIMAL(38, 0) for `int128`. The current reader applies any supported promotion.
  */
 internal object DucklakeFlushSchemaPlanner {
-    private val CONTAINER_TYPES: Set<String> = setOf("struct", "list", "map")
     private val FLOATING_TYPES: Set<String> = setOf("float32", "float64")
     private val TEN_POW_38: BigInteger = BigInteger.TEN.pow(Decimals.MAX_PRECISION)
 
@@ -77,56 +69,68 @@ internal object DucklakeFlushSchemaPlanner {
 
     private data class LeafLocation(val topLevelIndex: Int, val steps: List<LeafStep>)
 
-    fun planWriteColumns(
+    fun validateWriteColumns(
             historicalTopLevel: List<DucklakeColumn>,
             historicalAllColumns: List<DucklakeColumn>,
             currentAllColumns: List<DucklakeColumn>,
             changes: List<DucklakeInlinedChangeRow>,
-            typeConverter: DucklakeTypeConverter): List<DucklakeColumn> {
+            typeConverter: DucklakeTypeConverter) {
         val currentById = currentAllColumns.associateBy { it.columnId }
         val leafLocations = indexLeafLocations(historicalTopLevel, historicalAllColumns)
-        return historicalAllColumns.map { histCol ->
-            resolveLeafColumn(histCol, currentById[histCol.columnId], leafLocations, changes, typeConverter)
+        val rootsWithPromotedMapKeys = mutableSetOf<Int>()
+        val projectedColumns = historicalAllColumns.map { historical ->
+            val location = leafLocations[historical.columnId]
+            requireHistoricalReadable(historical, location, changes)
+            val current = currentById[historical.columnId]
+            if (location == null || current == null || normalizeType(historical.columnType) == normalizeType(current.columnType)) {
+                return@map historical
+            }
+            requireCurrentReadable(historical, current, typeConverter)
+            if (normalizeType(current.columnType) in FLOATING_TYPES) {
+                if (LeafStep.MapKey in location.steps) {
+                    rootsWithPromotedMapKeys.add(location.topLevelIndex)
+                }
+                historical.copy(columnType = current.columnType)
+            }
+            else {
+                historical
+            }
+        }
+        val projectedById = projectedColumns.associateBy { it.columnId }
+        for (index in rootsWithPromotedMapKeys) {
+            val root = projectedById.getValue(historicalTopLevel[index].columnId)
+            val type = typeConverter.toTrinoType(root, projectedColumns)
+            // Check key uniqueness with the same conversion used by live inline reads and CDC.
+            // Keep historical field names and order so the historical decoded values line up.
+            for (change in changes) {
+                DucklakeDecodedValueConverter.convert(change.values[index], type)
+            }
         }
     }
 
-    private fun resolveLeafColumn(
+    private fun requireHistoricalReadable(
             histCol: DucklakeColumn,
-            currCol: DucklakeColumn?,
-            leafLocations: Map<Long, LeafLocation>,
-            changes: List<DucklakeInlinedChangeRow>,
-            typeConverter: DucklakeTypeConverter): DucklakeColumn {
-        val histBase = baseType(histCol.columnType)
-        if (histBase in CONTAINER_TYPES || currCol == null) {
-            return histCol
+            location: LeafLocation?,
+            changes: List<DucklakeInlinedChangeRow>) {
+        if (normalizeType(histCol.columnType) == "int128" && leafHasValueExceedingDecimal38(location, changes)) {
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    "flush_inlined_data cannot flush column '${histCol.columnName}' (column_id=${histCol.columnId}): " +
+                            "a HUGEINT value exceeds historical Trino DECIMAL(38, 0) precision")
         }
-        val histNorm = normalizeType(histCol.columnType)
-        val currNorm = normalizeType(currCol.columnType)
-        if (histNorm == currNorm) {
-            return histCol
-        }
-        val effectiveCol = when {
-            histNorm == "uint128" && currNorm in FLOATING_TYPES ->
-                histCol.copy(columnType = currCol.columnType)
-            histNorm == "int128" && currNorm in FLOATING_TYPES &&
-                    leafHasValueExceedingDecimal38(leafLocations[histCol.columnId], changes) ->
-                histCol.copy(columnType = currCol.columnType)
-            else -> histCol
-        }
-        requireCurrentReadable(histCol, effectiveCol, currCol, typeConverter)
-        return effectiveCol
     }
 
     private fun requireCurrentReadable(
             histCol: DucklakeColumn,
-            effectiveCol: DucklakeColumn,
             currCol: DucklakeColumn,
             typeConverter: DucklakeTypeConverter) {
-        val writeTrinoType = typeConverter.toTrinoType(effectiveCol.columnType)
+        val writeTrinoType = typeConverter.toTrinoType(histCol.columnType)
         val currentTrinoType = typeConverter.toTrinoType(currCol.columnType)
-        val writtenPhysical = DucklakeParquetWriteSchema(listOf(writeTrinoType), listOf(effectiveCol.columnName))
+        val writtenPhysical = DucklakeParquetWriteSchema(listOf(writeTrinoType), listOf(histCol.columnName))
                 .messageType.getType(0).asPrimitiveType()
-        if (!isParquetPhysicalReadableAs(writtenPhysical, currentTrinoType)) {
+        val unsupportedTextPromotion = writeTrinoType is VarcharType && currentTrinoType in setOf(REAL, DOUBLE) &&
+                normalizeType(histCol.columnType) != "uint128"
+        if (unsupportedTextPromotion || !isParquetPhysicalReadableAs(writtenPhysical, currentTrinoType)) {
             throw TrinoException(
                     NOT_SUPPORTED,
                     "flush_inlined_data cannot flush column '${histCol.columnName}' (column_id=${histCol.columnId}) " +

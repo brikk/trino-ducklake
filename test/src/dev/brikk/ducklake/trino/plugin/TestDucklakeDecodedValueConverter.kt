@@ -351,49 +351,47 @@ class TestDucklakeDecodedValueConverter {
     }
 
     @Test
-    fun flushSchemaPlannerPromotesUnreadable128BitLeavesPreservesDecimal38AndRefusesUnsupported() {
+    fun flushSchemaPlannerAcceptsReadableHistoricalTypesAndRefusesLossyFlushes() {
         val converter = DucklakeTypeConverter(TESTING_TYPE_MANAGER)
         fun col(id: Long, name: String, type: String, parent: Long? = null) =
             DucklakeColumn(id, 0L, null, 1L, id, name, type, true, parent, null)
 
-        // 1. uint128 -> float64 & float32 promotes leaf (historical VARCHAR would be unreadable).
+        // Historical VARCHAR is readable as both floating targets.
         val uHist = listOf(col(1, "id", "int32"), col(2, "u_d", "uint128"), col(3, "u_f", "uint128"))
         val uCurr = listOf(col(1, "id", "int32"), col(2, "u_d", "float64"), col(3, "u_f", "float32"))
-        val uPlanned = DucklakeFlushSchemaPlanner.planWriteColumns(
+        DucklakeFlushSchemaPlanner.validateWriteColumns(
             uHist,
             uHist,
             uCurr,
             listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(1, java.math.BigInteger.TEN, java.math.BigInteger.ONE))),
             converter,
         )
-        assertThat(uPlanned.map { it.columnType }).containsExactly("int32", "float64", "float32")
-
-        // 2. int128 -> float64 preserves historical int128 when <=38 digits, promotes when 39 digits.
+        // Historical DECIMAL(38, 0) is exact only for values with at most 38 digits.
         val hHist = listOf(col(1, "id", "int32"), col(2, "h", "int128"))
         val hCurr = listOf(col(1, "id", "int32"), col(2, "h", "float64"))
-        val h38 = DucklakeFlushSchemaPlanner.planWriteColumns(
+        DucklakeFlushSchemaPlanner.validateWriteColumns(
             hHist,
             hHist,
             hCurr,
             listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(1, java.math.BigInteger("99999999999999999999999999999999999999")))),
             converter,
         )
-        assertThat(h38.map { it.columnType }).containsExactly("int32", "int128")
+        val maxHugeint = java.math.BigInteger.ONE.shiftLeft(127).subtract(java.math.BigInteger.ONE)
+        assertThatThrownBy {
+            DucklakeFlushSchemaPlanner.validateWriteColumns(
+                hHist,
+                hHist,
+                hCurr,
+                listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(1, maxHugeint))),
+                converter,
+            )
+        }.hasMessageContaining("exceeds historical Trino DECIMAL(38, 0) precision")
 
-        val h39 = DucklakeFlushSchemaPlanner.planWriteColumns(
-            hHist,
-            hHist,
-            hCurr,
-            listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(1, java.math.BigInteger.ONE.shiftLeft(127).subtract(java.math.BigInteger.ONE)))),
-            converter,
-        )
-        assertThat(h39.map { it.columnType }).containsExactly("int32", "float64")
-
-        // 3. Unsupported promotions whose historical Parquet type cannot be read at current schema are refused.
+        // Unsupported promotions whose historical Parquet type cannot be read at current schema are refused.
         val badHist = listOf(col(1, "id", "int32"), col(2, "v", "int32"))
         val badCurr = listOf(col(1, "id", "int32"), col(2, "v", "int128"))
         assertThatThrownBy {
-            DucklakeFlushSchemaPlanner.planWriteColumns(
+            DucklakeFlushSchemaPlanner.validateWriteColumns(
                 badHist,
                 badHist,
                 badCurr,

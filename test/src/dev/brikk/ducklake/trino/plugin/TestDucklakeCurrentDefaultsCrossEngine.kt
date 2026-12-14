@@ -483,19 +483,7 @@ class TestDucklakeCurrentDefaultsCrossEngine : AbstractDucklakeCrossEngineTest()
 
             // Duplicate-key JSON defaults: SELECT and schema listing succeed; INSERT fails loudly.
             for ((table, name) in listOf(dupTopTrino to dupTopName, dupNestedTrino to dupNestedName)) {
-                assertThat(computeActual("SELECT id FROM $table").materializedRows.map { it.fields })
-                    .containsExactly(listOf<Any?>(1))
-                assertThat(computeActual("DESCRIBE $table").materializedRows).hasSize(2)
-                assertThat(computeActual("SHOW CREATE TABLE $table").materializedRows).hasSize(1)
-                val colDefault = computeActual(
-                    "SELECT column_default FROM information_schema.columns " +
-                        "WHERE table_schema = 'test_schema' AND table_name = '$name' AND column_name = 'j'",
-                ).materializedRows.single().getField(0) as String?
-                assertThat(colDefault).contains("ducklake_unsupported_default")
-
-                assertThatThrownBy { computeActual("INSERT INTO $table (id) VALUES (2)") }
-                    .isInstanceOf(QueryFailedException::class.java)
-                    .hasMessageContaining("Default column value supports only literals")
+                assertRefusedJsonDefault(table, name)
             }
 
             // Valid sibling-key nested JSON defaults work across Trino and DuckDB.
@@ -520,62 +508,45 @@ class TestDucklakeCurrentDefaultsCrossEngine : AbstractDucklakeCrossEngineTest()
 
     @Test
     fun nonCanonicalJsonDefaultsRefuseInsertWhileCanonicalSortedControlsMatchDuckDbVerbatim() {
-        val unsortedTopName = "curr_defaults_json_unsorted_top"
-        val unsortedNestedName = "curr_defaults_json_unsorted_nested"
-        val wsName = "curr_defaults_json_ws"
-        val expName = "curr_defaults_json_exp"
-        val canonicalName = "curr_defaults_json_canonical"
-        val unsortedTopTrino = "test_schema.$unsortedTopName"
-        val unsortedNestedTrino = "test_schema.$unsortedNestedName"
-        val wsTrino = "test_schema.$wsName"
-        val expTrino = "test_schema.$expName"
-        val canonicalTrino = "test_schema.$canonicalName"
+        val refusedSpecs = listOf(
+            "curr_defaults_json_unsorted_top" to "{\"z\":1,\"a\":2}",
+            "curr_defaults_json_unsorted_nested" to "{\"outer\":[{\"z\":1,\"a\":2}]}",
+            "curr_defaults_json_ws" to "{\"a\": 1, \"b\": 2}",
+            "curr_defaults_json_exp" to "{\"a\":1E+2}",
+            "curr_defaults_json_emoji_val" to "{\"a\":\"\uD83D\uDE00\"}",
+            "curr_defaults_json_emoji_key" to "{\"\uD83D\uDE00\":1}",
+            "curr_defaults_json_emoji_nested" to "{\"a\":[{\"b\":\"ok\"},{\"c\":\"\uD83D\uDE80\"}]}",
+            "curr_defaults_json_surr_val" to "{\"a\":\"\\uD83D\\uDE00\"}",
+            "curr_defaults_json_surr_key" to "{\"\\uD83D\\uDE00\":1}",
+            "curr_defaults_json_esc_2028" to "{\"a\":\"\\u2028\"}",
+        )
+        val canonicalTrino = "test_schema.curr_defaults_json_canonical"
         try {
             createDuckdbConnection().use { conn ->
                 conn.createStatement().use { stmt ->
-                    stmt.execute("CREATE TABLE ducklake_db.$unsortedTopTrino (id INT, j JSON DEFAULT '{\"z\":1,\"a\":2}'::JSON)")
-                    stmt.execute("INSERT INTO ducklake_db.$unsortedTopTrino (id) VALUES (1)")
-                    stmt.execute(
-                        "CREATE TABLE ducklake_db.$unsortedNestedTrino " +
-                            "(id INT, j JSON DEFAULT '{\"outer\":[{\"z\":1,\"a\":2}]}'::JSON)",
-                    )
-                    stmt.execute("INSERT INTO ducklake_db.$unsortedNestedTrino (id) VALUES (1)")
-                    stmt.execute("CREATE TABLE ducklake_db.$wsTrino (id INT, j JSON DEFAULT '{\"a\": 1, \"b\": 2}'::JSON)")
-                    stmt.execute("INSERT INTO ducklake_db.$wsTrino (id) VALUES (1)")
-                    stmt.execute("CREATE TABLE ducklake_db.$expTrino (id INT, j JSON DEFAULT '{\"a\":1E+2}'::JSON)")
-                    stmt.execute("INSERT INTO ducklake_db.$expTrino (id) VALUES (1)")
+                    for ((name, rawJson) in refusedSpecs) {
+                        val escaped = rawJson.replace("'", "''")
+                        stmt.execute("CREATE TABLE ducklake_db.test_schema.$name (id INT, j JSON DEFAULT '$escaped'::JSON)")
+                        stmt.execute("INSERT INTO ducklake_db.test_schema.$name (id) VALUES (1)")
+                    }
                     stmt.execute(
                         "CREATE TABLE ducklake_db.$canonicalTrino (" +
                             "id INT, " +
                             "j_nested JSON DEFAULT '{\"a\":{\"x\":1,\"y\":1.50},\"b\":[{\"k\":1,\"m\":\"é\"},{\"k\":2,\"m\":\"x''y\"}]}'::JSON, " +
-                            "j_num JSON DEFAULT '{\"a\":0.0,\"b\":1.0,\"c\":0.000001}'::JSON)",
+                            "j_num JSON DEFAULT '{\"a\":0.0,\"b\":1.0,\"c\":0.000001}'::JSON, " +
+                            "j_bmp JSON DEFAULT '{\"a\":\"é\",\"b\":\"中\",\"é\":1,\"中\":2}'::JSON, " +
+                            "j_sep JSON DEFAULT '{\"a\":\"\u2028\",\"b\":[{\"k\":\"\u2029\",\"m\":\"é\"}]}'::JSON)",
                     )
                 }
             }
 
-            // All non-canonical JSON forms: SELECT/DESCRIBE/SHOW CREATE TABLE succeed; INSERT fails loudly.
-            for ((table, name) in listOf(
-                unsortedTopTrino to unsortedTopName,
-                unsortedNestedTrino to unsortedNestedName,
-                wsTrino to wsName,
-                expTrino to expName,
-            )) {
-                assertThat(computeActual("SELECT id FROM $table").materializedRows.map { it.fields })
-                    .containsExactly(listOf<Any?>(1))
-                assertThat(computeActual("DESCRIBE $table").materializedRows).hasSize(2)
-                assertThat(computeActual("SHOW CREATE TABLE $table").materializedRows).hasSize(1)
-                val colDefault = computeActual(
-                    "SELECT column_default FROM information_schema.columns " +
-                        "WHERE table_schema = 'test_schema' AND table_name = '$name' AND column_name = 'j'",
-                ).materializedRows.single().getField(0) as String?
-                assertThat(colDefault).contains("ducklake_unsupported_default")
-
-                assertThatThrownBy { computeActual("INSERT INTO $table (id) VALUES (2)") }
-                    .isInstanceOf(QueryFailedException::class.java)
-                    .hasMessageContaining("Default column value supports only literals")
+            // All non-canonical JSON forms (unsorted, whitespace, exponent, supplementary Unicode,
+            // surrogate escapes, escaped U+2028): SELECT/DESCRIBE/SHOW CREATE TABLE succeed; INSERT fails loudly.
+            for ((name, _) in refusedSpecs) {
+                assertRefusedJsonDefault("test_schema.$name", name)
             }
 
-            // Canonical sorted nested JSON defaults: Trino omitted INSERT matches DuckDB verbatim (= in DuckDB).
+            // Canonical sorted nested, BMP non-ASCII, and raw U+2028/U+2029 controls match DuckDB verbatim.
             computeActual("INSERT INTO $canonicalTrino (id) VALUES (1)")
             createDuckdbConnection().use { conn ->
                 conn.createStatement().use { stmt ->
@@ -584,24 +555,44 @@ class TestDucklakeCurrentDefaultsCrossEngine : AbstractDucklakeCrossEngineTest()
             }
             val duckEquality = queryDuckdbRows(
                 "SELECT t1.j_nested = t2.j_nested, t1.j_num = t2.j_num, " +
+                    "t1.j_bmp = t2.j_bmp, t1.j_sep = t2.j_sep, " +
                     "CAST(t1.j_nested AS VARCHAR), CAST(t2.j_nested AS VARCHAR), " +
-                    "CAST(t1.j_num AS VARCHAR), CAST(t2.j_num AS VARCHAR) " +
+                    "CAST(t1.j_bmp AS VARCHAR), CAST(t2.j_bmp AS VARCHAR), " +
+                    "CAST(t1.j_sep AS VARCHAR), CAST(t2.j_sep AS VARCHAR) " +
                     "FROM ducklake_db.$canonicalTrino t1 JOIN ducklake_db.$canonicalTrino t2 " +
                     "ON t1.id = 1 AND t2.id = 2",
-                columnCount = 6,
+                columnCount = 10,
             ).single()
             assertThat(duckEquality[0]).`as`("DuckDB exact JSON equality on j_nested").isEqualTo(true)
             assertThat(duckEquality[1]).`as`("DuckDB exact JSON equality on j_num").isEqualTo(true)
-            assertThat(duckEquality[2]).isEqualTo(duckEquality[3])
+            assertThat(duckEquality[2]).`as`("DuckDB exact JSON equality on j_bmp").isEqualTo(true)
+            assertThat(duckEquality[3]).`as`("DuckDB exact JSON equality on j_sep").isEqualTo(true)
             assertThat(duckEquality[4]).isEqualTo(duckEquality[5])
+            assertThat(duckEquality[6]).isEqualTo(duckEquality[7])
+            assertThat(duckEquality[8]).isEqualTo(duckEquality[9])
         }
         finally {
-            tryDropTable(unsortedTopTrino)
-            tryDropTable(unsortedNestedTrino)
-            tryDropTable(wsTrino)
-            tryDropTable(expTrino)
+            for ((name, _) in refusedSpecs) {
+                tryDropTable("test_schema.$name")
+            }
             tryDropTable(canonicalTrino)
         }
+    }
+
+    private fun assertRefusedJsonDefault(table: String, name: String) {
+        assertThat(computeActual("SELECT id FROM $table").materializedRows.map { it.fields })
+            .containsExactly(listOf<Any?>(1))
+        assertThat(computeActual("DESCRIBE $table").materializedRows).hasSize(2)
+        assertThat(computeActual("SHOW CREATE TABLE $table").materializedRows).hasSize(1)
+        val colDefault = computeActual(
+            "SELECT column_default FROM information_schema.columns " +
+                "WHERE table_schema = 'test_schema' AND table_name = '$name' AND column_name = 'j'",
+        ).materializedRows.single().getField(0) as String?
+        assertThat(colDefault).contains("ducklake_unsupported_default")
+
+        assertThatThrownBy { computeActual("INSERT INTO $table (id) VALUES (2)") }
+            .isInstanceOf(QueryFailedException::class.java)
+            .hasMessageContaining("Default column value supports only literals")
     }
 
     @Test

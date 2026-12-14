@@ -20,6 +20,8 @@ import com.fasterxml.jackson.databind.json.JsonMapper
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeColumnDefault
 import dev.brikk.ducklake.catalog.DucklakeColumnDefaultKind
+import io.airlift.slice.Slices
+import io.trino.plugin.base.util.JsonTypeUtil
 import io.trino.spi.type.ArrayType
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.BooleanType.BOOLEAN
@@ -46,6 +48,7 @@ import io.trino.spi.type.VarbinaryType.VARBINARY
 import io.trino.spi.type.VarcharType
 import java.math.BigDecimal
 import java.math.BigInteger
+import java.nio.charset.StandardCharsets
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -351,21 +354,25 @@ internal object DucklakeCurrentDefaultTranslator {
         if (raw.isBlank()) {
             return null
         }
-        val canonical = try {
+        val preserved = try {
             val parsed: Any? = JSON_CANONICAL_MAPPER.readValue(raw, Any::class.java)
             if (!hasExactTrinoJsonNumbers(parsed)) {
                 return null
             }
-            JSON_CANONICAL_MAPPER.writeValueAsString(parsed)
+            val rawBytes = raw.toByteArray(StandardCharsets.UTF_8)
+            val rawSlice = Slices.utf8Slice(raw)
+            // Require verbatim preservation under BOTH character serialization (Trino 484
+            // JsonItems.toText / WriterBasedJsonGenerator) AND UTF-8 byte serialization (Trino 483
+            // JsonTypeUtil.jsonParse / UTF8JsonGenerator), rejecting supplementary Unicode
+            // (raw or surrogate-escaped), unsorted keys, whitespace, and non-canonical escapes.
+            JSON_CANONICAL_MAPPER.writeValueAsString(parsed) == raw &&
+                JSON_CANONICAL_MAPPER.writeValueAsBytes(parsed).contentEquals(rawBytes) &&
+                JsonTypeUtil.jsonParse(rawSlice) == rawSlice
         }
         catch (_: Exception) {
             return null
         }
-        // DuckDB preserves JSON defaults verbatim and compares JSON by exact text, whereas Trino
-        // 483 re-serializes with sorted keys/compact spacing/canonical escapes and Trino 484
-        // normalizes whitespace, escapes, and exponent/non-decimal numbers. Refuse any JSON text
-        // that would change under Trino 483 or 484 literal evaluation.
-        if (canonical != raw) {
+        if (!preserved) {
             return null
         }
         return "JSON ${sqlStringLiteral(raw)}"

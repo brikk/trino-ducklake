@@ -287,6 +287,17 @@ class TestDucklakeCurrentDefaultTranslator {
             "{\"a\":\"a\\/b\"}",
             "{\"a\":\"\\u0061\"}",
             "{\"a\":\"\\u00e9\"}",
+            "{\"a\":\"\\u2028\"}",
+            "{\"a\":\"\\u2029\"}",
+            // Supplementary Unicode (Trino 483 UTF8JsonGenerator emits surrogate escapes; DuckDB/484 preserve raw)
+            "{\"a\":\"\uD83D\uDE00\"}",
+            "{\"\uD83D\uDE00\":1}",
+            "{\"a\":[{\"b\":\"ok\"},{\"c\":\"\uD83D\uDE80\"}]}",
+            "{\"outer\":{\"\uD83D\uDE00\":1}}",
+            // Exact surrogate escapes (Trino 484 WriterBasedJsonGenerator unescapes to raw; 483 keeps escapes)
+            "{\"a\":\"\\uD83D\\uDE00\"}",
+            "{\"\\uD83D\\uDE00\":1}",
+            "{\"outer\":{\"\\uD83D\\uDE00\":\"x\"}}",
         )
         for (raw in nonCanonicalInputs) {
             assertUnsupported(column("json", raw, "literal"), jsonType)
@@ -307,6 +318,8 @@ class TestDucklakeCurrentDefaultTranslator {
             "{\"a\":2,\"z\":1}",
             "{\"a\":{\"x\":1,\"y\":1.50},\"b\":[{\"k\":1,\"m\":\"é\"},{\"k\":2,\"m\":\"x\\ny\"}]}",
             "{\"a\":0.0,\"b\":1.0,\"c\":0.000001}",
+            "{\"a\":\"é\",\"b\":\"中\",\"é\":1,\"中\":2}",
+            "{\"a\":\"\u2028\",\"b\":\"\u2029\"}",
         )
         for (raw in canonicalControls) {
             val escaped = raw.replace("'", "''")

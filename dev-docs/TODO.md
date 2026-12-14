@@ -12,9 +12,9 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Security and maintenance safety
 
-- [ ] RV-02: procedures check only EXECUTE. Inject `ConnectorAccessControl` and check the
-  target table's write/admin permission before catalog or filesystem work
-  (`DucklakeProcedureSupport.resolveTable`); test a principal with EXECUTE but no INSERT.
+- [ ] RV-02 catalog-wide follow-up: table-scoped procedures now enforce table/column privileges,
+  row filters and masks before work. Apply the pending maintenance-admin decision to
+  `expire_snapshots`, `cleanup_old_files` and `remove_orphan_files`.
 
 ### Values, history and transactions
 

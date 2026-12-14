@@ -14,10 +14,12 @@
 package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.catalog.DucklakeCleanupLimits.MAX_PATH_LENGTH
 import dev.brikk.ducklake.catalog.DucklakeColumn
 import dev.brikk.ducklake.catalog.DucklakeException
 import dev.brikk.ducklake.catalog.DucklakeSchema
 import dev.brikk.ducklake.catalog.DucklakeTable
+import dev.brikk.ducklake.catalog.DucklakeTableFilePathRef
 import io.airlift.units.Duration
 import io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
@@ -42,6 +44,30 @@ import java.util.Optional
 internal object DucklakeProcedureSupport {
     const val DEFAULT_RETENTION: String = "7d"
     const val SYSTEM_SCHEMA: String = "system"
+
+    fun resolveCleanupReference(ref: DucklakeTableFilePathRef, root: String?): String? {
+        if (!ref.pathIsRelative) {
+            return resolveCleanupFilePath(ref.path, false, null)
+        }
+        val schema = resolveCleanupScope(ref.schemaPath, ref.schemaPathIsRelative, root)
+        val table = resolveCleanupScope(ref.tablePath, ref.tablePathIsRelative, schema)
+        return resolveCleanupFilePath(ref.path, true, table)
+    }
+
+    fun resolveCleanupScope(path: String?, relative: Boolean?, parent: String?): String? {
+        if (path.isNullOrBlank()) return parent
+        if (relative == null) return null
+        return resolveCleanupFilePath(path, relative, parent)
+    }
+
+    fun resolveCleanupFilePath(path: String, relative: Boolean, parent: String?): String? {
+        if (path.isEmpty()) return null
+        if (!relative) return path.takeIf { it.length <= MAX_PATH_LENGTH }
+        if (parent.isNullOrBlank()) return null
+        val separator = if (parent.endsWith('/')) "" else "/"
+        if (parent.length.toLong() + separator.length + path.length > MAX_PATH_LENGTH) return null
+        return "$parent$separator$path"
+    }
 
     private val REQUIRE_WRITABLE_SESSION: MethodHandle = MethodHandles.lookup().findStatic(
             DucklakeProcedureSupport::class.java,

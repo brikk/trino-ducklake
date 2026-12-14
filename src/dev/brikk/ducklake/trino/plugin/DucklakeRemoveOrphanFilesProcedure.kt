@@ -19,13 +19,15 @@ import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeCleanupLimits
 import dev.brikk.ducklake.catalog.DucklakeFileKind
 import dev.brikk.ducklake.catalog.DucklakeScheduledFileReference
-import dev.brikk.ducklake.catalog.DucklakeTableFilePathRef
 import dev.brikk.ducklake.trino.plugin.DucklakeFilePathIdentity.Key
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.DEFAULT_RETENTION
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.authorizedSystemProcedure
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.checkCatalogMaintenanceAuthorization
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.parseRetention
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.requireSchemaForTable
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveCleanupFilePath
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveCleanupReference
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveCleanupScope
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveSchema
 import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveTable
 import io.airlift.log.Logger
@@ -82,7 +84,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    all retained data/delete references ([DucklakeCatalog.listRetainedFileReferencePage]) plus
  *    all scheduled-deletion queue entries including young and undated rows
  *    ([DucklakeCatalog.listScheduledFileReferencePage]).
- *  - Checks registered sibling connectors' warehouse, current schema, and current table locations
+ *  - Checks registered sibling connectors' warehouse, retained ownership and scheduled file paths
  *    before enumeration and again afterward under a registration lock held through deletion.
  *    Sibling location checks have their own bounded page, item, and path-size budgets.
  *  - Aggregate traversal across retained data/delete references, scheduled references, and listed
@@ -148,6 +150,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             pathIdentity,
             fileSystemConfig,
             DucklakeCatalogStorageRootHandle.standaloneForTesting(
+                    catalog = catalog,
                     config = config,
                     fileSystemConfig = fileSystemConfig,
                     fileSystemFactory = fileSystemFactory,
@@ -273,12 +276,12 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
         when {
             !schemaName.isNullOrEmpty() && !tableName.isNullOrEmpty() -> {
                 val (schema, table) = resolveTable(catalog, schemaName, tableName, snapshotId)
-                val schemaPath = resolveScope(schema.path, schema.pathIsRelative, root)
-                resolveScope(table.path, table.pathIsRelative, schemaPath) to "table $schemaName.$tableName"
+                val schemaPath = resolveCleanupScope(schema.path, schema.pathIsRelative, root)
+                resolveCleanupScope(table.path, table.pathIsRelative, schemaPath) to "table $schemaName.$tableName"
             }
             !schemaName.isNullOrEmpty() -> {
                 val schema = resolveSchema(catalog, schemaName, snapshotId)
-                resolveScope(schema.path, schema.pathIsRelative, root) to "schema $schemaName"
+                resolveCleanupScope(schema.path, schema.pathIsRelative, root) to "schema $schemaName"
             }
             else -> root to "catalog"
         }
@@ -298,7 +301,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
                 val page = catalog.listRetainedFileReferencePage(kind, afterId, limit)
                 checkPageBounds(page.size, limit, remaining, "$kind reference")
                 for (reference in page) {
-                    val resolved = requireBoundedPath(resolveReference(reference.pathRef, root))
+                    val resolved = requireBoundedPath(resolveCleanupReference(reference.pathRef, root))
                     val key = pathIdentity.key(resolved)
                     budget.chargePath(resolved)
                     // One representative suffices: opaque namespaces cannot mix with any other.
@@ -331,7 +334,7 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             val page = catalog.listScheduledFileReferencePage(after, limit)
             checkPageBounds(page.size, limit, remaining, "scheduled reference")
             for (reference in page) {
-                val resolved = requireBoundedPath(resolveFileAbsolute(reference.path, reference.pathIsRelative, root))
+                val resolved = requireBoundedPath(resolveCleanupFilePath(reference.path, reference.pathIsRelative, root))
                 val key = pathIdentity.key(resolved)
                 budget.chargePath(resolved)
                 pathIdentity.validateNamespaces(listOf(rootKey, key))
@@ -719,38 +722,6 @@ class DucklakeRemoveOrphanFilesProcedure internal constructor(
             slash = path.indexOf('/', slash + 1)
         }
         return false
-    }
-
-    private fun resolveReference(ref: DucklakeTableFilePathRef, root: String?): String? {
-        if (!ref.pathIsRelative) {
-            return resolveFileAbsolute(ref.path, false, null)
-        }
-        val schema = resolveScope(ref.schemaPath, ref.schemaPathIsRelative, root)
-        val table = resolveScope(ref.tablePath, ref.tablePathIsRelative, schema)
-        return resolveFileAbsolute(ref.path, true, table)
-    }
-
-    private fun resolveScope(path: String?, relative: Boolean?, parent: String?): String? {
-        if (path.isNullOrBlank()) return parent
-        if (relative == null) return null
-        return resolveAbsolute(path, relative, parent)
-    }
-
-    private fun resolveFileAbsolute(path: String, relative: Boolean, parent: String?): String? {
-        if (path.isEmpty()) return null
-        return resolveAbsolute(path, relative, parent)
-    }
-
-    private fun resolveAbsolute(path: String, relative: Boolean, parent: String?): String? {
-        if (!relative) {
-            return path.takeIf { it.length <= DucklakeCleanupLimits.MAX_PATH_LENGTH }
-        }
-        if (parent.isNullOrBlank()) return null
-        val separatorLength = if (parent.endsWith('/')) 0 else 1
-        if (parent.length.toLong() + separatorLength + path.length > DucklakeCleanupLimits.MAX_PATH_LENGTH) {
-            return null
-        }
-        return if (parent.endsWith('/')) "$parent$path" else "$parent/$path"
     }
 
     private fun cleanupKey(path: String?): Key = pathIdentity.key(requireBoundedPath(path))

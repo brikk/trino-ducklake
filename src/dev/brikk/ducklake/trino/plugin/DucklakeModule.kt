@@ -52,6 +52,7 @@ class DucklakeModule(
     @Provides
     @Singleton
     fun provideStorageRootHandle(
+            catalog: DucklakeCatalog,
             config: DucklakeConfig,
             fileSystemConfig: FileSystemConfig,
             fileSystemFactory: DucklakeFileSystemFactory,
@@ -60,6 +61,7 @@ class DucklakeModule(
                 registry = storageRootRegistry,
                 nodeId = nodeId,
                 catalogName = catalogName,
+                catalog = catalog,
                 config = config,
                 catalogConfig = catalogConfig,
                 fileSystemConfig = fileSystemConfig,

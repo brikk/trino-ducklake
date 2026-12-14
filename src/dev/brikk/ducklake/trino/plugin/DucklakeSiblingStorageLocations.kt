@@ -13,7 +13,13 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeCleanupLimits.MAX_PATH_LENGTH
+import dev.brikk.ducklake.catalog.DucklakeFileKind
+import dev.brikk.ducklake.catalog.DucklakeScheduledFileReference
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveCleanupFilePath
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveCleanupReference
+import dev.brikk.ducklake.trino.plugin.DucklakeProcedureSupport.resolveCleanupScope
 import dev.brikk.ducklake.trino.plugin.DucklakeStorageRootRegistry.Companion.failIsolation
 import java.sql.Connection
 import java.sql.DriverManager
@@ -21,11 +27,14 @@ import java.sql.ResultSet
 import java.util.Properties
 
 /**
- * Reads only the format 1.0 fields needed to identify a sibling's current storage directories.
- * Catalog 0.20.0's public planning pages require format 1.1. Use the same direct JDBC database
- * and credentials as the sibling, with one consistent snapshot for the root and all location pages.
+ * Reads retained data/delete files and the deletion queue through the sibling's pinned catalog
+ * session. Catalog 0.20.0 has no public format 1.0 pages for storage scope history, so page that
+ * history through direct JDBC against the same warehouse and head snapshot.
  */
-internal class DucklakeSiblingStorageLocations(config: DucklakeConfig) {
+internal class DucklakeSiblingStorageLocations(
+        private val catalog: DucklakeCatalog,
+        config: DucklakeConfig,
+) {
     private val url = config.getCatalogDatabaseUrl()
     private val user = config.getCatalogDatabaseUser()
     private val password = config.getCatalogDatabasePassword()
@@ -33,6 +42,7 @@ internal class DucklakeSiblingStorageLocations(config: DucklakeConfig) {
     private val format = config.getCatalogFormatVersion()
 
     fun visitRoots(budget: Budget, visit: (String) -> Unit) {
+        budget.checkActive()
         configuredRoot?.takeIf { it.isNotBlank() }?.let(visit)
         val jdbcUrl = checkNotNull(url) { "Missing sibling catalog JDBC URL" }
         val usesJdbcIsolation = jdbcUrl.startsWith("jdbc:postgresql:") || jdbcUrl.startsWith("jdbc:mysql:")
@@ -54,18 +64,68 @@ internal class DucklakeSiblingStorageLocations(config: DucklakeConfig) {
             check(readGlobalMetadata(connection, "version") == format) {
                 "Sibling catalog metadata format does not match the mounted format"
             }
-            val root = readGlobalMetadata(connection, "data_path") ?: configuredRoot
-            visit(checkNotNull(root) { "No discoverable sibling data_path" })
+            val root = checkNotNull(readGlobalMetadata(connection, "data_path") ?: configuredRoot) {
+                "No discoverable sibling data_path"
+            }
+            visit(root)
             val snapshot = readHead(connection)
+            budget.checkActive()
+            catalog.queryReadSession(null) {
+                check(catalog.currentSnapshotId == snapshot && (catalog.getCleanupDataPath() ?: configuredRoot) == root) {
+                    "Sibling catalog changed while reading storage ownership"
+                }
+                visitRetainedFiles(root, budget, visit)
+                visitScheduledFiles(root, budget, visit)
+            }
             visitPages(connection, SCHEMA_PAGE, snapshot, budget) { row ->
-                visit(resolveScope(root, row, 2))
+                visit(resolveScope(root, row, 3))
             }
             visitPages(connection, TABLE_PAGE, snapshot, budget) { row ->
-                check(row.getObject(4) != null) { "Current sibling table has no current schema" }
-                val schemaRoot = resolveScope(root, row, 5)
-                visit(resolveScope(schemaRoot, row, 2))
+                check(row.getObject(5) != null) { "Sibling table version has no discoverable schema" }
+                val schemaRoot = resolveScope(root, row, 6)
+                visit(resolveScope(schemaRoot, row, 3))
             }
             connection.rollback()
+        }
+    }
+
+    private fun visitRetainedFiles(root: String, budget: Budget, visit: (String) -> Unit) {
+        for (kind in DucklakeFileKind.entries) {
+            var afterId: Long? = null
+            while (true) {
+                val limit = budget.nextPageLimit()
+                val page = catalog.listRetainedFileReferencePage(kind, afterId, limit)
+                check(page.size <= limit) { "Oversized sibling retained-file reference page" }
+                for (file in page) {
+                    budget.consumeItem()
+                    check(file.fileId > (afterId ?: -1)) { "Sibling retained-file cursor did not advance" }
+                    visit(checkNotNull(resolveCleanupReference(file.pathRef, root)) {
+                        "Cannot resolve sibling retained-file path"
+                    })
+                    afterId = file.fileId
+                }
+                if (page.size < limit) break
+            }
+        }
+    }
+
+    private fun visitScheduledFiles(root: String, budget: Budget, visit: (String) -> Unit) {
+        var after: DucklakeScheduledFileReference? = null
+        while (true) {
+            val limit = budget.nextPageLimit()
+            val page = catalog.listScheduledFileReferencePage(after, limit)
+            check(page.size <= limit) { "Oversized sibling scheduled-file reference page" }
+            for (file in page) {
+                budget.consumeItem()
+                check(file.dataFileId >= (after?.dataFileId ?: 0) && file != after) {
+                    "Sibling scheduled-file cursor did not advance"
+                }
+                visit(checkNotNull(resolveCleanupFilePath(file.path, file.pathIsRelative, root)) {
+                    "Cannot resolve sibling scheduled-file path"
+                })
+                after = file
+            }
+            if (page.size < limit) return
         }
     }
 
@@ -100,41 +160,57 @@ internal class DucklakeSiblingStorageLocations(config: DucklakeConfig) {
     ) {
         connection.prepareStatement(sql).use { statement ->
             statement.setLong(1, snapshot)
-            var afterId = -1L
+            var cursor = ScopeVersion(-1, -1)
+            var previousLocation: ScopeLocation? = null
             while (true) {
                 val limit = budget.nextPageLimit()
-                statement.setLong(2, afterId)
-                // Inspect one extra key so duplicate current IDs cannot hide across page boundaries.
-                statement.setInt(3, limit + 1)
+                statement.setLong(2, cursor.id)
+                statement.setLong(3, cursor.id)
+                statement.setLong(4, cursor.beginSnapshot)
+                // Inspect one extra key so duplicate versions cannot hide across page boundaries.
+                statement.setInt(5, limit + 1)
                 statement.executeQuery().use { rows ->
                     repeat(limit) {
                         if (!rows.next()) return
-                        val id = rows.getLong(1)
-                        check(id > afterId) { "Sibling storage location cursor did not advance" }
                         budget.consumeItem()
+                        val version = ScopeVersion(rows.getLong(1), rows.getLong(2))
+                        check(version > cursor) { "Sibling storage location cursor did not advance" }
+                        val relative = rows.getBoolean(4).takeUnless { rows.wasNull() }
+                        val schemaId = rows.getLong(5).takeUnless { rows.wasNull() }
+                        val location = ScopeLocation(rows.getString(3), relative, schemaId)
+                        // Relative file references use the last owner row in catalog 0.20.0.
+                        // Refuse ambiguous history instead of assuming older files used that row.
+                        check(version.id != cursor.id || location == previousLocation) {
+                            "Sibling storage location changed across retained owner versions"
+                        }
                         visitRow(rows)
-                        afterId = id
+                        cursor = version
+                        previousLocation = location
                     }
                     if (!rows.next()) return
-                    check(rows.getLong(1) > afterId) { "Duplicate current sibling storage location ID" }
+                    check(ScopeVersion(rows.getLong(1), rows.getLong(2)) > cursor) {
+                        "Duplicate sibling storage location version"
+                    }
                 }
             }
         }
     }
 
     private fun resolveScope(parent: String, row: ResultSet, pathColumn: Int): String {
-        val path = row.getString(pathColumn) ?: return parent
-        check(path.length <= MAX_PATH_LENGTH) { "Sibling scope path exceeds the path-length limit" }
-        if (path.isBlank()) return parent
+        val path = row.getString(pathColumn)
         val relative = row.getBoolean(pathColumn + 1)
-        check(!row.wasNull()) { "Sibling scope path has no relative flag" }
-        if (!relative) return path
-        val separator = if (parent.endsWith('/')) "" else "/"
-        check(parent.length + separator.length + path.length <= MAX_PATH_LENGTH) {
-            "Resolved sibling scope path exceeds the path-length limit"
+        val relativeFlag = if (row.wasNull()) null else relative
+        return checkNotNull(resolveCleanupScope(path, relativeFlag, parent)) {
+            "Cannot resolve bounded sibling scope path"
         }
-        return "$parent$separator$path"
     }
+
+    private data class ScopeVersion(val id: Long, val beginSnapshot: Long) : Comparable<ScopeVersion> {
+        override fun compareTo(other: ScopeVersion): Int =
+            if (id == other.id) beginSnapshot.compareTo(other.beginSnapshot) else id.compareTo(other.id)
+    }
+
+    private data class ScopeLocation(val path: String?, val relative: Boolean?, val schemaId: Long?)
 
     internal class Budget(
             private val batchSize: Int,
@@ -143,6 +219,8 @@ internal class DucklakeSiblingStorageLocations(config: DucklakeConfig) {
             private val checkNotCancelled: () -> Unit,
     ) {
         private var remainingPages = MAX_LOCATION_PAGES
+
+        fun checkActive() = checkNotCancelled()
 
         fun nextPageLimit(): Int {
             checkNotCancelled()
@@ -168,22 +246,24 @@ internal class DucklakeSiblingStorageLocations(config: DucklakeConfig) {
         const val PATH_PROBE_LENGTH = MAX_PATH_LENGTH + 1
         const val SCHEMA_PAGE = """
             WITH head(id) AS (SELECT CAST(? AS DECIMAL(19, 0)))
-            SELECT s.schema_id, substr(s.path, 1, $PATH_PROBE_LENGTH), s.path_is_relative
+            SELECT s.schema_id, s.begin_snapshot, substr(s.path, 1, $PATH_PROBE_LENGTH), s.path_is_relative, NULL
             FROM ducklake_schema s CROSS JOIN head
-            WHERE s.begin_snapshot <= head.id AND (s.end_snapshot IS NULL OR s.end_snapshot > head.id)
-              AND s.schema_id > ?
-            ORDER BY s.schema_id LIMIT ?
+            WHERE s.begin_snapshot <= head.id
+              AND (s.schema_id > ? OR (s.schema_id = ? AND s.begin_snapshot > ?))
+            ORDER BY s.schema_id, s.begin_snapshot LIMIT ?
         """
         const val TABLE_PAGE = """
             WITH head(id) AS (SELECT CAST(? AS DECIMAL(19, 0)))
-            SELECT t.table_id, substr(t.path, 1, $PATH_PROBE_LENGTH), t.path_is_relative,
+            SELECT t.table_id, t.begin_snapshot, substr(t.path, 1, $PATH_PROBE_LENGTH), t.path_is_relative,
                    s.schema_id, substr(s.path, 1, $PATH_PROBE_LENGTH), s.path_is_relative
             FROM ducklake_table t CROSS JOIN head
-            LEFT JOIN ducklake_schema s ON s.schema_id = t.schema_id AND s.begin_snapshot <= head.id
-              AND (s.end_snapshot IS NULL OR s.end_snapshot > head.id)
-            WHERE t.begin_snapshot <= head.id AND (t.end_snapshot IS NULL OR t.end_snapshot > head.id)
-              AND t.table_id > ?
-            ORDER BY t.table_id LIMIT ?
+            LEFT JOIN ducklake_schema s ON s.schema_id = t.schema_id AND s.begin_snapshot = (
+                SELECT max(sv.begin_snapshot) FROM ducklake_schema sv
+                WHERE sv.schema_id = t.schema_id AND sv.begin_snapshot <= head.id
+            )
+            WHERE t.begin_snapshot <= head.id
+              AND (t.table_id > ? OR (t.table_id = ? AND t.begin_snapshot > ?))
+            ORDER BY t.table_id, t.begin_snapshot LIMIT ?
         """
     }
 }

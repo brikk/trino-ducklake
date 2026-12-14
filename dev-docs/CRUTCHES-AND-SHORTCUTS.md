@@ -44,8 +44,9 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   maintenance admin (`ducklake.maintenance.admin-users` / `admin-groups`) and explicit
   `ducklake.remove-orphan-files.storage-root-ownership=dedicated`. Before scanning or deleting,
   `DucklakeStorageRootRegistry` canonicalizes local/file/bare/symlink/S3/GCS/Azure roots
-  and refuses overlap with each sibling connector instance's warehouse and current schema/table
-  locations. It refuses unverifiable locations or a scan root outside the dedicated root. The
+  and refuses overlap with each sibling connector instance's warehouse, schema/table history,
+  retained data/delete files, and scheduled-deletion paths. It refuses unverifiable locations
+  or a scan root outside the dedicated root. The
   final check serializes registration with deletion; an unpublished connector remains tracked
   until shutdown. The procedure refuses all HDFS roots: endpoint and path comparisons cannot
   establish namespace and inode identity across aliases and reserved paths. Supporting HDFS
@@ -62,11 +63,13 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
   `DucklakeConfig.kt`.
 
 The pinned catalog library exposes bounded schema/table location pages only for its opt-in
-format 1.1 reader. `DucklakeSiblingStorageLocations.kt` reads format 1.0 location fields in one
-consistent JDBC transaction, using SQL-limited pages, a page count limit, and the cleanup
-item and path-size budgets shared across both isolation checks. It fails closed for metadata
-routes where a direct JDBC connection cannot be verified. Replace this SQL when the shared
-catalog publishes bounded location reads for format 1.0.
+format 1.1 reader. `DucklakeSiblingStorageLocations.kt` pages format 1.0 owner history in a
+consistent JDBC transaction and checks that its warehouse and head match the catalog read
+session used for retained data/delete references and scheduled-deletion paths. It refuses
+changed owner locations across history because the library resolves relative references using
+the latest owner row. SQL pages and reference pages share page, item, and path-size budgets
+across both isolation checks. Replace the SQL when the shared catalog publishes bounded
+owner history and version-specific path resolution for format 1.0.
 
 ## Unbounded maintenance catalog reads
 

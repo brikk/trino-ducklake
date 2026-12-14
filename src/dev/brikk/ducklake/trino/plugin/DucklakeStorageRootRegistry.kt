@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeCleanupLimits
 import dev.brikk.ducklake.trino.plugin.DucklakeSiblingStorageLocations.Budget
 import io.trino.filesystem.Location
@@ -430,6 +431,7 @@ class DucklakeCatalogStorageRootHandle internal constructor(
         private val registry: DucklakeStorageRootRegistry,
         private val nodeId: String,
         private val catalogName: String,
+        catalog: DucklakeCatalog,
         config: DucklakeConfig,
         private val catalogConfig: Map<String, String>,
         private val fileSystemConfig: FileSystemConfig,
@@ -442,7 +444,7 @@ class DucklakeCatalogStorageRootHandle internal constructor(
             nodeId = nodeId,
             catalogName = catalogName,
             registrationId = registrationId,
-            visitRoots = DucklakeSiblingStorageLocations(config)::visitRoots,
+            visitRoots = DucklakeSiblingStorageLocations(catalog, config)::visitRoots,
             contextSupplier = { resolveContext(ConnectorIdentity.ofUser("ducklake-storage-root-check")) })
 
     fun register() = registry.register(entry)
@@ -491,6 +493,7 @@ class DucklakeCatalogStorageRootHandle internal constructor(
 
     companion object {
         internal fun standaloneForTesting(
+                catalog: DucklakeCatalog,
                 config: DucklakeConfig,
                 fileSystemConfig: FileSystemConfig,
                 fileSystemFactory: DucklakeFileSystemFactory,
@@ -504,6 +507,7 @@ class DucklakeCatalogStorageRootHandle internal constructor(
                     registry = registry,
                     nodeId = nodeId,
                     catalogName = catalogName,
+                    catalog = catalog,
                     config = config,
                     catalogConfig = catalogConfig,
                     fileSystemConfig = fileSystemConfig,

@@ -355,14 +355,19 @@ class TestDucklakeCatalogMaintenanceAccessControl : AbstractTestQueryFramework()
     }
 
     @Test
-    fun siblingCustomTableLocationUnderDedicatedRootRefusesSweep() {
+    fun siblingCustomTableUnderDedicatedRootRefusesSweepEvenAfterDrop() {
+        val sweepCatalog = "retained_location_sweep"
+        val sweepDir = Files.createDirectories(rootDir.resolve(sweepCatalog))
+        mountCatalog(distributedQueryRunner, sweepCatalog, sweepDir, "$sweepDir/", mapOf(
+                "ducklake.maintenance.admin-users" to "maint_admin",
+                "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated"))
         val siblingCatalog = "custom_location_sibling"
         val siblingDir = Files.createDirectories(rootDir.resolve(siblingCatalog))
-        mountCatalog(distributedQueryRunner, siblingCatalog, siblingDir, "$siblingDir/", emptyMap())
-        val maintIso = sessionFor("maint_admin", ISOLATED_CATALOG)
+        val siblingFixture = mountCatalog(distributedQueryRunner, siblingCatalog, siblingDir, "$siblingDir/", emptyMap())
+        val sweeper = sessionFor("maint_admin", sweepCatalog)
         val sibling = sessionFor("maint_admin", siblingCatalog)
         val table = "sibling_custom_location"
-        val tableDir = Files.createDirectories(isolatedCatalog.dataDir.resolve(table))
+        val tableDir = Files.createDirectories(sweepDir.resolve(table))
         val tableName = "$siblingCatalog.$SCHEMA.$table"
         computeActual(sibling, "CREATE TABLE $tableName (id INTEGER) WITH (location = 'file://$tableDir/')")
         try {
@@ -373,14 +378,20 @@ class TestDucklakeCatalogMaintenanceAccessControl : AbstractTestQueryFramework()
             Files.setLastModifiedTime(liveFile, FileTime.from(Instant.now().minus(10, ChronoUnit.DAYS)))
             for (dryRun in listOf(true, false)) {
                 assertTrinoExceptionThrownBy {
-                    computeActual(maintIso,
-                            "CALL $ISOLATED_CATALOG.system.remove_orphan_files(dry_run => $dryRun)")
+                    computeActual(sweeper, "CALL $sweepCatalog.system.remove_orphan_files(dry_run => $dryRun)")
                 }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("overlaps DuckLake catalog '$siblingCatalog'")
             }
+            val preDrop = queryLong(siblingFixture, "SELECT max(snapshot_id) FROM ducklake_snapshot")
+            computeActual(sibling, "DROP TABLE $tableName")
+            val historicalRead = "SELECT id FROM $tableName FOR VERSION AS OF $preDrop"
+            assertThat(computeScalar(sibling, historicalRead)).isEqualTo(42)
+            val unrelatedOrphan = plantAgedOrphan(sweepDir, "ducklake-unrelated-orphan.parquet")
+            assertTrinoExceptionThrownBy {
+                computeActual(sweeper, "CALL $sweepCatalog.system.remove_orphan_files(dry_run => false)")
+            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("overlaps DuckLake catalog '$siblingCatalog'")
             assertThat(liveFile).exists()
-            assertThat(computeScalar(sibling, "SELECT id FROM $tableName")).isEqualTo(42)
-            // Restore the timestamp so shared fixture sweeps cannot act on this test's file.
-            Files.setLastModifiedTime(liveFile, FileTime.from(Instant.now()))
+            assertThat(unrelatedOrphan).exists()
+            assertThat(computeScalar(sibling, historicalRead)).isEqualTo(42)
         }
         finally {
             tryDropTable(siblingCatalog, table)

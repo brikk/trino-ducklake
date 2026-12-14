@@ -14,6 +14,7 @@
 package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeCatalog
+import dev.brikk.ducklake.catalog.DucklakeWriteFragment
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.catalog.TableColumnSpec
 import dev.brikk.ducklake.catalog.TableLocationSpec
@@ -26,6 +27,8 @@ import io.trino.filesystem.manager.FileSystemConfig
 import io.trino.plugin.base.security.AllowAllAccessControl
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.PERMISSION_DENIED
+import io.trino.spi.StandardErrorCode.USER_CANCELED
+import io.trino.spi.TrinoException
 import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSecurityContext
 import io.trino.spi.connector.ConnectorSession
@@ -42,6 +45,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
+import java.sql.DriverManager
 import java.time.Instant
 import java.util.Optional
 import java.util.UUID
@@ -49,6 +53,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Supplier
 
@@ -433,7 +438,8 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
         }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("HDFS storage roots are unsupported", "scan root")
 
         val sibling = DucklakeCatalogStorageRootHandle(
-                registry, "node-1", "configured_sibling", DucklakeConfig().setDataPath(root),
+                registry, "node-1", "configured_sibling", failOnAnyCatalogCall(AtomicInteger()),
+                DucklakeConfig().setDataPath(root),
                 emptyMap(), fsConfig, failOnAnyFsCall(fsCalls))
         sibling.register()
         try {
@@ -496,6 +502,7 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 registry = registry,
                 nodeId = "node-1",
                 catalogName = "self_cat",
+                catalog = catalog,
                 config = config,
                 catalogConfig = mapOf("fs.hadoop.enabled" to "true"),
                 fileSystemConfig = fsConfig,
@@ -513,27 +520,53 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
     }
 
     @Test
-    fun siblingLocationPagesShareItemBudgetAndOnlyVisitCurrentScopes() {
+    fun siblingPagesVisitRetainedFilesDroppedOwnersAndScheduledPathsWithinBudget() {
         val warehouse = Files.createDirectories(tempDir.resolve("sibling"))
         val config = DucklakeTestCatalogEnvironment.createLocalCatalog(tempDir.resolve("sibling.db"), warehouse)
         val columns = listOf(TableColumnSpec.leaf("id", "int32", true))
+        val absoluteFile = tempDir.resolve("external/ducklake-history.parquet").toString()
+        val relativeFile = "ducklake-history-relative.parquet"
         JdbcDucklakeCatalog(config.toCatalogConfig()).use { sibling ->
             sibling.createSchema("s")
             sibling.createTable("s", "dropped", columns, null, TableLocationSpec("dropped/", true))
+            val tableId = checkNotNull(sibling.getTable("s", "dropped", sibling.currentSnapshotId)).tableId
+            sibling.commitInsert(tableId, listOf(
+                    DucklakeWriteFragment(absoluteFile, false, "parquet", 10L, 0L, 1L, emptyList(), emptyMap(), null, null),
+                    DucklakeWriteFragment(relativeFile, true, "parquet", 10L, 0L, 1L, emptyList(), emptyMap(), null, null)))
             sibling.dropTable("s", "dropped")
             sibling.createTable("s", "first_active", columns, null, TableLocationSpec("first/", true))
             sibling.createTable("s", "second_active", columns, null, TableLocationSpec("second/", true))
 
-            val locations = DucklakeSiblingStorageLocations(config)
+            DriverManager.getConnection(config.getCatalogDatabaseUrl()).use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.executeUpdate(
+                            "INSERT INTO ducklake_files_scheduled_for_deletion " +
+                                    "(data_file_id, path, path_is_relative, schedule_start) " +
+                                    "VALUES (10000, 'scheduled/ducklake-queued.parquet', true, NULL)")
+                }
+            }
+            val locations = DucklakeSiblingStorageLocations(sibling, config)
             val paths = mutableListOf<String>()
-            val budget = DucklakeSiblingStorageLocations.Budget(1, 10, 10_000) {}
+            val budget = DucklakeSiblingStorageLocations.Budget(1, 20, 10_000) {}
             locations.visitRoots(budget) { paths.add(it) }
-            assertThat(paths).contains("$warehouse/", "$warehouse/s/", "$warehouse/s/first/", "$warehouse/s/second/")
-                    .doesNotContain("$warehouse/s/dropped/")
+            assertThat(paths).contains(
+                    "$warehouse/", "$warehouse/s/", "$warehouse/s/first/", "$warehouse/s/second/",
+                    "$warehouse/s/dropped/", absoluteFile, "$warehouse/s/dropped/$relativeFile",
+                    "$warehouse/scheduled/ducklake-queued.parquet")
 
             assertTrinoExceptionThrownBy {
                 locations.visitRoots(DucklakeSiblingStorageLocations.Budget(1, 2, 10_000) {}) {}
             }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("sibling storage location item budget exhausted")
+
+            val cancelled = AtomicBoolean()
+            val cancelBetweenPages = DucklakeSiblingStorageLocations.Budget(1, 20, 10_000) {
+                if (cancelled.get()) throw TrinoException(USER_CANCELED, "cancelled during sibling reference paging")
+            }
+            assertTrinoExceptionThrownBy {
+                locations.visitRoots(cancelBetweenPages) { path ->
+                    if (path == absoluteFile) cancelled.set(true)
+                }
+            }.hasErrorCode(USER_CANCELED)
         }
     }
 
@@ -668,7 +701,8 @@ class TestDucklakeCatalogMaintenancePolicyUnit {
                 .setMaintenanceAdminUsers("maint_user")
                 .setRemoveOrphanFilesStorageRootOwnership("dedicated")
         val fsConfig = FileSystemConfig().setHadoopEnabled(true)
-        val handle = DucklakeCatalogStorageRootHandle(registry, "node-1", "self_cat", config, emptyMap(), fsConfig, fsFactory)
+        val handle = DucklakeCatalogStorageRootHandle(
+                registry, "node-1", "self_cat", catalog, config, emptyMap(), fsConfig, fsFactory)
         return DucklakeRemoveOrphanFilesProcedure(catalog, fsFactory, config, DucklakeFilePathIdentity(fsConfig), fsConfig, handle)
     }
 

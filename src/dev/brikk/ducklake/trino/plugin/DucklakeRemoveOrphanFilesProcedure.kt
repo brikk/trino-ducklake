@@ -105,8 +105,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    checks [TrinoFileSystem.directoryExists], and streams lazily via [Files.newDirectoryStream]
  *    while charging every entry and path (including directories and vanished entries) before stat,
  *    rejecting literal backslashes and any symbolic links under the root (even pointing within
- *    root). The native sweep also refuses nested mounts and checks that the covering mounts
- *    remain stable before deletion. Unknown local wrappers fail closed without invoking eager `LocalFileIterator`.
+ *    root). The native sweep refuses mounted filesystem subtrees and mounts at or below the
+ *    sweep root, and rechecks mount information before deletion. Unknown local wrappers fail
+ *    closed without invoking eager `LocalFileIterator`.
  *  - Before live deletion, rechecks a fresh catalog head snapshot and aborts with
  *    [TRANSACTION_CONFLICT] if the head advanced during enumeration (closing the window where an
  *    already-aged file was committed via `add_files` while listing). This is not a cross-engine

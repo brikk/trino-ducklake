@@ -182,6 +182,80 @@ class TestDucklakeCatalogMaintenanceImports {
         val mountPoint = Files.createDirectories(warehouse.resolve("ducklake-alias.lance/data with space\tand\nnewline"))
         val candidate = agedParquet(mountPoint.resolve("part-0.lance"))
         val orphan = agedParquet(warehouse.resolve("ducklake-unrelated.parquet"))
+        withRetainedLanceDirectory { data, retained ->
+            val covering = noBindMounts()
+            val nested = mountRecord(3, 1, data, mountPoint)
+            val reads = AtomicInteger()
+            val mountTables = listOf(
+                    DucklakeLocalMountTable { StringReader(covering + nested) },
+                    DucklakeLocalMountTable {
+                        StringReader(if (reads.getAndIncrement() == 0) covering else covering + nested)
+                    })
+            for (mountTable in mountTables) {
+                assertTrinoExceptionThrownBy { sweepWarehouse(mountTable) }
+                        .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("mounted filesystem subtree", mountPoint.toString())
+                assertThat(candidate).exists()
+                assertThat(orphan).exists()
+                assertThat(retained).exists()
+            }
+            assertThat(reads.get()).isEqualTo(2)
+
+            val nestedFilesystem = mountRecord(3, 1, Path.of("/"), mountPoint)
+            assertTrinoExceptionThrownBy {
+                sweepWarehouse(DucklakeLocalMountTable { StringReader(covering + nestedFilesystem) })
+            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("nested mount", mountPoint.toString())
+            assertThat(candidate).exists()
+            assertThat(orphan).exists()
+
+            sweepWarehouse(DucklakeLocalMountTable { StringReader(covering) })
+            assertThat(candidate).doesNotExist()
+            assertThat(orphan).doesNotExist()
+            assertThat(retained).exists()
+        }
+    }
+
+    @Test
+    fun nativeSweepRefusesRootAndReverseSubtreeMounts() {
+        val alias = Files.createDirectories(tempDir.resolve("warehouse/ducklake-alias.lance")).toRealPath()
+        val member = agedParquet(alias.resolve("part-0.lance"))
+        val orphan = agedParquet(alias.resolve("ducklake-unrelated.parquet"))
+        val sweepRoot = "local:///warehouse/ducklake-alias.lance/"
+        withRetainedLanceDirectory { data, retained ->
+            val covering = noBindMounts()
+            // The first alias would expose the sibling's dataset at the scan root. The second
+            // exposes the scan tree at a retained directory elsewhere in the namespace.
+            val aliases = listOf(
+                    data to alias,
+                    data to alias.parent,
+                    alias to data,
+                    Path.of("/elsewhere/on/same/device/lance/data") to tempDir.resolve("unrelated-destination"))
+            for ((sourceRoot, destination) in aliases) {
+                val record = mountRecord(3, 1, sourceRoot, destination)
+                assertTrinoExceptionThrownBy {
+                    sweepWarehouse(DucklakeLocalMountTable { StringReader(covering + record) }, sweepRoot)
+                }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining(
+                        "mounted filesystem subtree", sourceRoot.toString(), destination.toString())
+                assertThat(member).exists()
+                assertThat(orphan).exists()
+                assertThat(retained).exists()
+            }
+
+            val exactRootMount = mountRecord(3, 1, Path.of("/"), alias)
+            assertTrinoExceptionThrownBy {
+                sweepWarehouse(DucklakeLocalMountTable { StringReader(covering + exactRootMount) }, sweepRoot)
+            }.hasErrorCode(NOT_SUPPORTED).hasMessageContaining("mount at native local sweep root", alias.toString())
+            assertThat(member).exists()
+            assertThat(orphan).exists()
+            assertThat(retained).exists()
+
+            sweepWarehouse(DucklakeLocalMountTable { StringReader(covering) }, sweepRoot)
+            assertThat(member).doesNotExist()
+            assertThat(orphan).doesNotExist()
+            assertThat(retained).exists()
+        }
+    }
+
+    private fun withRetainedLanceDirectory(action: (Path, Path) -> Unit) {
         val siblingConfig = catalogConfig("sibling")
         JdbcDucklakeCatalog(siblingConfig.toCatalogConfig()).use { sibling ->
             val dataset = Files.createDirectories(tempDir.resolve("sibling/ducklake-retained.lance"))
@@ -193,31 +267,7 @@ class TestDucklakeCatalogMaintenanceImports {
             val handle = handle("sibling_cat", sibling, siblingConfig)
             handle.register()
             try {
-                val hostMount = mountRecord(1, 0, Path.of("/"), Path.of("/"))
-                val warehouseMount = mountRecord(2, 1, warehouse, warehouse)
-                val namespaceMount = "4 1 0:5 net:[123] /run/netns/unrelated rw - nsfs nsfs rw\n"
-                val covering = hostMount + warehouseMount + namespaceMount
-                val nested = mountRecord(3, 2, data, mountPoint)
-                val reads = AtomicInteger()
-                val mountTables = listOf(
-                        DucklakeLocalMountTable { StringReader(covering + nested) },
-                        DucklakeLocalMountTable {
-                            StringReader(if (reads.getAndIncrement() == 0) covering else covering + nested)
-                        })
-                for (mountTable in mountTables) {
-                    assertTrinoExceptionThrownBy { sweepWarehouse(mountTable) }
-                            .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("nested mount", mountPoint.toString())
-                    assertThat(candidate).exists()
-                    assertThat(orphan).exists()
-                    assertThat(retained).exists()
-                }
-                assertThat(reads.get()).isEqualTo(2)
-
-                // The exact sweep-root mount is allowed once there is no mount below it.
-                sweepWarehouse(DucklakeLocalMountTable { StringReader(covering) })
-                assertThat(candidate).doesNotExist()
-                assertThat(orphan).doesNotExist()
-                assertThat(retained).exists()
+                action(data, retained)
             }
             finally {
                 handle.unregister()
@@ -232,7 +282,8 @@ class TestDucklakeCatalogMaintenanceImports {
         val mountTables = listOf(
                 DucklakeLocalMountTable { throw IOException("mountinfo unavailable") },
                 DucklakeLocalMountTable { StringReader("incomplete mount table") },
-                DucklakeLocalMountTable { StringReader("1 0 0:1 / /invalid\\057escape rw - ext4 /dev/source rw\n") })
+                DucklakeLocalMountTable { StringReader("1 0 0:1 / /invalid\\057escape rw - ext4 /dev/source rw\n") },
+                DucklakeLocalMountTable { StringReader("1 0 0:1 /invalid\\057source / rw - ext4 /dev/source rw\n") })
         for (mountTable in mountTables) {
             assertTrinoExceptionThrownBy { sweepWarehouse(mountTable) }
                     .hasErrorCode(NOT_SUPPORTED).hasMessageContaining("cannot verify mount table")
@@ -243,11 +294,14 @@ class TestDucklakeCatalogMaintenanceImports {
     private fun mountRecord(id: Int, parent: Int, sourceRoot: Path, destination: Path): String =
         "$id $parent 0:1 ${escapeMountPath(sourceRoot)} ${escapeMountPath(destination)} rw shared:1 - ext4 /dev/source rw\n"
 
+    private fun noBindMounts(): String =
+        mountRecord(1, 0, Path.of("/"), Path.of("/")) +
+                "4 1 0:5 net:[123] /run/netns/unrelated rw - nsfs nsfs rw\n"
+
     private fun escapeMountPath(path: Path): String =
         path.toString().replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011").replace("\n", "\\012")
 
-    private fun sweepWarehouse(mountTable: DucklakeLocalMountTable) {
-        val root = "local:///warehouse/"
+    private fun sweepWarehouse(mountTable: DucklakeLocalMountTable, root: String = "local:///warehouse/") {
         sweepProcedure("self_cat", stubOrphanSweepCatalog(root), sweepConfig().setDataPath(root),
                 options = DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(localMountTable = mountTable))
                 .removeOrphanFiles(session, accessControl, null, null, "7d", false)

@@ -19,7 +19,7 @@ import java.io.Reader
 import java.nio.file.Files
 import java.nio.file.Path
 
-/** Mount destinations are namespace-local. A nested bind mount can hide a retained directory's parent inode. */
+/** A mounted subtree can hide retained ancestor inodes in either direction of the alias. */
 internal class DucklakeLocalMountTable(
         private val openMountInfo: () -> Reader = { Files.newBufferedReader(Path.of("/proc/self/mountinfo")) },
 ) {
@@ -34,13 +34,24 @@ internal class DucklakeLocalMountTable(
             val covering = mutableSetOf<String>()
             for (record in text.dropLast(1).splitToSequence('\n')) {
                 checkNotCancelled()
-                val destination = parseDestination(record)
-                if (sweepRoot.startsWith(destination)) {
-                    // This includes a verified mount at the sweep root itself.
-                    covering.add(record)
+                val mount = parseMount(record)
+                val sourceRoot = mount.sourceRoot
+                val destination = mount.destination
+                // The source root is relative to its filesystem, not to the visible namespace.
+                // Disjoint destination prefixes therefore cannot prove that a subtree is unrelated.
+                if (sourceRoot != null && sourceRoot != FILESYSTEM_ROOT) {
+                    failIsolation("mounted filesystem subtree '$sourceRoot' at '$destination' prevents verifying " +
+                            "native local sweep root '$sweepRoot'")
                 }
-                else if (destination.startsWith(sweepRoot)) {
+                if (destination == sweepRoot) {
+                    failIsolation("mount at native local sweep root '$sweepRoot'")
+                }
+                if (destination.startsWith(sweepRoot)) {
                     failIsolation("nested mount '$destination' under native local sweep root '$sweepRoot'")
+                }
+                if (sweepRoot.startsWith(destination)) {
+                    require(sourceRoot != null) { "A namespace handle cannot cover the sweep root" }
+                    covering.add(record)
                 }
             }
             require(covering.isNotEmpty()) { "No mount covers the verified sweep root" }
@@ -85,7 +96,9 @@ internal class DucklakeLocalMountTable(
         }
     }
 
-    private fun parseDestination(record: String): Path {
+    private data class Mount(val sourceRoot: Path?, val destination: Path)
+
+    private fun parseMount(record: String): Mount {
         require(record.length <= MAX_MOUNTINFO_RECORD_CHARS) { "Mountinfo record exceeds the inspection limit" }
         val fields = record.split(' ')
         val separator = fields.indexOf("-")
@@ -95,8 +108,12 @@ internal class DucklakeLocalMountTable(
         val device = fields[2].split(':')
         require(device.size == 2 && device.all { it.toUIntOrNull() != null }) { "Invalid mountinfo device number" }
         require(fields[0].toUIntOrNull() != null && fields[1].toUIntOrNull() != null) { "Invalid mountinfo mount ID" }
-        // The source root is not necessarily a path (for example nsfs uses net:[...]).
-        return decodeMountPath(fields[4])
+        // Kernel namespace handles are files, not aliases into a data filesystem.
+        val source = fields[3]
+        val namespaceHandle = fields[separator + 1] == "nsfs" && fields[separator + 2] == "nsfs" &&
+                NAMESPACE_HANDLE.matches(source)
+        val sourceRoot = if (namespaceHandle) null else decodeMountPath(source)
+        return Mount(sourceRoot, decodeMountPath(fields[4]))
     }
 
     private fun decodeMountPath(encoded: String): Path {
@@ -120,11 +137,15 @@ internal class DucklakeLocalMountTable(
             }
         }
         val path = Path.of(decoded)
-        require(path.isAbsolute && path.normalize() == path) { "Mountinfo path is not a normalized absolute path" }
+        require(path.isAbsolute && path.normalize().toString() == decoded) {
+            "Mountinfo path is not a normalized absolute path"
+        }
         return path
     }
 
     private companion object {
+        val FILESYSTEM_ROOT: Path = Path.of("/")
+        val NAMESPACE_HANDLE = Regex("[a-z_]+:\\[[0-9]+\\]")
         const val MAX_MOUNTINFO_CHARS = 4 * 1024 * 1024
         const val MAX_MOUNTINFO_RECORD_CHARS = 128 * 1024
     }

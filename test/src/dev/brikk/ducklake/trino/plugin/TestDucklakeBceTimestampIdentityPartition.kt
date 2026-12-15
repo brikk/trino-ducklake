@@ -517,8 +517,10 @@ class TestDucklakeBceTimestampIdentityPartition : AbstractDucklakeCrossEngineTes
             // conservatively scanned (1 split) while 2024 CE file is pruned, and residual yields 0 rows.
             assertScan("SELECT id FROM $tsTable WHERE ts = TIMESTAMP '-0043-03-15 12:34:56.000000'",
                     expectedIds = emptySet(), expectedSplits = 1)
+            // Catalog 0.21 cannot interpret the canonical (BC) stats. The corrupt partition
+            // value cannot prune either; the worker's residual still returns only the CE row.
             assertScan("SELECT id FROM $tsTable WHERE ts = TIMESTAMP '2024-01-03 10:30:15.000000'",
-                    expectedIds = setOf(2), expectedSplits = 1)
+                    expectedIds = setOf(2), expectedSplits = 2)
 
             computeActual("CREATE TABLE $tzTable (id INTEGER, ts TIMESTAMP(6) WITH TIME ZONE) WITH (partitioned_by = ARRAY['ts'])")
             computeActual(
@@ -532,7 +534,7 @@ class TestDucklakeBceTimestampIdentityPartition : AbstractDucklakeCrossEngineTes
             assertScan("SELECT id FROM $tzTable WHERE ts = TIMESTAMP '-0043-03-15 12:34:56.000000 UTC'",
                     expectedIds = emptySet(), expectedSplits = 1)
             assertScan("SELECT id FROM $tzTable WHERE ts = TIMESTAMP '2024-01-03 10:30:15.000000 UTC'",
-                    expectedIds = setOf(2), expectedSplits = 1)
+                    expectedIds = setOf(2), expectedSplits = 2)
         }
         finally {
             tryDropTable(tsTable)

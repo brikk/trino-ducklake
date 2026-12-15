@@ -20,6 +20,7 @@ import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
 import java.time.DateTimeException
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.Month
 import java.time.OffsetDateTime
@@ -47,6 +48,22 @@ internal object DucklakeTimestampValues {
             Regex("^(?:\\+([0-9]{5,})|([0-9]{4,}))(-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?(?:\\+00)?)$")
     private val HOUR_OFFSET = Regex(".*[+-][0-9]{2}$")
     private val COMPACT_OFFSET = Regex(".*[+-][0-9]{4}$")
+
+    /** DuckDB `Date::ToString`: unsigned era year and an explicit marker for BCE. */
+    fun formatDuckdbDate(value: LocalDate): String {
+        val year = value.year
+        val displayYear = if (year <= 0) 1L - year else year.toLong()
+        val date = String.format(Locale.ROOT, "%04d-%02d-%02d", displayYear, value.monthValue, value.dayOfMonth)
+        return if (year <= 0) "$date (BC)" else date
+    }
+
+    /** DuckDB `Timestamp::ToString`: space separator, mandatory seconds, trimmed fraction. */
+    fun formatDuckdbTimestamp(value: LocalDateTime): String {
+        val date = formatDuckdbDate(value.toLocalDate())
+        val time = String.format(Locale.ROOT, "%02d:%02d:%02d", value.hour, value.minute, value.second)
+        val fraction = if (value.nano == 0) "" else ".${value.nano.toString().padStart(9, '0').trimEnd('0')}"
+        return "$date $time$fraction"
+    }
 
     fun timestamp(value: Any, type: TimestampType, jdbcOffsetAsInstant: Boolean = false): Any {
         val local = if (value is Number) null else local(value, jdbcOffsetAsInstant)

@@ -15,6 +15,7 @@ package dev.brikk.ducklake.trino.plugin
 
 import com.google.common.hash.Hashing.murmur3_32_fixed
 import dev.brikk.ducklake.catalog.DucklakePartitionTransform
+import dev.brikk.ducklake.trino.plugin.DucklakeTimestampValues.formatDuckdbTimestamp
 import io.airlift.slice.Slice
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
@@ -107,33 +108,6 @@ object DucklakePartitionComputer {
     }
 
     /**
-     * Formats a UTC-normalized [LocalDateTime] using DuckDB/DuckLake's native `Timestamp::ToString`
-     * spelling: `YYYY-MM-DD[ (BC)] HH:MM:SS[.fraction]` (trimmed fractional digits, dot only when
-     * non-zero; year padded to at least 4 digits with no leading `+`). Proleptic years `<= 0` map
-     * to BC year `1 - year` (`0 -> 0001 (BC)`, `-43 -> 0044 (BC)`), matching native DuckLake
-     * partition values and Hive directory paths.
-     */
-    private fun formatIdentityTimestamp(value: LocalDateTime): String {
-        val year = value.year
-        val displayYear = if (year <= 0) 1L - year.toLong() else year.toLong()
-        val eraSuffix = if (year <= 0) " (BC)" else ""
-        val base = String.format(
-                Locale.ROOT,
-                "%04d-%02d-%02d%s %02d:%02d:%02d",
-                displayYear,
-                value.monthValue,
-                value.dayOfMonth,
-                eraSuffix,
-                value.hour,
-                value.minute,
-                value.second)
-        if (value.nano == 0) {
-            return base
-        }
-        return "$base.${value.nano.toString().padStart(9, '0').trimEnd('0')}"
-    }
-
-    /**
      * Formats a parsed Trino `TimestampWithTimeZoneType` native value (`Long` packed short millis or
      * [LongTimestampWithTimeZone]) into DuckDB's canonical UTC `+00` partition value text
      * (`YYYY-MM-DD[ (BC)] HH:MM:SS[.fraction]+00`).
@@ -155,7 +129,7 @@ object DucklakePartitionComputer {
             }
             else -> throw IllegalArgumentException("Unexpected TIMESTAMPTZ native value: $parsed")
         }
-        return formatIdentityTimestamp(ldt) + "+00"
+        return formatDuckdbTimestamp(ldt) + "+00"
     }
 
     private fun readFiniteDuckdbDateDays(block: Block, position: Int): Int {
@@ -183,8 +157,8 @@ object DucklakePartitionComputer {
             // extractLocalDateTime normalizes all four short/long timestamp[tz] forms to a UTC
             // LocalDateTime. DuckDB's `Value::ToString` renders a timestamptz in UTC with a `+00`
             // suffix; without it DuckDB would read the value in its session time zone.
-            is TimestampType -> formatIdentityTimestamp(extractLocalDateTime(type, block, position))
-            is TimestampWithTimeZoneType -> formatIdentityTimestamp(extractLocalDateTime(type, block, position)) + "+00"
+            is TimestampType -> formatDuckdbTimestamp(extractLocalDateTime(type, block, position))
+            is TimestampWithTimeZoneType -> formatDuckdbTimestamp(extractLocalDateTime(type, block, position)) + "+00"
             is VarcharType -> type.getSlice(block, position).toStringUtf8()
             // Everything else (VARBINARY, UUID, CHAR, TIME, …) has no canonical identity-partition
             // text the read side can parse back — fail loud rather than write a value that reads

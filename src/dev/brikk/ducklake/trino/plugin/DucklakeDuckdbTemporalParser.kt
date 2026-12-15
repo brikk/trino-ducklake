@@ -14,12 +14,15 @@
 package dev.brikk.ducklake.trino.plugin
 
 import io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone
+import io.trino.spi.type.DateType
 import io.trino.spi.type.LongTimestamp
 import io.trino.spi.type.LongTimestampWithTimeZone
 import io.trino.spi.type.TimeZoneKey.UTC_KEY
 import io.trino.spi.type.TimestampType
 import io.trino.spi.type.TimestampWithTimeZoneType
+import io.trino.spi.type.Type
 import java.time.DateTimeException
+import java.time.Instant
 import java.time.LocalDate
 
 /**
@@ -64,6 +67,45 @@ internal object DucklakeDuckdbTemporalParser {
 
     fun isFiniteDuckdbEpochDay(epochDay: Int): Boolean =
         epochDay in DATE_MIN_EPOCH_DAY..DATE_MAX_EPOCH_DAY
+
+    /**
+     * Exact chronological key for a stats bound. Compare physical fractions before any precision
+     * coercion so rounding cannot make inverted row-group bounds look valid. Older Trino stats
+     * also use ISO expanded years with a leading `+`; DuckDB itself emits no such prefix.
+     */
+    fun statKey(type: Type, value: String): Instant? {
+        val trimmed = value.trim()
+        val text = if (trimmed.startsWith('+') && trimmed.getOrElse(1) { ' ' } in '0'..'9') trimmed.drop(1) else trimmed
+        if (type is DateType) {
+            return try {
+                Instant.ofEpochSecond(parseDate(text) * 86_400L)
+            }
+            catch (_: DateTimeException) {
+                null
+            }
+            catch (_: ArithmeticException) {
+                null
+            }
+        }
+        val parsed = tryConvertTimestamp(text, useOffset = type is TimestampWithTimeZoneType, captureNanos = true)
+        if (parsed.status != ParseStatus.SUCCESS) {
+            return null
+        }
+        if (type is TimestampWithTimeZoneType && !fitsTrinoZonedMillis(Math.floorDiv(parsed.micros, 1_000L))) {
+            return null
+        }
+        if (type is TimestampType && type.precision == 9) {
+            try {
+                validateNanosRange(parsed.micros, parsed.nanos, text)
+            }
+            catch (_: ArithmeticException) {
+                return null
+            }
+        }
+        val seconds = Math.floorDiv(parsed.micros, MICROS_PER_SEC)
+        val nanos = Math.floorMod(parsed.micros, MICROS_PER_SEC) * NANOS_PER_MICRO + parsed.nanos
+        return Instant.ofEpochSecond(seconds, nanos)
+    }
 
     fun parseDate(value: String): Long {
         val dateRes = tryConvertDate(value)
@@ -126,7 +168,7 @@ internal object DucklakeDuckdbTemporalParser {
         // short (LongBlock) and long (Fixed12Block) TIMESTAMP WITH TIME ZONE encodings; Trino 484
         // enforces this in LongTimestampWithTimeZone.<init>, while Trino 483 silently truncates in
         // writeObject. Fail loud identically on both runtimes instead of wrapping years.
-        if (((millis shl 12) shr 12) != millis) {
+        if (!fitsTrinoZonedMillis(millis)) {
             throw ArithmeticException("${type.displayName} partition value exceeds Trino 52-bit millis range: $value")
         }
         val picos = Math.floorMod(micros, 1_000L).toInt() * 1_000_000
@@ -136,6 +178,9 @@ internal object DucklakeDuckdbTemporalParser {
             LongTimestampWithTimeZone.fromEpochMillisAndFraction(millis, picos, UTC_KEY)
         }
     }
+
+    private fun fitsTrinoZonedMillis(millis: Long): Boolean =
+        ((millis shl 12) shr 12) == millis
 
     private fun checkTimestampSuccess(parsed: TimestampParseResult, value: String, typeName: String) {
         if (parsed.status == ParseStatus.UNSUPPORTED_ZONE) {

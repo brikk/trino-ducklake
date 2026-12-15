@@ -38,22 +38,29 @@ import io.trino.spi.connector.ConnectorSession
 import io.trino.spi.connector.ConnectorTransactionHandle
 import io.trino.spi.security.AccessDeniedException
 import io.trino.spi.type.BigintType
+import io.trino.spi.type.DateType
 import io.trino.spi.type.DecimalType
 import io.trino.spi.type.DoubleType
 import io.trino.spi.type.IntegerType
 import io.trino.spi.type.RealType
 import io.trino.spi.type.SmallintType
+import io.trino.spi.type.TimestampType
+import io.trino.spi.type.TimestampWithTimeZoneType
 import io.trino.spi.type.Type
 import org.apache.parquet.ParquetRuntimeException
 import org.apache.parquet.format.FileMetaData
+import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit
+import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation
 import org.apache.parquet.schema.MessageType
 import org.apache.parquet.schema.PrimitiveType
 import java.io.EOFException
 import java.io.IOException
 import java.io.UncheckedIOException
 import java.math.BigDecimal
+import java.time.Instant
 import java.util.Locale
 import java.util.Optional
 import java.util.concurrent.atomic.AtomicInteger
@@ -89,6 +96,8 @@ internal data class DucklakeCatalogStatsGuardPolicy(val footerInspectionEnabled:
  *  - `REAL` and `DOUBLE` on BOTH native (`mappingId == null`) and imported (`mappingId != null`)
  *    files, where pre-RV-20a lexical bound merging could drop `-Infinity` across row groups and
  *    persist a finite lower bound (e.g. `-1.0`) that falsely prunes finite predicates like `v < -3`.
+ *  - `DATE` and timestamps, where legacy lexical merging could persist an ordinary-year bound
+ *    in place of a more extreme BCE or wide-year bound.
  *
  * Before trusting a catalog exclusion on a guarded column, this guard performs a bounded,
  * uncached, footer-only tail read:
@@ -220,6 +229,7 @@ internal class DucklakeCatalogStatsGuard(
                 is Verdict.VerifiedLongBounds -> rangesDisjointLong(range, verdict.minValue, verdict.maxValue)
                 is Verdict.VerifiedDoubleBounds -> rangesDisjointDouble(range, verdict.minValue, verdict.maxValue)
                 is Verdict.VerifiedRealBounds -> rangesDisjointReal(range, verdict.minValue, verdict.maxValue)
+                is Verdict.VerifiedTemporalBounds -> rangesDisjointTemporal(column.columnType, range, verdict)
                 Verdict.Unknown, null -> false
             }
         }
@@ -544,6 +554,7 @@ internal class DucklakeCatalogStatsGuard(
         data class VerifiedLongBounds(val minValue: Long, val maxValue: Long) : Verdict
         data class VerifiedDoubleBounds(val minValue: Double?, val maxValue: Double?) : Verdict
         data class VerifiedRealBounds(val minValue: Float?, val maxValue: Float?) : Verdict
+        data class VerifiedTemporalBounds(val minValue: Instant, val maxValue: Instant) : Verdict
         data object Unknown : Verdict
     }
 
@@ -568,14 +579,14 @@ internal class DucklakeCatalogStatsGuard(
         fun requiresGuard(column: DucklakeColumnHandle): Boolean =
             when (column.columnType) {
                 is DecimalType, is SmallintType, is IntegerType, is BigintType, is RealType, is DoubleType -> true
+                is DateType, is TimestampType, is TimestampWithTimeZoneType -> true
                 else -> false
             }
 
         fun requiresFooterCheck(file: DucklakeDataFile, column: DucklakeColumnHandle): Boolean =
             when (column.columnType) {
                 is DecimalType, is SmallintType, is IntegerType, is BigintType -> file.mappingId != null
-                is RealType, is DoubleType -> true
-                else -> false
+                else -> requiresGuard(column)
             }
 
         fun missingExcludedNameMapIds(
@@ -615,8 +626,75 @@ internal class DucklakeCatalogStatsGuard(
                     evaluateSignedIntegerLeaf(thriftMetadata, parquetSchema, leaf, leafIndex, column.columnId, targetType)
                 is DoubleType -> evaluateDoubleLeaf(thriftMetadata, parquetSchema, leafIndex, column.columnId, targetType, footerNanCounts)
                 is RealType -> evaluateRealLeaf(thriftMetadata, parquetSchema, leafIndex, column.columnId, targetType, footerNanCounts)
+                is DateType, is TimestampType, is TimestampWithTimeZoneType ->
+                    evaluateTemporalLeaf(thriftMetadata, parquetSchema, leaf, leafIndex, column)
                 else -> Verdict.Unknown
             }
+
+        private fun evaluateTemporalLeaf(
+                thriftMetadata: FileMetaData,
+                parquetSchema: MessageType,
+                leaf: PrimitiveType,
+                leafIndex: Int,
+                column: DucklakeColumnHandle): Verdict {
+            val type = column.columnType
+            if (!isCompatibleTemporalLeaf(leaf, type)) {
+                return Verdict.Unknown
+            }
+            val stats = DucklakeStatsExtractor.extractStats(
+                    thriftMetadata, listOf(LeafStatsTarget(column.columnId, type, leafIndex)), parquetSchema).single()
+            val min = stats.minValue?.let { DucklakeDuckdbTemporalParser.statKey(type, it) } ?: return Verdict.Unknown
+            val max = stats.maxValue?.let { DucklakeDuckdbTemporalParser.statKey(type, it) } ?: return Verdict.Unknown
+            if (!temporalBoundsFitPrecision(type, min, max)) {
+                return Verdict.Unknown
+            }
+            return Verdict.VerifiedTemporalBounds(min, max)
+        }
+
+        private fun isCompatibleTemporalLeaf(leaf: PrimitiveType, type: Type): Boolean {
+            val annotation = leaf.logicalTypeAnnotation
+            if (type is DateType) {
+                return annotation is DateLogicalTypeAnnotation
+            }
+            if (annotation !is TimestampLogicalTypeAnnotation) {
+                return false
+            }
+            return when (type) {
+                is TimestampType -> !annotation.isAdjustedToUTC && when (type.precision) {
+                    0 -> annotation.unit == TimeUnit.MILLIS || annotation.unit == TimeUnit.MICROS
+                    3 -> annotation.unit == TimeUnit.MILLIS
+                    6 -> annotation.unit == TimeUnit.MICROS
+                    9 -> annotation.unit == TimeUnit.NANOS
+                    else -> false
+                }
+                is TimestampWithTimeZoneType -> annotation.isAdjustedToUTC && when (type.precision) {
+                    3 -> annotation.unit == TimeUnit.MILLIS || annotation.unit == TimeUnit.MICROS
+                    6 -> annotation.unit == TimeUnit.MICROS
+                    else -> false
+                }
+                else -> false
+            }
+        }
+
+        private fun temporalBoundsFitPrecision(type: Type, min: Instant, max: Instant): Boolean {
+            // Parquet has no seconds annotation, and Trino writes millisecond TIMESTAMPTZ
+            // into micros. Only verify bounds whose endpoints survive decoding unchanged.
+            val nanosPerTick = when {
+                type is TimestampType && type.precision == 0 -> 1_000_000_000
+                type is TimestampWithTimeZoneType && type.precision == 3 -> 1_000_000
+                else -> return true
+            }
+            return min.nano % nanosPerTick == 0 && max.nano % nanosPerTick == 0
+        }
+
+        private fun rangesDisjointTemporal(
+                type: Type,
+                range: ColumnRangePredicate,
+                bounds: Verdict.VerifiedTemporalBounds): Boolean {
+            val low = range.minValue?.let { DucklakeDuckdbTemporalParser.statKey(type, it) }
+            val high = range.maxValue?.let { DucklakeDuckdbTemporalParser.statKey(type, it) }
+            return (low != null && low > bounds.maxValue) || (high != null && high < bounds.minValue)
+        }
 
         private fun evaluateDecimalLeaf(
                 thriftMetadata: FileMetaData,

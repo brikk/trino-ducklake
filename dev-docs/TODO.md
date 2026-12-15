@@ -15,8 +15,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Reads, types and statistics
 
-- [ ] RV-20c: BCE and five-digit-year temporal bounds compare lexically. Add a test; compare
-  chronologically.
 - [ ] RV-G08: 1.0 inline reads and `flush_inlined_data` still parse raw JDBC values, which is
   backend-sensitive (typed CAST strings); only 1.1 catalogs use the decoded API
   (`DucklakeInlinedRowCodec`). Move both to decoded catalog values.

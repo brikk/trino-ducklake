@@ -54,7 +54,8 @@ class DucklakeLongSet private constructor(private val bitmap: Roaring64Navigable
         return before != bitmap.longCardinality
     }
     fun copy(): DucklakeLongSet = DucklakeLongSet(bitmap.clone())
-    fun subtract(other: DucklakeLongSet): DucklakeLongSet = copy().also { it.bitmap.andNot(other.bitmap) }
+    fun subtract(other: DucklakeLongSet): DucklakeLongSet = copy().also { it.subtractInPlace(other) }
+    internal fun subtractInPlace(other: DucklakeLongSet) = bitmap.andNot(other.bitmap)
     fun addRange(start: Long, end: Long) = bitmap.addRange(start, end)
     internal fun lastLong(): Long = bitmap.last()
     internal fun optimizeRuns() {

@@ -22,6 +22,7 @@ import java.io.DataInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.AbstractMap.SimpleImmutableEntry
 import java.util.zip.CRC32
 
 /**
@@ -67,10 +68,56 @@ object DucklakePuffinDeleteReader {
     private const val PUFFIN_MIN_FILE_SIZE = PUFFIN_MAGIC_SIZE + PUFFIN_MAGIC_SIZE + PUFFIN_FOOTER_TAIL_SIZE
     private const val DELETION_VECTOR_BLOB_TYPE = "deletion-vector-v1"
     private const val DUCKLAKE_SNAPSHOT_PROPERTY = "ducklake-snapshot-id"
+    private const val NO_SNAPSHOT = -1L
     private val MAPPER = ObjectMapper()
 
-    /** One blob region in a puffin file plus its embedded snapshot id (null = no embedded snapshot). */
-    private data class PuffinBlob(val offset: Int, val length: Int, val snapshotId: Long?)
+    private data class PuffinBlob(val offset: Int, val length: Int, val snapshotId: Long = NO_SNAPSHOT)
+    private data class DeletionGroup(val snapshot: Long, val positions: DucklakeLongSet)
+
+    /** Sorted, with one primitive snapshot id and one compressed set per distinct tag. */
+    private class DeletionGroups(private val groups: List<DeletionGroup>) : AbstractMap<Long, DucklakeLongSet>() {
+        override val size: Int get() = groups.size
+
+        override fun get(key: Long): DucklakeLongSet? {
+            val index = groups.binarySearch { it.snapshot.compareTo(key) }
+            return if (index >= 0) groups[index].positions else null
+        }
+
+        override fun containsKey(key: Long): Boolean = get(key) != null
+
+        override val entries: Set<Map.Entry<Long, DucklakeLongSet>> = object : AbstractSet<Map.Entry<Long, DucklakeLongSet>>() {
+            override val size: Int get() = groups.size
+            override fun iterator(): Iterator<Map.Entry<Long, DucklakeLongSet>> =
+                groups.asSequence().map { SimpleImmutableEntry(it.snapshot, it.positions) }.iterator()
+        }
+    }
+
+    /** Compatibility view: point lookups probe the groups, and only iteration boxes individual rows. */
+    private class DeletionSnapshots(private val groups: List<DeletionGroup>) : AbstractMap<Long, Long>() {
+        override val size: Int = groups.sumOf { it.positions.size.toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
+        override fun get(key: Long): Long? {
+            for (group in groups) {
+                if (group.positions.containsLong(key)) return group.snapshot
+            }
+            return null
+        }
+
+        override fun containsKey(key: Long): Boolean = get(key) != null
+        override fun containsValue(value: Long): Boolean = groups.any { it.snapshot == value && !it.positions.isEmpty() }
+
+        override val entries: Set<Map.Entry<Long, Long>> = object : AbstractSet<Map.Entry<Long, Long>>() {
+            override val size: Int get() = this@DeletionSnapshots.size
+            override fun iterator(): Iterator<Map.Entry<Long, Long>> = sequence {
+                for (group in groups) {
+                    val positions = group.positions.longIterator()
+                    while (positions.hasNext()) {
+                        yield(SimpleImmutableEntry(positions.next(), group.snapshot))
+                    }
+                }
+            }.iterator()
+        }
+    }
 
     /**
      * Read ALL deleted row positions from a puffin file, ignoring any embedded per-blob snapshots
@@ -99,32 +146,44 @@ object DucklakePuffinDeleteReader {
     fun readDeletionSnapshotsIfPresent(inputFile: TrinoInputFile): Map<Long, Long>? =
         decodeDeletionSnapshotsIfPresent(readAllBytes(inputFile), inputFile.location().toString())
 
-    fun readDeletionGroupsIfPresent(inputFile: TrinoInputFile): Map<Long, DucklakeLongSet>? =
-        decodeDeletionGroupsIfPresent(readAllBytes(inputFile), inputFile.location().toString())
+    @JvmOverloads
+    @Throws(IOException::class)
+    fun readDeletionGroupsIfPresent(inputFile: TrinoInputFile, snapshotWindow: LongRange? = null): Map<Long, DucklakeLongSet>? =
+        decodeDeletionGroupsIfPresent(readAllBytes(inputFile), inputFile.location().toString(), snapshotWindow)
 
     @Throws(IOException::class)
-    fun decodeDeletionSnapshotsIfPresent(data: ByteArray, path: String): Map<Long, Long>? {
-        val groups = decodeDeletionGroupsIfPresent(data, path) ?: return null
-        return mutableMapOf<Long, Long>().also { result ->
-            groups.forEach { (snapshot, positions) -> positions.forEachLong { result[it] = snapshot } }
-        }
-    }
+    fun decodeDeletionSnapshotsIfPresent(data: ByteArray, path: String): Map<Long, Long>? =
+        collectDeletionGroups(data, path, null)?.let(::DeletionSnapshots)
 
-    internal fun decodeDeletionGroupsIfPresent(data: ByteArray, path: String): Map<Long, DucklakeLongSet>? {
-        val blobs = parseBlobs(data, path)
-        if (blobs.none { it.snapshotId != null }) return null
-        if (blobs.any { it.snapshotId == null }) {
-            fail("Puffin delete file mixes deletion vectors with and without a snapshot id: $path")
-        }
-        val result = mutableMapOf<Long, DucklakeLongSet>()
+    internal fun decodeDeletionGroupsIfPresent(
+        data: ByteArray,
+        path: String,
+        snapshotWindow: LongRange? = null,
+    ): Map<Long, DucklakeLongSet>? = collectDeletionGroups(data, path, snapshotWindow)?.let(::DeletionGroups)
+
+    private fun collectDeletionGroups(data: ByteArray, path: String, snapshotWindow: LongRange?): List<DeletionGroup>? {
+        val blobs = verifiedBlobs(data, path)
+        if (blobs.none { it.snapshotId != NO_SNAPSHOT }) return null
+        val result = ArrayList<DeletionGroup>()
         val seen = DucklakeLongSet()
         // Native containers hold cumulative vectors. The earliest tag is the event, not the
         // container's begin_snapshot, and not current-path minus an identical previous path.
-        for (blob in blobs.sortedBy { it.snapshotId }) {
-            val snapshot = checkNotNull(blob.snapshotId)
-            val positions = decodeBlobRegion(data, blob.offset, blob.length)
-            result.getOrPut(snapshot) { DucklakeLongSet() }.addAll(positions.subtract(seen))
-            seen.addAll(positions)
+        for (blob in blobs.sortedWith { left, right -> left.snapshotId.compareTo(right.snapshotId) }) {
+            val snapshot = blob.snapshotId
+            val positions = decodeVerifiedBlob(data, blob.offset, blob.length)
+            if (snapshotWindow == null || snapshot in snapshotWindow) {
+                positions.subtractInPlace(seen)
+                val previous = result.lastOrNull()
+                if (previous?.snapshot == snapshot) {
+                    previous.positions.addAll(positions)
+                } else {
+                    result.add(DeletionGroup(snapshot, positions))
+                }
+            }
+            // Earlier vectors must contribute to seen even when outside the reporting window.
+            if (snapshotWindow == null || snapshot <= snapshotWindow.last) {
+                seen.addAll(positions)
+            }
         }
         return result
     }
@@ -136,18 +195,13 @@ object DucklakePuffinDeleteReader {
      */
     @Throws(IOException::class)
     fun decodeFile(data: ByteArray, path: String, snapshotFilterMax: Long?): DucklakeLongSet {
-        val blobs = parseBlobs(data, path)
-        val snapshotTagged = blobs.count { it.snapshotId != null }
-        val mustFilter = snapshotFilterMax != null && snapshotTagged > 0
-        if (snapshotTagged != 0 && snapshotTagged != blobs.size) {
-            throw IOException("Puffin delete file mixes deletion vectors with and without a snapshot id: $path")
-        }
+        val blobs = verifiedBlobs(data, path)
         val positions = DucklakeLongSet()
         for (blob in blobs) {
-            if (mustFilter && blob.snapshotId!! > snapshotFilterMax) {
+            if (snapshotFilterMax != null && blob.snapshotId != NO_SNAPSHOT && blob.snapshotId > snapshotFilterMax) {
                 continue
             }
-            positions.addAll(decodeBlobRegion(data, blob.offset, blob.length))
+            positions.addAll(decodeVerifiedBlob(data, blob.offset, blob.length))
         }
         return positions
     }
@@ -178,14 +232,21 @@ object DucklakePuffinDeleteReader {
      * whole file as one untagged blob.
      */
     @Throws(IOException::class)
-    private fun parseBlobs(data: ByteArray, path: String): List<PuffinBlob> {
-        if (data.size >= PUFFIN_MIN_FILE_SIZE && regionEquals(data, 0, PUFFIN_MAGIC)) {
-            return parseContainerBlobs(data, path)
+    private fun verifiedBlobs(data: ByteArray, path: String): List<PuffinBlob> {
+        val blobs = when {
+            data.size >= PUFFIN_MIN_FILE_SIZE && regionEquals(data, 0, PUFFIN_MAGIC) -> parseContainerBlobs(data, path)
+            isBareDeletionVector(data) -> listOf(PuffinBlob(0, data.size))
+            else -> fail("File is not a valid deletion vector — magic mismatch: $path")
         }
-        if (isBareDeletionVector(data)) {
-            return listOf(PuffinBlob(0, data.size, null))
+        val tagged = blobs.count { it.snapshotId != NO_SNAPSHOT }
+        if (tagged != 0 && tagged != blobs.size) {
+            fail("Puffin delete file mixes deletion vectors with and without a snapshot id: $path")
         }
-        return fail("File is not a valid deletion vector — magic mismatch: $path")
+        // Check the whole file before passing any deletion vector to a bitmap decoder.
+        for (blob in blobs) {
+            verifyBlobIntegrity(data, blob.offset, blob.length)
+        }
+        return blobs
     }
 
     private fun fail(message: String, cause: Throwable? = null): Nothing = throw IOException(message, cause)
@@ -196,8 +257,8 @@ object DucklakePuffinDeleteReader {
         val payloadStart = locateFooterPayload(data, path)
         val payloadSize = data.size - PUFFIN_FOOTER_TAIL_SIZE - payloadStart
         val blobSectionEnd = payloadStart - PUFFIN_MAGIC_SIZE
-        val root: JsonNode = MAPPER.readTree(data.copyOfRange(payloadStart, payloadStart + payloadSize))
-        val blobsNode = root.get("blobs")
+        val root: JsonNode? = MAPPER.readTree(data, payloadStart, payloadSize)
+        val blobsNode = root?.get("blobs")
         if (blobsNode == null || !blobsNode.isArray) {
             fail("Puffin file corrupt — footer has no valid \"blobs\" list: $path")
         }
@@ -237,8 +298,8 @@ object DucklakePuffinDeleteReader {
             fail("Puffin file corrupt — blob offset/length out of range: $path")
         }
         val tag = blobNode.get("properties")?.get(DUCKLAKE_SNAPSHOT_PROPERTY)
-        val snapshotId: Long? = tag?.asText()?.toLongOrNull()
-        if (tag != null && (snapshotId == null || snapshotId < 0)) {
+        val snapshotId = tag?.asText()?.toLongOrNull() ?: NO_SNAPSHOT
+        if (tag != null && snapshotId < 0) {
             fail("Puffin file corrupt — invalid $DUCKLAKE_SNAPSHOT_PROPERTY: $path")
         }
         return PuffinBlob(offset, blobLen, snapshotId)
@@ -270,55 +331,49 @@ object DucklakePuffinDeleteReader {
      * Decode a single bare deletion-vector blob (offset 0, whole array). Visible for testing.
      */
     @Throws(IOException::class)
-    fun decodeBlob(blob: ByteArray): DucklakeLongSet = decodeBlobRegion(blob, 0, blob.size)
+    fun decodeBlob(blob: ByteArray): DucklakeLongSet {
+        verifyBlobIntegrity(blob, 0, blob.size)
+        return decodeVerifiedBlob(blob, 0, blob.size)
+    }
 
-    /**
-     * Decode one deletion-vector-v1 blob occupying [length] bytes starting at [start] within [data].
-     */
-    @Throws(IOException::class)
-    private fun decodeBlobRegion(data: ByteArray, start: Int, length: Int): DucklakeLongSet {
+    /** Only inspect the fixed framing and raw checksummed bytes here. */
+    private fun verifyBlobIntegrity(data: ByteArray, start: Int, length: Int) {
         if (length < MIN_BLOB_SIZE) {
             fail("Puffin delete blob too small: $length bytes (minimum $MIN_BLOB_SIZE)")
         }
-        val buf = ByteBuffer.wrap(data, start, length).slice()
-
-        buf.order(ByteOrder.BIG_ENDIAN)
-        val vectorSize = Integer.toUnsignedLong(buf.getInt())
-        val checksummedStart = buf.position()
-        // vectorSize counts magic + bitmap_count + bitmaps (everything between vector_size and CRC).
-        val expectedCheckedEnd = checksummedStart.toLong() + vectorSize
-        val magic = ByteArray(4)
-        if (expectedCheckedEnd != length - 4L) {
+        val framing = ByteBuffer.wrap(data)
+        val vectorSize = Integer.toUnsignedLong(framing.getInt(start))
+        val checksummedLength = length - 2 * Int.SIZE_BYTES // exclude vector_size and CRC
+        if (vectorSize != checksummedLength.toLong()) {
             fail("Puffin blob vector_size $vectorSize inconsistent with blob length $length")
         }
-        buf.get(magic)
-        if (!magic.contentEquals(DELETION_VECTOR_MAGIC)) {
+        val checksummedStart = start + Int.SIZE_BYTES
+        if (!regionEquals(data, checksummedStart, DELETION_VECTOR_MAGIC)) {
             fail("Puffin blob magic mismatch — not a DuckLake deletion vector file")
         }
+        val storedCrc = Integer.toUnsignedLong(framing.getInt(checksummedStart + checksummedLength))
+        val crc = CRC32()
+        crc.update(data, checksummedStart, checksummedLength)
+        if (crc.value != storedCrc) {
+            fail("Puffin blob CRC mismatch: stored=${storedCrc.toString(16)} computed=${crc.value.toString(16)}")
+        }
+    }
 
-        buf.order(ByteOrder.LITTLE_ENDIAN)
+    private fun decodeVerifiedBlob(data: ByteArray, start: Int, length: Int): DucklakeLongSet {
+        // Bound both Roaring readers to the checked payload, excluding the framing and checksum.
+        val payloadOffset = Int.SIZE_BYTES + DELETION_VECTOR_MAGIC.size
+        val payloadLength = length - payloadOffset - Int.SIZE_BYTES
+        val buf = ByteBuffer.wrap(data, start + payloadOffset, payloadLength).slice().order(ByteOrder.LITTLE_ENDIAN)
         val bitmapCount = buf.getLong()
-        // bitmap_count is consistency-checked against vector_size, but vector_size can itself be a
-        // small consistent-but-short value, so cross-check against the bytes actually remaining:
-        // each bitmap consumes at least 4 bytes (high_bits) before its Roaring body. Without this an
-        // over-large count would walk off the end while decoding.
-        val bytesForBitmaps = expectedCheckedEnd - buf.position()
-        if (bitmapCount < 0 || bitmapCount > Int.MAX_VALUE || bitmapCount > bytesForBitmaps / 4L) {
+        // Each bitmap needs at least four bytes for the high word before its Roaring body.
+        val bytesForBitmaps = buf.remaining()
+        if (bitmapCount < 0 || bitmapCount > bytesForBitmaps / 4L) {
             fail("Implausible bitmap_count $bitmapCount for $bytesForBitmaps remaining puffin-blob bytes")
         }
 
-        val positions = decodeBitmaps(buf, bitmapCount, length)
-
-        val checksummedEnd = buf.position()
-        if (checksummedEnd.toLong() != expectedCheckedEnd) {
-            fail("Puffin blob bitmaps consumed ${checksummedEnd - checksummedStart} bytes; vector_size declared $vectorSize")
-        }
-        buf.order(ByteOrder.BIG_ENDIAN)
-        val storedCrc = Integer.toUnsignedLong(buf.getInt())
-        val crc = CRC32()
-        crc.update(data, start + checksummedStart, checksummedEnd - checksummedStart)
-        if (crc.value != storedCrc) {
-            fail("Puffin blob CRC mismatch: stored=${java.lang.Long.toHexString(storedCrc)} computed=${java.lang.Long.toHexString(crc.value)}")
+        val positions = decodeBitmaps(buf, bitmapCount)
+        if (buf.hasRemaining()) {
+            fail("Puffin blob has ${buf.remaining()} unconsumed bytes in its deletion vector")
         }
         return positions
     }
@@ -330,15 +385,13 @@ object DucklakePuffinDeleteReader {
      * translated to IOException so a corrupt file fails the split the same clean way every other
      * corruption mode does.
      */
-    private fun decodeBitmaps(buf: ByteBuffer, bitmapCount: Long, length: Int): DucklakeLongSet {
+    private fun decodeBitmaps(buf: ByteBuffer, bitmapCount: Long): DucklakeLongSet {
         val failure = try {
             if (bitmapCount > 1) validateHighWords(buf.duplicate().order(ByteOrder.LITTLE_ENDIAN), bitmapCount)
             // DuckLake's count/high-word/Roaring32 payload is the portable Roaring64 format.
-            val start = buf.position() - Long.SIZE_BYTES
-            val input = ByteArrayInputStream(buf.array(), buf.arrayOffset() + start, length - start - 4)
-            val before = input.available()
+            val input = ByteArrayInputStream(buf.array(), buf.arrayOffset(), buf.limit())
             val positions = DucklakeLongSet.readPortable(DataInputStream(input))
-            buf.position(start + before - input.available())
+            buf.position(buf.limit() - input.available())
             return positions
         }
         catch (e: IOException) {
@@ -356,14 +409,14 @@ object DucklakePuffinDeleteReader {
         catch (e: NegativeArraySizeException) {
             e
         }
-        fail("Corrupt puffin deletion vector: bitmap decode failed (bitmap_count=$bitmapCount, blob length=$length)", failure)
+        fail("Corrupt puffin deletion vector: bitmap decode failed (bitmap_count=$bitmapCount, payload length=${buf.limit()})", failure)
     }
 
     private fun validateHighWords(buffer: ByteBuffer, count: Long) {
-        val highs = hashSetOf<Int>()
+        val highs = RoaringBitmap()
         repeat(Math.toIntExact(count)) {
             // DuckLake serializes a map; duplicate keys must not silently overwrite tombstones.
-            if (!highs.add(buffer.getInt())) fail("Corrupt puffin deletion vector: duplicate high word")
+            if (!highs.checkedAdd(buffer.getInt())) fail("Corrupt puffin deletion vector: duplicate high word")
             val start = buffer.position()
             val bitmap = RoaringBitmap()
             bitmap.deserialize(buffer)

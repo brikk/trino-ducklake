@@ -13,10 +13,16 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.trino.spi.predicate.Domain
+import io.trino.spi.predicate.Range
+import io.trino.spi.predicate.ValueSet
+import io.trino.spi.type.DateType.DATE
+import io.trino.spi.type.TimestampType.TIMESTAMP_MICROS
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import java.sql.DriverManager
 import java.sql.Statement
+import java.time.LocalDate
 
 /** Cross-engine reads over temporal bounds from both writers. */
 class TestDucklakeCrossEngineTimestampStats : AbstractDucklakeStatsFilePruningTest() {
@@ -86,15 +92,26 @@ class TestDucklakeCrossEngineTimestampStats : AbstractDucklakeStatsFilePruningTe
         val table = "test_schema.$name"
         try {
             computeActual("CREATE TABLE $table (id INTEGER, d DATE, ts TIMESTAMP(6))")
-            computeActual("INSERT INTO $table VALUES (1, DATE '10000-01-01', TIMESTAMP '10000-01-01 00:00:00.000000'), " +
-                    "(2, DATE '1999-01-01', TIMESTAMP '1999-01-01 00:00:00.000000')")
-            setLegacyBounds(name, "d", "+10000-01-01", "1999-01-01")
-            setLegacyBounds(name, "ts", "10000-01-01 00:00:00", "1999-01-01 00:00:00")
+            computeActual("INSERT INTO $table VALUES (1, DATE '10000-01-01', TIMESTAMP '19990-01-01 00:00:00.000000'), " +
+                    "(2, DATE '1999-01-01', TIMESTAMP '1999-01-01 00:00:00.000000'), " +
+                    "(4, DATE '2000-01-01', TIMESTAMP '2000-01-01 00:00:00.000000')")
+            setLegacyBounds(name, "d", "+10000-01-01", "2000-01-01")
+            // Unsigned 19990 sorts between 1999 and 2000, so neither recorded bound exposes it.
+            setLegacyBounds(name, "ts", "1999-01-01 00:00:00", "2000-01-01 00:00:00")
             computeActual("INSERT INTO $table VALUES (3, DATE '2000-01-01', TIMESTAMP '2000-01-01 00:00:00.000000')")
             assertFileCount(table, 2)
-            assertScan("SELECT count(*) FROM $table", rows = 3, splits = 2)
+            assertScan("SELECT count(*) FROM $table", rows = 4, splits = 2)
             assertScan("SELECT count(*) FROM $table WHERE d >= DATE '2024-01-01'", rows = 1, splits = 1)
             assertScan("SELECT count(*) FROM $table WHERE ts >= TIMESTAMP '2024-01-01 00:00:00.000000'", rows = 1, splits = 1)
+
+            val actualPath = computeScalar("SELECT \"\$path\" FROM $table WHERE id = 1") as String
+            val dateRange = Domain.create(
+                    ValueSet.ofRanges(Range.greaterThanOrEqual(DATE, LocalDate.of(2024, 1, 1).toEpochDay())), false)
+            assertThat(splitPaths(name, dateRange, "d", footerInspectionEnabled = false)).containsExactly(actualPath)
+            assertThat(splitPaths(name, dateRange, "d", maxFooterInspections = 0)).containsExactly(actualPath)
+            val timestamp = DucklakeTimestampValues.timestamp("2024-01-01 00:00:00", TIMESTAMP_MICROS)
+            val timestampRange = Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(TIMESTAMP_MICROS, timestamp)), false)
+            assertThat(splitPaths(name, timestampRange, "ts", footerInspectionEnabled = false)).containsExactly(actualPath)
         }
         finally {
             tryDropTable(table)

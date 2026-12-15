@@ -173,7 +173,7 @@ internal class TestDucklakeStatsCorrectness {
     }
 
     @Test
-    fun multiRowGroupNonFiniteDoubleAndRealAndUnparseableTemporalStayTypedOrUnknown() {
+    fun multiRowGroupNonFiniteFloatsAndBceDatesStayTypedOrUnknown() {
         val schema = Types.buildMessage()
                 .addField(Types.optional(PrimitiveTypeName.DOUBLE).named("inf_both_orders"))
                 .addField(Types.optional(PrimitiveTypeName.DOUBLE).named("inverted_inf"))
@@ -212,7 +212,7 @@ internal class TestDucklakeStatsCorrectness {
         assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(2L, 45L, 4L, 0L, null, null, true))
         assertThat(stats[2]).isEqualTo(DucklakeFileColumnStats(3L, 65L, 4L, 0L, "-0.0", "0.0", true))
         assertThat(stats[3]).isEqualTo(DucklakeFileColumnStats(4L, 85L, 4L, 0L, null, null, true))
-        assertThat(stats[4]).isEqualTo(DucklakeFileColumnStats(5L, 105L, 4L, 0L, null, null, null))
+        assertThat(stats[4]).isEqualTo(DucklakeFileColumnStats(5L, 105L, 4L, 0L, "0051-01-01 (BC)", "2024-01-01", null))
     }
 
     @Test

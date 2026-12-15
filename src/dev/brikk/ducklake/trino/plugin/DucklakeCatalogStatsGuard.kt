@@ -219,7 +219,11 @@ internal class DucklakeCatalogStatsGuard(
         fun canSafelyExclude(
                 file: DucklakeDataFile,
                 column: DucklakeColumnHandle,
-                range: ColumnRangePredicate): Boolean {
+                range: ColumnRangePredicate,
+                suspectTemporalBounds: Boolean = true): Boolean {
+            if (isTemporal(column) && !suspectTemporalBounds) {
+                return true
+            }
             if (!requiresFooterCheck(file, column)) {
                 return true
             }
@@ -579,6 +583,12 @@ internal class DucklakeCatalogStatsGuard(
         fun requiresGuard(column: DucklakeColumnHandle): Boolean =
             when (column.columnType) {
                 is DecimalType, is SmallintType, is IntegerType, is BigintType, is RealType, is DoubleType -> true
+                is DateType, is TimestampType, is TimestampWithTimeZoneType -> true
+                else -> false
+            }
+
+        fun isTemporal(column: DucklakeColumnHandle): Boolean =
+            when (column.columnType) {
                 is DateType, is TimestampType, is TimestampWithTimeZoneType -> true
                 else -> false
             }

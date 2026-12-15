@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import dev.brikk.ducklake.catalog.ColumnRangePredicate
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeDataFileCursor
@@ -77,6 +78,17 @@ internal class SplitPlanningAccounting(private val limits: SplitPlanningLimits) 
         }
     }
 
+    fun tryReserveRangeProbe(activeFileCount: Int): Boolean {
+        // Catalog 0.21 processes 1024 files per page, using one lookahead row. Round up the reservation.
+        val probePages = activeFileCount / SplitPlanningLimits.MAX_CATALOG_PAGE_SIZE + 1
+        if (probePages > limits.maxPages - pages || activeFileCount > limits.maxMetadataRows - metadataRows) {
+            return false
+        }
+        pages += probePages
+        metadataRows += activeFileCount
+        return true
+    }
+
     fun file(file: DucklakeDataFile) {
         metadataRow()
         if (++files > limits.maxFiles) refuse("total file descriptor budget (${limits.maxFiles})")
@@ -128,6 +140,23 @@ internal class DucklakeSplitPlanningReads(
 
     fun supportsByIdPartitionSpecs(): Boolean =
             catalog is JdbcDucklakeCatalog || catalog is DucklakeControlledReads
+
+    /**
+     * The catalog range API pages over active file IDs in the owned read session. A one-sided
+     * probe keeps files whose opposite stat is unknown or reaches the probe. Use its bounded
+     * scan instead of fetching the table's raw file-column stats into the connector.
+     */
+    fun probeTemporalStats(
+            table: DucklakeTableHandle,
+            range: ColumnRangePredicate,
+            activeFileCount: Int,
+            accounting: SplitPlanningAccounting?): List<Long>? {
+        checkNotInterrupted()
+        if (accounting?.tryReserveRangeProbe(activeFileCount) == false) {
+            return null
+        }
+        return catalog.findDataFileIdsInRange(table.tableId, table.snapshotId, range)
+    }
 
     fun loadDataFiles(
             tableHandle: DucklakeTableHandle,

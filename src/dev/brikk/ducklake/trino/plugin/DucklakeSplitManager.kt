@@ -44,6 +44,8 @@ import io.trino.spi.connector.FixedSplitSource
 import io.trino.spi.predicate.Domain
 import io.trino.spi.predicate.Range
 import io.trino.spi.predicate.TupleDomain
+import io.trino.spi.type.DateType
+import io.trino.spi.type.TimestampType.TIMESTAMP_NANOS
 import io.trino.spi.type.Type
 
 import java.util.Locale
@@ -234,7 +236,9 @@ class DucklakeSplitManager private constructor(
                 storedColumnsProvider,
                 nameMapCache,
                 session,
-                tableDataPath)
+                tableDataPath,
+                accounting,
+                dataFiles.size)
         if (prunedFiles.isEmpty()) {
             return listOf()
         }
@@ -368,7 +372,9 @@ class DucklakeSplitManager private constructor(
             storedColumnsProvider: () -> Map<Long, DucklakeColumn>,
             nameMapCache: SplitNameMapCache,
             session: ConnectorSession?,
-            tableDataPath: String): List<DucklakeDataFile> {
+            tableDataPath: String,
+            accounting: SplitPlanningAccounting?,
+            activeFileCount: Int): List<DucklakeDataFile> {
         if (dataFiles.isEmpty() || predicate.isAll) {
             return dataFiles
         }
@@ -389,16 +395,19 @@ class DucklakeSplitManager private constructor(
         var pruningApplied = false
         var statsGuardSession: DucklakeCatalogStatsGuard.Session? = null
 
-        // Evaluate unguarded predicates first to narrow candidateFileIds before any bounded
-        // footer check on decimal or floating-point columns.
+        // Evaluate unguarded predicates first to narrow candidateFileIds before footer checks.
         val orderedCandidates = candidates.sortedBy { DucklakeCatalogStatsGuard.requiresGuard(it.first) }
         val guardedColumns = orderedCandidates.map { it.first }.filter { DucklakeCatalogStatsGuard.requiresGuard(it) }
 
-        // Lazy, so each range is rendered just before its catalog query, as the loop reaches it.
         val ranges = orderedCandidates.asSequence().mapNotNull { (column, span) ->
-            storedColumns[column.columnId]?.let { stored -> SplitStatisticsPredicates.statsRange(column, span, stored)?.let { Triple(column, stored, it) } }
+            val stored = storedColumns[column.columnId] ?: return@mapNotNull null
+            val range = SplitStatisticsPredicates.statsRange(column, span, stored) ?: return@mapNotNull null
+            CatalogPruningRange(column, stored, span, range)
         }
-        for ((column, stored, range) in ranges) {
+        for (candidate in ranges) {
+            val column = candidate.column
+            val stored = candidate.stored
+            val range = candidate.predicate
             val matchingFileIds: Set<Long> = catalog.findDataFileIdsInRange(
                     tableHandle.tableId,
                     tableHandle.snapshotId,
@@ -406,15 +415,24 @@ class DucklakeSplitManager private constructor(
             pruningApplied = true
             // Only files that this range would exclude (and that meet the current column version)
             // need Hive-partition or column name maps; kept files and already-excluded files need none.
-            val excludedMappingIds: Set<Long> = candidateFileIds.asSequence()
+            val excludedFiles = candidateFileIds.asSequence()
                     .filter { it !in matchingFileIds }
                     .map { primaryFileById.getValue(it) }
                     .filter { it.beginSnapshot >= stored.beginSnapshot }
-                    .mapNotNull { it.mappingId }
-                    .toCollection(linkedSetOf())
+                    .toList()
+            if (excludedFiles.isEmpty()) continue
+            val excludedMappingIds = excludedFiles.mapNotNullTo(linkedSetOf()) { it.mappingId }
             val partitionNameMaps: Map<Long, Map<Long, String>> =
                     if (excludedMappingIds.isEmpty()) emptyMap() else nameMapCache.ensurePartitionNames(excludedMappingIds)
-            val guardSession = if (DucklakeCatalogStatsGuard.requiresGuard(column)) {
+            val temporalRisk = if (DucklakeCatalogStatsGuard.isTemporal(column)) {
+                suspectTemporalStats(tableHandle, column, candidate.span, range, activeFileCount, accounting)
+            }
+            else {
+                null
+            }
+            val needsGuard = temporalRisk?.let { excludedFiles.any(it::requiresFooter) }
+                    ?: DucklakeCatalogStatsGuard.requiresGuard(column)
+            val guardSession = if (needsGuard) {
                 if (excludedMappingIds.isNotEmpty()) {
                     nameMapCache.ensureColumnNames(excludedMappingIds)
                 }
@@ -438,7 +456,8 @@ class DucklakeSplitManager private constructor(
                 fileId !in matchingFileIds &&
                         file.beginSnapshot >= stored.beginSnapshot &&
                         !isHiveMapped &&
-                        (guardSession == null || guardSession.canSafelyExclude(file, column, range))
+                        (guardSession == null || guardSession.canSafelyExclude(
+                                file, column, range, temporalRisk?.requiresFooter(file) == true))
             }
 
             if (candidateFileIds.isEmpty()) {
@@ -454,6 +473,57 @@ class DucklakeSplitManager private constructor(
         val prunedDataFiles: List<DucklakeDataFile> = dataFiles.filter { it.dataFileId in candidateFileIds }
         log.debug("Pruned data files from %d to %d for table %s", dataFiles.size, prunedDataFiles.size, tableHandle.tableName)
         return prunedDataFiles
+    }
+
+    private data class CatalogPruningRange(
+            val column: DucklakeColumnHandle,
+            val stored: DucklakeColumn,
+            val span: Range,
+            val predicate: ColumnRangePredicate)
+
+    private data class TemporalStatsRisk(
+            val suspectFileIds: Set<Long> = emptySet(),
+            val boundsUnverified: Boolean = false,
+            val canMatchHiddenWideYear: Boolean = false) {
+        fun requiresFooter(file: DucklakeDataFile): Boolean {
+            val mayHideWideYear = canMatchHiddenWideYear && file.recordCount > 2
+            return boundsUnverified || file.dataFileId in suspectFileIds || mayHideWideYear
+        }
+    }
+
+    private fun suspectTemporalStats(
+            table: DucklakeTableHandle,
+            column: DucklakeColumnHandle,
+            span: Range,
+            range: ColumnRangePredicate,
+            activeFileCount: Int,
+            accounting: SplitPlanningAccounting?): TemporalStatsRisk {
+        val opaqueLow = !span.isLowUnbounded && range.minValue == null
+        val opaqueHigh = !span.isHighUnbounded && range.maxValue == null
+        if (opaqueLow || opaqueHigh) {
+            return TemporalStatsRisk(boundsUnverified = true)
+        }
+        val suspect = mutableSetOf<Long>()
+        if (range.minValue != null) {
+            // The catalog can exclude on a known max even when the file's min is opaque (or year zero).
+            val withOpaqueMin = planningReads.probeTemporalStats(
+                    table, ColumnRangePredicate(column.columnId, null, "0000-12-31T23:59:59.999999999Z"),
+                    activeFileCount, accounting) ?: return TemporalStatsRisk(boundsUnverified = true)
+            suspect += withOpaqueMin
+        }
+        if (range.maxValue != null) {
+            // Past every finite catalog-parsable maximum. Matches indicate an unknown or infinite max.
+            val withOpaqueMax = planningReads.probeTemporalStats(
+                    table, ColumnRangePredicate(column.columnId, "infinity", null), activeFileCount, accounting)
+                    ?: return TemporalStatsRisk(boundsUnverified = true)
+            suspect += withOpaqueMax
+        }
+        // Legacy unsigned wide timestamps could sort between two ordinary years. Hiding a
+        // distinct value from both extrema requires at least three rows, and only the
+        // unbounded upper side can match it when both explicit endpoints are ordinary.
+        val canMatchHiddenWideYear = span.isHighUnbounded &&
+                column.columnType !is DateType && column.columnType != TIMESTAMP_NANOS
+        return TemporalStatsRisk(suspect, canMatchHiddenWideYear = canMatchHiddenWideYear)
     }
 
     /**

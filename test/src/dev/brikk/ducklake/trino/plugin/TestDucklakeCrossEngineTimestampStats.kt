@@ -98,9 +98,12 @@ class TestDucklakeCrossEngineTimestampStats : AbstractDucklakeStatsFilePruningTe
             setLegacyBounds(name, "d", "+10000-01-01", "2000-01-01")
             // Unsigned 19990 sorts between 1999 and 2000, so neither recorded bound exposes it.
             setLegacyBounds(name, "ts", "1999-01-01 00:00:00", "2000-01-01 00:00:00")
-            computeActual("INSERT INTO $table VALUES (3, DATE '2000-01-01', TIMESTAMP '2000-01-01 00:00:00.000000')")
+            computeActual("INSERT INTO $table VALUES " +
+                    "(3, DATE '2000-01-01', TIMESTAMP '2000-01-01 00:00:00.000000'), " +
+                    "(5, DATE '2000-06-01', TIMESTAMP '2000-06-01 00:00:00.000000'), " +
+                    "(6, DATE '2000-12-31', TIMESTAMP '2000-12-31 23:59:59.999999')")
             assertFileCount(table, 2)
-            assertScan("SELECT count(*) FROM $table", rows = 4, splits = 2)
+            assertScan("SELECT count(*) FROM $table", rows = 6, splits = 2)
             assertScan("SELECT count(*) FROM $table WHERE d >= DATE '2024-01-01'", rows = 1, splits = 1)
             assertScan("SELECT count(*) FROM $table WHERE ts >= TIMESTAMP '2024-01-01 00:00:00.000000'", rows = 1, splits = 1)
 
@@ -112,6 +115,7 @@ class TestDucklakeCrossEngineTimestampStats : AbstractDucklakeStatsFilePruningTe
             val timestamp = DucklakeTimestampValues.timestamp("2024-01-01 00:00:00", TIMESTAMP_MICROS)
             val timestampRange = Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(TIMESTAMP_MICROS, timestamp)), false)
             assertThat(splitPaths(name, timestampRange, "ts", footerInspectionEnabled = false)).containsExactly(actualPath)
+            assertThat(splitPaths(name, timestampRange, "ts", maxFooterInspections = 0)).containsExactly(actualPath)
         }
         finally {
             tryDropTable(table)

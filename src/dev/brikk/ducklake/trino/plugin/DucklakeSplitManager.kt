@@ -425,12 +425,13 @@ class DucklakeSplitManager private constructor(
             val partitionNameMaps: Map<Long, Map<Long, String>> =
                     if (excludedMappingIds.isEmpty()) emptyMap() else nameMapCache.ensurePartitionNames(excludedMappingIds)
             val temporalRisk = if (DucklakeCatalogStatsGuard.isTemporal(column)) {
-                suspectTemporalStats(tableHandle, column, candidate.span, range, activeFileCount, accounting)
+                suspectTemporalStats(tableHandle, column, candidate.span, range,
+                        excludedFiles.mapTo(hashSetOf()) { it.dataFileId }, activeFileCount, accounting)
             }
             else {
                 null
             }
-            val needsGuard = temporalRisk?.let { excludedFiles.any(it::requiresFooter) }
+            val needsGuard = temporalRisk?.let { risk -> excludedFiles.any { risk.requiresFooter(it.dataFileId) } }
                     ?: DucklakeCatalogStatsGuard.requiresGuard(column)
             val guardSession = if (needsGuard) {
                 if (excludedMappingIds.isNotEmpty()) {
@@ -457,7 +458,7 @@ class DucklakeSplitManager private constructor(
                         file.beginSnapshot >= stored.beginSnapshot &&
                         !isHiveMapped &&
                         (guardSession == null || guardSession.canSafelyExclude(
-                                file, column, range, temporalRisk?.requiresFooter(file) == true))
+                                file, column, range, temporalRisk?.requiresFooter(fileId) == true))
             }
 
             if (candidateFileIds.isEmpty()) {
@@ -483,12 +484,8 @@ class DucklakeSplitManager private constructor(
 
     private data class TemporalStatsRisk(
             val suspectFileIds: Set<Long> = emptySet(),
-            val boundsUnverified: Boolean = false,
-            val canMatchHiddenWideYear: Boolean = false) {
-        fun requiresFooter(file: DucklakeDataFile): Boolean {
-            val mayHideWideYear = canMatchHiddenWideYear && file.recordCount > 2
-            return boundsUnverified || file.dataFileId in suspectFileIds || mayHideWideYear
-        }
+            val boundsUnverified: Boolean = false) {
+        fun requiresFooter(fileId: Long): Boolean = boundsUnverified || fileId in suspectFileIds
     }
 
     private fun suspectTemporalStats(
@@ -496,6 +493,7 @@ class DucklakeSplitManager private constructor(
             column: DucklakeColumnHandle,
             span: Range,
             range: ColumnRangePredicate,
+            excludedFileIds: Set<Long>,
             activeFileCount: Int,
             accounting: SplitPlanningAccounting?): TemporalStatsRisk {
         val opaqueLow = !span.isLowUnbounded && range.minValue == null
@@ -509,21 +507,26 @@ class DucklakeSplitManager private constructor(
             val withOpaqueMin = planningReads.probeTemporalStats(
                     table, ColumnRangePredicate(column.columnId, null, "0000-12-31T23:59:59.999999999Z"),
                     activeFileCount, accounting) ?: return TemporalStatsRisk(boundsUnverified = true)
-            suspect += withOpaqueMin
+            withOpaqueMin.filterTo(suspect) { it in excludedFileIds }
         }
         if (range.maxValue != null) {
             // Past every finite catalog-parsable maximum. Matches indicate an unknown or infinite max.
             val withOpaqueMax = planningReads.probeTemporalStats(
                     table, ColumnRangePredicate(column.columnId, "infinity", null), activeFileCount, accounting)
                     ?: return TemporalStatsRisk(boundsUnverified = true)
-            suspect += withOpaqueMax
+            withOpaqueMax.filterTo(suspect) { it in excludedFileIds }
         }
-        // Legacy unsigned wide timestamps could sort between two ordinary years. Hiding a
-        // distinct value from both extrema requires at least three rows, and only the
-        // unbounded upper side can match it when both explicit endpoints are ordinary.
+        // With ordinary predicate endpoints, only an open upper side can match a wide year
+        // that was lost from both lexical extrema in legacy timestamp stats.
         val canMatchHiddenWideYear = span.isHighUnbounded &&
                 column.columnType !is DateType && column.columnType != TIMESTAMP_NANOS
-        return TemporalStatsRisk(suspect, canMatchHiddenWideYear = canMatchHiddenWideYear)
+        if (canMatchHiddenWideYear) {
+            val candidates = excludedFileIds - suspect
+            val proved = planningReads.proveTimestampBoundsHaveNoWideYearGap(
+                    table, range, candidates, activeFileCount, accounting)
+            suspect += candidates - proved
+        }
+        return TemporalStatsRisk(suspect)
     }
 
     /**

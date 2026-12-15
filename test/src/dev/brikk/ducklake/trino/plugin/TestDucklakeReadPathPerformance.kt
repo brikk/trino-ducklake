@@ -174,6 +174,7 @@ class TestDucklakeReadPathPerformance {
                     "readSession" -> (args[0] as Supplier<*>).get()
                     "getSnapshot" -> dev.brikk.ducklake.catalog.DucklakeSnapshot(args[0] as Long, java.time.Instant.EPOCH, 1L, 10L, 10L)
                     "getSpecVersion" -> "1.0"
+                    "isEncrypted" -> false
                     "getDataPath" -> "memory:///"
                     "getSchema" -> DucklakeSchema(1, UUID(0, 1), 1, null, "main", "memory:///", false)
                     "getTableById" -> DucklakeTable(1, UUID(0, 2), 1, null, 1, "t", "memory:///", false)

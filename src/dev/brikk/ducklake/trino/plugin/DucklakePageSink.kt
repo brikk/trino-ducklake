@@ -37,6 +37,8 @@ import org.apache.parquet.schema.MessageType
 import java.io.IOException
 import java.io.OutputStream
 import java.io.UncheckedIOException
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.Optional
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -49,12 +51,7 @@ class DucklakePageSink(
         parquetWriterConfig: ParquetWriterConfig,
         private val trinoVersion: String,
         pageIndexerFactory: PageIndexerFactory,
-        /**
-         * Trino's in-memory sorter, used ONLY when [DucklakeWritableTableHandle.sortColumns] is
-         * non-empty (gated to parquet + unpartitioned + resolvable sort spec in
-         * [DucklakeMetadata]).
-         */
-        private val pageSorter: PageSorter,
+        pageSorter: PageSorter,
         /**
          * Lineage-preserving mode (UPDATE/MERGE rewrites): every page appended to
          * this sink carries ONE extra trailing BIGINT channel holding each row's
@@ -117,13 +114,8 @@ class DucklakePageSink(
                     Optional.empty())
         }
 
-    // Sorted writes buffer the whole INSERT without a local bound; getMemoryUsage() reports it
-    // to the engine. Only unpartitioned Parquet tables with a resolvable sort spec use this path.
-    private val sortColumns: List<DucklakeSortColumn> = handle.sortColumns
-    private val sortingActive: Boolean
-    private val sortTypes: List<Type>
-    private val bufferedPages: MutableList<Page> = mutableListOf()
-    private var bufferedRetainedBytes: Long = 0
+    internal var createSortSpillDirectory: () -> Path = { Files.createTempDirectory("ducklake-sort-") }
+    private val writeSort: DucklakeWriteSort?
 
     internal val activeWriterCount: Int
         get() = activeWriters.size + if (unpartitionedWriter != null) 1 else 0
@@ -181,18 +173,20 @@ class DucklakePageSink(
             this.partitioner = null
         }
 
-        this.sortingActive = sortColumns.isNotEmpty() &&
-                partitioner == null &&
-                FORMAT_PARQUET.equals(fileFormat, ignoreCase = true)
-        // Channel types the PageSorter sees. Mirrors the parquet writer's channel layout: the
-        // catalog columns, plus the trailing synthetic rowid channel in lineage mode. Sort
-        // channels only ever index the leading catalog columns, so the extra channel simply
-        // rides along with each sorted row.
-        this.sortTypes = if (writeRowLineage) columnTypes + BIGINT else columnTypes
+        // The extra lineage channel rides along with the sorted rows, but never acts as a sort key.
+        this.writeSort = if (handle.sortColumns.isNotEmpty()) {
+            if (partitioner != null) {
+                throw TrinoException(StandardErrorCode.NOT_SUPPORTED, "Cannot apply a write sort to partitioned output")
+            }
+            val sortTypes = if (writeRowLineage) columnTypes + BIGINT else columnTypes
+            DucklakeWriteSort(sortTypes, handle.sortColumns, pageSorter) { createSortSpillDirectory() }
+        } else {
+            null
+        }
     }
 
     override fun getMemoryUsage(): Long {
-        var total: Long = bufferedRetainedBytes + completedFragmentsRetainedBytes
+        var total = (writeSort?.retainedBytes ?: 0) + completedFragmentsRetainedBytes
         unpartitionedWriter?.let { total += it.getRetainedBytes() }
         for (writer in activeWriters.values) {
             total += writer.getRetainedBytes()
@@ -214,33 +208,28 @@ class DucklakePageSink(
             return ConnectorPageSink.NOT_BLOCKED
         }
 
-        // Validate unsigned column ranges *before* any bytes hit the Parquet writer — once
-        // the writer has consumed the page, the offending value is already encoded in a
-        // row-group buffer and throwing here would leave a half-written file behind. The
-        // checker is a no-op (zero per-page overhead) when the table has no unsigned
-        // columns, which is the common case.
-        unsignedRangeChecker.validate(page)
-        dateRangeChecker.validate(page)
-
-        if (sortingActive) {
-            // Buffer for the finish()-time global sort. The engine hands the sink fully
-            // materialized pages, so retaining the reference is safe; PageSorter copies the
-            // rows into its own index when we sort.
-            bufferedPages.add(page)
-            bufferedRetainedBytes += page.retainedSizeInBytes
-            return ConnectorPageSink.NOT_BLOCKED
-        }
-
+        var succeeded = false
         try {
-            if (partitioner == null) {
-                appendUnpartitioned(page)
+            // Validate before the page reaches either a sort run or a Parquet writer.
+            unsignedRangeChecker.validate(page)
+            dateRangeChecker.validate(page)
+
+            when {
+                writeSort != null -> writeSort.append(page)
+                partitioner == null -> appendUnpartitioned(page)
+                else -> appendPartitioned(page, partitioner)
             }
-            else {
-                appendPartitioned(page, partitioner)
-            }
+            succeeded = true
         }
         catch (e: IOException) {
             throw UncheckedIOException("Failed to write page", e)
+        }
+        finally {
+            if (!succeeded && writeSort != null) {
+                runCatching { abort() }.onFailure { failure ->
+                    log.warn(failure, "Failed to abort sorted page sink after append failure")
+                }
+            }
         }
 
         return ConnectorPageSink.NOT_BLOCKED
@@ -400,8 +389,11 @@ class DucklakePageSink(
     override fun finish(): CompletableFuture<Collection<Slice>> {
         var succeeded = false
         try {
-            if (sortingActive && bufferedPages.isNotEmpty()) {
-                writeSortedBuffer()
+            writeSort?.let {
+                // Replay one sorted stream through the normal unpartitioned rollover path.
+                // In fragment order, each file continues where the preceding file ended.
+                it.writeSorted(::appendUnpartitioned)
+                it.close()
             }
             closeUnpartitionedWriter()
             while (activeWriters.isNotEmpty()) {
@@ -428,34 +420,6 @@ class DucklakePageSink(
         }
     }
 
-    /**
-     * Sort the buffered pages globally by the resolved prefix and replay them through the normal
-     * unpartitioned write path (which handles lazy writer open and size-based rollover). Writing
-     * in sorted order means each emitted file is internally sorted AND files are emitted
-     * smallest-first, so the whole INSERT is globally sorted even if it rolls over to several
-     * files. Only reached when sorting is active (parquet, unpartitioned).
-     */
-    @Throws(IOException::class)
-    private fun writeSortedBuffer() {
-        val totalPositions: Long = bufferedPages.sumOf { it.positionCount.toLong() }
-        val expectedPositions: Int = totalPositions.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        val sortChannels: List<Int> = sortColumns.map { it.channel }
-        val sortOrders: List<io.trino.spi.connector.SortOrder> = sortColumns.map { it.sortOrder }
-        val sorted: Iterator<Page> = pageSorter.sort(
-                sortTypes,
-                bufferedPages,
-                sortChannels,
-                sortOrders,
-                expectedPositions)
-        // Release the input buffer's accounting up front; the sorter has taken ownership of the
-        // rows and the sorted output is streamed page-by-page below.
-        bufferedPages.clear()
-        bufferedRetainedBytes = 0
-        while (sorted.hasNext()) {
-            appendUnpartitioned(sorted.next())
-        }
-    }
-
     override fun abort() {
         unpartitionedWriter?.let { writer ->
             unpartitionedWriter = null
@@ -469,8 +433,12 @@ class DucklakePageSink(
         }
         completedFragments.clear()
         completedFragmentsRetainedBytes = 0
-        bufferedPages.clear()
-        bufferedRetainedBytes = 0
+        try {
+            writeSort?.close()
+        }
+        catch (e: IOException) {
+            throw UncheckedIOException("Failed to remove sorted spill files", e)
+        }
     }
 
     private fun abortWriter(writer: DucklakeFileWriter) {

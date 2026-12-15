@@ -16,6 +16,8 @@ package dev.brikk.ducklake.trino.plugin
 import io.airlift.slice.Slice
 import io.trino.filesystem.TrinoOutputStream
 import io.trino.parquet.ParquetTypeUtils
+import io.trino.spi.block.BitArrayBlockEncoding
+import io.trino.spi.block.BlockEncoding
 import io.trino.spi.connector.ConnectorMergeSink
 import io.trino.spi.connector.ConnectorMergeTableHandle
 import io.trino.spi.connector.ConnectorMetadata
@@ -72,6 +74,9 @@ abstract class DucklakePageSourceProviderFactorySpi : ConnectorPageSourceProvide
 }
 
 internal object DucklakeTrinoApi {
+    // BOOLEAN uses bit-packed blocks on 484.
+    val additionalSpillBlockEncodings: List<BlockEncoding> = listOf(BitArrayBlockEncoding())
+
     fun arrayElementColumn(elementType: Type, column: ColumnIO): ColumnIO = ParquetTypeUtils.getArrayElementColumn(elementType, column)
 
     /** Parquet format 1.18.1 (Trino 484 BOM) exposes Statistics.nan_count. */

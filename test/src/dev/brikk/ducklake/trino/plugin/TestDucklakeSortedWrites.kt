@@ -13,12 +13,11 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
-import dev.brikk.ducklake.trino.plugin.DucklakeSessionProperties.Companion.DATA_FILE_FORMAT
-import io.trino.Session
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
+import java.sql.Statement
 import java.util.UUID
 
 /**
@@ -122,6 +121,71 @@ class TestDucklakeSortedWrites : AbstractDucklakeCrossEngineTest() {
         finally {
             dropDuckdbTable(fullDuckdb)
         }
+    }
+
+    @Test
+    fun testLargeInsertFromQueryWritesEveryRowInPhysicalSortOrder() {
+        val table = uniqueTable("sorted_large")
+        val fullDuckdb = "ducklake_db.test_schema.$table"
+        try {
+            createDuckdbConnection().use { duck ->
+                duck.createStatement().use { stmt ->
+                    stmt.execute("CREATE TABLE $fullDuckdb (id BIGINT, payload VARCHAR)")
+                    stmt.execute("ALTER TABLE $fullDuckdb SET SORTED BY (id ASC)")
+                }
+            }
+
+            computeActual("""
+                INSERT INTO test_schema.$table
+                SELECT id, rpad(CAST(id AS VARCHAR), 512, 'x')
+                FROM (
+                    SELECT BIGINT '131071' - a * 512 - b AS id
+                    FROM UNNEST(sequence(0, 255)) AS first(a)
+                    CROSS JOIN UNNEST(sequence(0, 511)) AS second(b)
+                )
+            """.trimIndent())
+
+            assertLargeInsertPhysicalRows(table)
+        }
+        finally {
+            dropDuckdbTable(fullDuckdb)
+        }
+    }
+
+    private fun assertLargeInsertPhysicalRows(table: String) {
+        createDuckdbConnection().use { duck ->
+            duck.createStatement().use { stmt ->
+                val paths = parquetFileList(stmt, table)
+                val sql = """
+                    WITH physical_rows AS (
+                        SELECT id, payload, lag(id) OVER (PARTITION BY filename ORDER BY file_row_number) AS prior
+                        FROM read_parquet($paths, filename=true, file_row_number=true)
+                    )
+                    SELECT count(*), count(DISTINCT id), min(id), max(id),
+                        count_if(prior >= id), count_if(payload IS DISTINCT FROM rpad(CAST(id AS VARCHAR), 512, 'x'))
+                    FROM physical_rows
+                """.trimIndent()
+                stmt.executeQuery(sql).use { rows ->
+                    check(rows.next())
+                    assertThat((1..6).map { rows.getLong(it) })
+                            .containsExactly(131072L, 131072L, 0L, 131071L, 0L, 0L)
+                }
+            }
+        }
+    }
+
+    private fun parquetFileList(statement: Statement, table: String): String {
+        val paths = statement.executeQuery(
+                "SELECT data_file FROM ducklake_list_files('ducklake_db', '$table', schema => 'test_schema')")
+                .use { rows ->
+                    buildList {
+                        while (rows.next()) {
+                            add(rows.getString(1))
+                        }
+                    }
+                }
+        assertThat(paths).isNotEmpty()
+        return paths.joinToString(", ", "[", "]") { "'${it.replace("'", "''")}'" }
     }
 
     @Test

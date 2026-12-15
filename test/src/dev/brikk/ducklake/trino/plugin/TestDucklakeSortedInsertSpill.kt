@@ -26,15 +26,20 @@ import io.trino.plugin.hive.parquet.ParquetWriterConfig
 import io.trino.spi.Page
 import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.spi.TrinoException
+import io.trino.spi.block.ArrayBlock
+import io.trino.spi.block.Block
 import io.trino.spi.block.DictionaryBlock
 import io.trino.spi.block.MapBlockBuilder
+import io.trino.spi.block.RunLengthEncodedBlock
 import io.trino.spi.block.VariableWidthBlock
 import io.trino.spi.connector.SortOrder.ASC_NULLS_LAST
 import io.trino.spi.connector.SortOrder.DESC_NULLS_FIRST
+import io.trino.spi.type.ArrayType
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.BooleanType.BOOLEAN
 import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.MapType
+import io.trino.spi.type.Type
 import io.trino.spi.type.TypeOperators
 import io.trino.spi.type.VarcharType.VARCHAR
 import io.trino.testing.TestingConnectorContext
@@ -113,7 +118,7 @@ class TestDucklakeSortedInsertSpill {
         val data = allocate(2 * valueBytes)
         val block = VariableWidthBlock(2, data, intArrayOf(0, valueBytes, 2 * valueBytes), Optional.empty())
 
-        newVarcharSort().use { sort ->
+        newSort(VARCHAR).use { sort ->
             sort.append(Page(block))
             assertThat(scratch).isDirectory()
             assertThat(sort.retainedBytes).isBetween(64 * MIB, 65 * MIB)
@@ -127,7 +132,7 @@ class TestDucklakeSortedInsertSpill {
             val block = largeBackingWithSmallValues(backingMiB).getRegion(1, 1)
             assertThat(block.retainedSizeInBytes).isGreaterThan(backingMiB * MIB)
 
-            newVarcharSort().use { sort ->
+            newSort(VARCHAR).use { sort ->
                 sort.append(Page(block))
                 assertThat(sort.retainedBytes).isLessThan(MIB)
                 assertThat(sortedSmallValues(sort)).containsExactly("a")
@@ -142,13 +147,83 @@ class TestDucklakeSortedInsertSpill {
         val dictionary = DictionaryBlock.create(3, values, intArrayOf(2, 1, 1))
         assertThat(dictionary.retainedSizeInBytes).isGreaterThan(64 * MIB)
 
-        newVarcharSort().use { sort ->
+        newSort(VARCHAR).use { sort ->
             sort.append(Page(dictionary))
             assertThat(sort.retainedBytes).isLessThan(MIB)
             assertThat(sortedSmallValues(sort)).containsExactly("a", "a", "b")
         }
         assertThat(scratch).doesNotExist()
     }
+
+    @Test
+    fun smallNestedSingletonDetachesRunLengthDictionaryBacking() {
+        val block = nestedArrayView()
+        assertThat(readNestedArray(block, 0)).isEqualTo(nestedValue)
+        assertThat(block.retainedSizeInBytes).isGreaterThan(64 * MIB)
+
+        newSort(BIGINT, nestedArrayType).use { sort ->
+            sort.append(Page(longBlock(7), block))
+            assertThat(sort.retainedBytes).isLessThan(MIB)
+            assertThat(sortedNestedRows(sort)).containsExactly(7L to nestedValue)
+        }
+        assertThat(scratch).doesNotExist()
+    }
+
+    @Test
+    fun repeatedNestedRowsFitInOneRunAndKeepNullsAndOrder() {
+        val rowCount = 64
+        val ids = (rowCount - 1 downTo 0).map(Int::toLong).toLongArray()
+        val rows = nestedArrayView().copyWithAppendedNull()
+        val dictionary = DictionaryBlock.create(rowCount, rows, IntArray(rowCount) { nestedRowIndex(ids[it]) })
+        val expected = ids.sorted().map { id -> id to if (nestedRowIndex(id) == 1) null else nestedValue }
+
+        newSort(BIGINT, nestedArrayType).use { sort ->
+            sort.append(Page(longBlock(*ids), dictionary))
+            assertThat(sort.retainedBytes).isLessThan(MIB)
+            assertThat(scratch).doesNotExist()
+            assertThat(sortedNestedRows(sort)).containsExactlyElementsOf(expected)
+        }
+        assertThat(scratch).doesNotExist()
+    }
+
+    private fun nestedArrayView(): ArrayBlock {
+        val values = largeBackingWithSmallValues(64).copyWithAppendedNull()
+        // The large VARCHAR is not selected. The duplicate ID makes the inner
+        // dictionary represent a genuine view rather than a contiguous copy.
+        val dictionary = DictionaryBlock.create(4, values, intArrayOf(1, 3, 2, 1))
+        val inner = ArrayBlock.fromElementBlock(1, Optional.empty(), intArrayOf(0, 4), dictionary)
+        val repeated = RunLengthEncodedBlock.create(inner, 2)
+        return ArrayBlock.fromElementBlock(1, Optional.empty(), intArrayOf(0, 2), repeated)
+    }
+
+    private fun sortedNestedRows(sort: DucklakeWriteSort): List<Pair<Long, List<List<String?>?>?>> = buildList {
+        sort.writeSorted { page ->
+            for (position in 0 until page.positionCount) {
+                add(BIGINT.getLong(page.getBlock(0), position) to readNestedArray(page.getBlock(1), position))
+            }
+        }
+    }
+
+    private fun readNestedArray(block: Block, position: Int): List<List<String?>?>? {
+        if (block.isNull(position)) return null
+        val arrays = nestedArrayType.getObject(block, position)
+        return List(arrays.positionCount) { index ->
+            if (arrays.isNull(index)) null else {
+                val strings = innerArrayType.getObject(arrays, index)
+                List(strings.positionCount) {
+                    if (strings.isNull(it)) null else VARCHAR.getSlice(strings, it).toStringUtf8()
+                }
+            }
+        }
+    }
+
+    private fun longBlock(vararg values: Long): Block {
+        val builder = BIGINT.createFixedSizeBlockBuilder(values.size)
+        values.forEach { BIGINT.writeLong(builder, it) }
+        return builder.build()
+    }
+
+    private fun nestedRowIndex(id: Long): Int = if (id % 3 == 0L) 1 else 0
 
     private fun sortedSmallValues(sort: DucklakeWriteSort): List<String> = buildList {
         sort.writeSorted { page ->
@@ -168,8 +243,8 @@ class TestDucklakeSortedInsertSpill {
                 3, data, intArrayOf(0, largeValueBytes, largeValueBytes + 1, largeValueBytes + 2), Optional.empty())
     }
 
-    private fun newVarcharSort(): DucklakeWriteSort =
-            DucklakeWriteSort(listOf(VARCHAR), listOf(DucklakeSortColumn(0, ASC_NULLS_LAST)),
+    private fun newSort(vararg types: Type): DucklakeWriteSort =
+            DucklakeWriteSort(types.toList(), listOf(DucklakeSortColumn(0, ASC_NULLS_LAST)),
                     TestingConnectorContext().pageSorter) { Files.createDirectory(scratch) }
 
     @Test
@@ -342,6 +417,9 @@ class TestDucklakeSortedInsertSpill {
         private const val PAGES_TO_SPILL = 32
         private const val ROWS_PER_PAGE = 1024
         private const val PAYLOAD_BYTES = 320
+        private val innerArrayType = ArrayType(VARCHAR)
+        private val nestedArrayType = ArrayType(innerArrayType)
+        private val nestedValue = List(2) { listOf("a", null, "b", "a") }
         private val attributesType = MapType(BIGINT, DATE, TypeOperators())
         private val codec = JsonCodec.jsonCodec(DucklakeWriteFragment::class.java)
     }

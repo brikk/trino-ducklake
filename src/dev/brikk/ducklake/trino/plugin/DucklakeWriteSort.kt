@@ -20,7 +20,9 @@ import com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE
 import io.airlift.slice.InputStreamSliceInput
 import io.airlift.slice.OutputStreamSliceOutput
 import io.trino.plugin.hive.util.MergingPageIterator
+import io.trino.plugin.hive.util.SortBuffer.appendPositionTo
 import io.trino.spi.Page
+import io.trino.spi.PageBuilder
 import io.trino.spi.PageSorter
 import io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES
 import io.trino.spi.type.Type
@@ -72,9 +74,17 @@ internal class DucklakeWriteSort(
             val positions = IntArray(rows) { it }
             val compact = page.copyPositions(positions, 0, rows)
             val bytes = compact.retainedSizeInBytes + indexBytes(compact)
-            // Only a detached single row may exceed the run budget.
-            if (rows == 1 || bytes <= MAX_RUN_BYTES) {
+            if (bytes <= MAX_RUN_BYTES) {
                 addToRun(compact, bytes)
+                return
+            }
+            if (rows == 1) {
+                // copyPositions can leave unused backing under nested run-length and dictionary
+                // blocks. Only the typed copy of the selected row may exceed the run budget.
+                val builder = PageBuilder(1, types)
+                appendPositionTo(page, 0, builder)
+                val row = builder.build().also(Page::compact)
+                addToRun(row, row.retainedSizeInBytes + indexBytes(row))
                 return
             }
         }

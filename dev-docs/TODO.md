@@ -127,8 +127,6 @@ Unsupported capability that fails loudly, missing work bounds, or missing covera
 
 ### Bounds and performance
 
-- [ ] RV-25d: Puffin CRC is checked after decoding, and the per-snapshot map is still boxed
-  (`DucklakePuffinDeleteReader`).
 - [ ] RV-25e: each change-feed unit (one per origin or deletion snapshot) opens its own scan of
   the file. Scan each file once; bound change-feed startup memory and time while keeping
   cross-window update pairing.

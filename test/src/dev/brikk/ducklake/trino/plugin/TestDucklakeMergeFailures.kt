@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import com.sun.management.ThreadMXBean
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeDeleteFragment
 import dev.brikk.ducklake.catalog.DucklakeWriteFragment
@@ -48,11 +49,16 @@ import org.apache.parquet.format.CompressionCodec
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.roaringbitmap.RoaringBitmap
 import java.io.IOException
 import java.io.UncheckedIOException
+import java.lang.management.ManagementFactory
 import java.lang.reflect.Proxy
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Optional
 import java.util.concurrent.CompletableFuture
+import java.util.zip.CRC32
 
 class TestDucklakeMergeFailures {
     @Test
@@ -133,7 +139,9 @@ class TestDucklakeMergeFailures {
         ParquetWriter(fs.newOutputFile(legacy).create(), schema.messageType, schema.primitiveTypes,
             ParquetWriterOptions.builder().build(), CompressionCodec.ZSTD, "test", Optional.empty(), Optional.empty())
             .use { it.write(Page(rows.build())) }
-        fs.newOutputFile(puffin).create().use { it.write(DucklakePuffinDeleteWriter.encodeBlob(listOf(2L, high + 1))) }
+        fs.newOutputFile(puffin).create().use {
+            DucklakePuffinDeleteWriter.writeBlob(DucklakeLongSet.copyOf(listOf(2L, high + 1)), it)
+        }
 
         val fixture = Fixture(recordCount = high + 10, rowIdStart = 100, priorDeletes = listOf(legacy.toString(), puffin.toString()))
         for (writeDeletionVectors in listOf(false, true)) {
@@ -151,6 +159,80 @@ class TestDucklakeMergeFailures {
             assertThat(positions).containsExactly(1L, 2L, high, high + 1, high + 2)
             assertThat(fragment.deleteCount).isEqualTo(5L)
             assertThat(fragment.newDeleteCount).isEqualTo(2L)
+        }
+    }
+
+    @Test
+    fun oneNewDeleteDoesNotExpandABillionPositionPuffinRun() {
+        val runEnd = 1L shl 30
+        val prior = Location.of("memory:///table/large-prior.puffin")
+        val fs = MemoryFileSystem()
+        val run = RoaringBitmap().apply { add(0L, runEnd) }
+        val checkedSize = 16 + run.serializedSizeInBytes()
+        val blob = ByteBuffer.allocate(checkedSize + 8)
+        // Seed an existing wire-format vector directly, independent of the writer under test.
+        blob.putInt(checkedSize).putInt(0xd1d33964.toInt())
+        blob.order(ByteOrder.LITTLE_ENDIAN).putLong(1L).putInt(0)
+        run.serialize(blob)
+        val crc = CRC32().apply { update(blob.array(), 4, checkedSize) }
+        blob.order(ByteOrder.BIG_ENDIAN).putInt(crc.value.toInt())
+        fs.newOutputFile(prior).create().use { it.write(blob.array()) }
+
+        val memory = mutableListOf<Long>()
+        val fixture = Fixture(recordCount = runEnd + 3, priorDeletes = listOf(prior.toString()))
+        val sink = fixture.sink(fileSystem = fs, writeDeletionVectors = true, reportMemory = { memory.add(it) })
+        sink.storeMergedRows(deletePage(runEnd + 1))
+        // The entire finish path is synchronous. Total allocations also bound the temporary peak.
+        val allocations = (ManagementFactory.getThreadMXBean() as ThreadMXBean)
+        allocations.isThreadAllocatedMemoryEnabled = true
+        val thread = Thread.currentThread().threadId()
+        val before = allocations.getThreadAllocatedBytes(thread)
+        val result = sink.finish().get()
+        val allocated = allocations.getThreadAllocatedBytes(thread) - before
+        assertThat(allocated).`as`("bytes allocated by cumulative Puffin finish").isBetween(1L, 32L * 1024 * 1024)
+        assertThat(memory.max()).isLessThan(8L * 1024 * 1024)
+        assertThat(memory.last()).isZero()
+
+        val tagged = DucklakeMergeFragment.fromSlice(result.single())
+        val fragment = fixture.deleteCodec.fromJson(tagged.payload)
+        assertThat(fragment.deleteCount).isEqualTo(runEnd + 1)
+        assertThat(fragment.newDeleteCount).isEqualTo(1L)
+        assertThat(fragment.fileSizeBytes).isLessThan(256L * 1024)
+        val path = Location.of("memory:///table/${fragment.path}")
+        assertThat(fs.newInputFile(path).length()).isEqualTo(fragment.fileSizeBytes)
+        val actual = DucklakePuffinDeleteReader.readDeletedPositions(fs.newInputFile(path))
+        val expected = DucklakeLongSet().apply {
+            addRange(0, runEnd)
+            addLong(runEnd + 1)
+        }
+        assertThat(actual.longCardinality).isEqualTo(runEnd + 1)
+        assertThat(expected.subtract(actual).isEmpty()).isTrue()
+        assertThat(actual.containsLong(runEnd)).isFalse()
+    }
+
+    @Test
+    fun puffinFailureAfterWritingOneBufferAbortsTheStream() {
+        val fs = FailureTrackingFileSystem()
+        val failure = IOException("second Puffin buffer failed")
+        var writes = 0
+        fs.writeFailureFor = { if (++writes == 2) failure else null }
+        val memory = mutableListOf<Long>()
+        val sink = Fixture(recordCount = 100_000).sink(
+            fileSystem = fs, writeDeletionVectors = true, reportMemory = { memory.add(it) })
+        storeLargeDelete(sink)
+
+        assertThatThrownBy { sink.finish() }.isInstanceOf(UncheckedIOException::class.java).hasCause(failure)
+        sink.abort()
+        assertThat(writes).isEqualTo(2)
+        assertThat(memory.last()).isZero()
+        val opened = fs.openedOutputs.single()
+        assertThat(fs.deleted).isEmpty()
+        if (DucklakeTrinoApi.supportsOutputStreamAbort) {
+            assertThat(fs.abortedOutputs).containsExactly(opened)
+            assertThat(fs.closedOutputs).isEmpty()
+            assertThat(fs.newInputFile(opened).exists()).isFalse()
+        } else {
+            assertThat(fs.closedOutputs).containsExactly(opened)
         }
     }
 

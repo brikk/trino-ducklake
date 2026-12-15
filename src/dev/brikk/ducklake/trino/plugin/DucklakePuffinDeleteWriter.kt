@@ -13,10 +13,12 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
-import org.roaringbitmap.RoaringBitmap
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.io.BufferedOutputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.util.zip.CRC32
+import java.util.zip.CheckedOutputStream
 
 /**
  * Encoder counterpart to [DucklakePuffinDeleteReader]: serializes a set of file-local deleted row
@@ -27,45 +29,32 @@ import java.util.zip.CRC32
  * the full layout. Both Trino and DuckDB read what this produces.
  */
 object DucklakePuffinDeleteWriter {
-    private val DELETION_VECTOR_MAGIC = byteArrayOf(0xD1.toByte(), 0xD3.toByte(), 0x39.toByte(), 0x64.toByte())
+    internal const val OUTPUT_BUFFER_BYTES = 8192
+    private val DELETION_VECTOR_MAGIC = 0xd1d33964.toInt()
 
     /**
-     * Serialize [positions] (file-local row offsets) into a bare deletion-vector blob. Positions are
-     * grouped by their high 32 bits into per-chunk Roaring bitmaps, exactly as DuckLake groups them;
-     * a single position reconstructs as `(high_bits << 32) | (low & 0xFFFFFFFF)` on read.
+     * Writes a bare deletion vector, returning its exact file length without closing [output].
+     * The little-endian count, high words and Roaring32 bodies are the portable Roaring64 format.
      */
-    fun encodeBlob(positions: Collection<Long>): ByteArray {
-        // Group low 32 bits by high 32 bits (sorted high keys keep output deterministic; the reader
-        // is order-independent). runOptimize so the serialized size matches what readSafe expects.
-        val byHigh = sortedMapOf<Int, RoaringBitmap>()
-        fun addPosition(p: Long) {
-            val high = (p shr 32).toInt()
-            byHigh.getOrPut(high) { RoaringBitmap() }.add((p and 0xFFFFFFFFL).toInt())
-        }
-        if (positions is DucklakeLongSet) positions.forEachLong { addPosition(it) }
-        else positions.forEach(::addPosition)
+    @Throws(IOException::class)
+    fun writeBlob(positions: DucklakeLongSet, output: OutputStream): Long {
+        positions.optimizeRuns()
+        // The size prefix precedes the payload. Count serialized container bytes without buffering
+        // them or depending on Roaring's global (legacy vs portable) serialization mode.
+        val counter = DataOutputStream(OutputStream.nullOutputStream())
+        positions.writePortable(counter)
+        val checksummedLength = Math.addExact(Int.SIZE_BYTES, counter.size())
+        val fileSize = Math.addExact(2 * Int.SIZE_BYTES, checksummedLength)
 
-        var bitmapsTotal = 0
-        for (rb in byHigh.values) {
-            rb.runOptimize()
-            bitmapsTotal = Math.addExact(bitmapsTotal, Math.addExact(4, rb.serializedSizeInBytes()))
-        }
-        // vector_size counts magic + bitmap_count + bitmaps (everything between vector_size and CRC).
-        val checksummedLength = Math.addExact(4 /*magic*/ + 8 /*bitmap_count*/, bitmapsTotal)
-        val total = Math.addExact(4 /*vector_size*/ + 4 /*CRC*/, checksummedLength)
-
-        val buf = ByteBuffer.allocate(total)
-        buf.order(ByteOrder.BIG_ENDIAN).putInt(checksummedLength)
-        val checksummedStart = buf.position()
-        buf.put(DELETION_VECTOR_MAGIC)
-        buf.order(ByteOrder.LITTLE_ENDIAN).putLong(byHigh.size.toLong())
-        for ((key, bitmap) in byHigh) {
-            buf.putInt(key)
-            bitmap.serialize(buf)
-        }
+        val buffer = BufferedOutputStream(output, OUTPUT_BUFFER_BYTES)
+        val framing = DataOutputStream(buffer)
         val crc = CRC32()
-        crc.update(buf.array(), checksummedStart, buf.position() - checksummedStart)
-        buf.order(ByteOrder.BIG_ENDIAN).putInt(crc.value.toInt())
-        return buf.array()
+        val body = DataOutputStream(CheckedOutputStream(buffer, crc))
+        framing.writeInt(checksummedLength)
+        body.writeInt(DELETION_VECTOR_MAGIC)
+        positions.writePortable(body)
+        framing.writeInt(crc.value.toInt())
+        buffer.flush()
+        return fileSize.toLong()
     }
 }

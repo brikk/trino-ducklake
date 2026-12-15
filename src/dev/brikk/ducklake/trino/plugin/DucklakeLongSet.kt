@@ -15,6 +15,7 @@ package dev.brikk.ducklake.trino.plugin
 
 import org.roaringbitmap.longlong.Roaring64NavigableMap
 import java.io.DataInput
+import java.io.DataOutput
 
 /** Roaring32 containers per high word; the Set view is only for catalog/wire compatibility. */
 class DucklakeLongSet private constructor(private val bitmap: Roaring64NavigableMap) : AbstractMutableSet<Long>() {
@@ -56,6 +57,11 @@ class DucklakeLongSet private constructor(private val bitmap: Roaring64Navigable
     fun subtract(other: DucklakeLongSet): DucklakeLongSet = copy().also { it.bitmap.andNot(other.bitmap) }
     fun addRange(start: Long, end: Long) = bitmap.addRange(start, end)
     internal fun lastLong(): Long = bitmap.last()
+    internal fun optimizeRuns() {
+        bitmap.runOptimize()
+    }
+
+    internal fun writePortable(output: DataOutput) = bitmap.serializePortable(output)
     @PublishedApi
     internal fun longIterator() = bitmap.longIterator
     inline fun forEachLong(action: (Long) -> Unit) {

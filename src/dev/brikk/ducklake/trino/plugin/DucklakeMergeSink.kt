@@ -261,6 +261,8 @@ open class DucklakeMergeSink(
             var retained = retainedMemory()
             while (deletes.hasNext()) {
                 val (dataFileId, positions) = deletes.next()
+                // Puffin can compact these containers in place when there are no prior deletes.
+                val positionsBytes = positions.getRetainedSizeInBytes()
                 try {
                     val fragment = writeDeleteFile(dataFileId, positions, retained)
                     fragments.add(DucklakeMergeFragment(
@@ -270,7 +272,7 @@ open class DucklakeMergeSink(
                     throw UncheckedIOException("Failed to write delete file for data file $dataFileId", e)
                 }
                 deletes.remove()
-                retained -= positions.getRetainedSizeInBytes()
+                retained -= positionsBytes
                 reportMemory(retained)
             }
 
@@ -373,14 +375,14 @@ open class DucklakeMergeSink(
             retained: Long): DucklakeDeleteFragment {
         val fileName = "ducklake-delete-" + UUID.randomUUID() + ".puffin"
         val filePath: Location = Location.of(mergeHandle.insertHandle.tableDataPath).appendPath(fileName)
-        val blob: ByteArray = DucklakePuffinDeleteWriter.encodeBlob(unionPositions)
-        reportMemory(retained + blob.size)
+        reportMemory(retained + DucklakePuffinDeleteWriter.OUTPUT_BUFFER_BYTES)
         var trackedStream: AbortableOutputStream? = null
         var completed = false
+        val fileSize: Long
         try {
             val stream = AbortableOutputStream(fileSystem.newOutputFile(filePath).create())
             trackedStream = stream
-            stream.write(blob)
+            fileSize = DucklakePuffinDeleteWriter.writeBlob(unionPositions, stream)
             stream.close()
             completed = true
         }
@@ -393,7 +395,7 @@ open class DucklakeMergeSink(
                 filePath, totalPositions, newDeleteCount, dataFileId)
         // footer_size = 0: a puffin file has no parquet footer (the reader reads the whole file);
         // the catalog maps 0 to SQL NULL.
-        return DucklakeDeleteFragment(dataFileId, fileName, totalPositions, blob.size.toLong(), 0L, newDeleteCount, "puffin")
+        return DucklakeDeleteFragment(dataFileId, fileName, totalPositions, fileSize, 0L, newDeleteCount, "puffin")
     }
 
     @Throws(IOException::class)

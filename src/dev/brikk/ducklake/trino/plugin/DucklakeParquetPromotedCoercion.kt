@@ -70,6 +70,7 @@ import java.util.Locale
  *  - unsigned `INT32` (`INTEGER(8/16/32, false)`) -> `BIGINT` (avoiding signed sign-extension)
  *  - unsigned `INT32` / `INT64` (`INTEGER(8/16/32/64, false)`) -> wide `DECIMAL(p, s)` (including
  *    `DECIMAL(20, 0)` for DuckLake `uint64`)
+ *  - signed `INT32` / `INT64` -> `DECIMAL(p, s)` (including `DECIMAL(38, 0)` for DuckLake `int128`)
  *  - signed/unsigned `INT32` / `INT64` -> `REAL` / `DOUBLE`
  *  - UTF-8 wide-integer storage -> `REAL` / `DOUBLE`
  *  - `INT32 (DATE)` -> `TIMESTAMP(p)` (all short and long precisions)
@@ -152,9 +153,8 @@ internal object DucklakeParquetPromotedCoercion {
      * materialize [targetType], or `null` when `trino-parquet` reads the pair natively (or when
      * the mismatch is not a supported conversion and should fail in `ColumnReaderFactory`).
      *
-     * Throws `NOT_SUPPORTED` explicitly when an unsigned Parquet integer targets a signed integer
-     * or `DECIMAL` type too narrow to hold its full unsigned range, preventing silent fallback to
-     * `trino-parquet`'s signed decoders (such as `INT32 -> short DECIMAL`).
+     * Throws `NOT_SUPPORTED` explicitly when a target cannot represent the full source integer
+     * range, preventing silent fallback to `trino-parquet`'s signed or unscaled decimal decoders.
      */
     fun primitiveCoercion(targetType: Type, physicalType: PrimitiveType): DucklakeBlockCoercion? {
         val primitiveName = physicalType.primitiveTypeName
@@ -165,6 +165,7 @@ internal object DucklakeParquetPromotedCoercion {
         return when (targetType) {
             TINYINT, SMALLINT, INTEGER, BIGINT -> integerTargetCoercion(targetType, physicalType)
             is DecimalType -> unsignedIntToDecimalCoercion(targetType, physicalType)
+                    ?: signedIntToDecimalCoercion(targetType, physicalType)
             REAL -> numericToFloatingCoercion(REAL, primitiveName, annotation)
             DOUBLE -> numericToFloatingCoercion(DOUBLE, primitiveName, annotation)
             is TimestampType -> dateToTimestampCoercion(targetType, primitiveName, annotation)
@@ -225,6 +226,40 @@ internal object DucklakeParquetPromotedCoercion {
             PrimitiveTypeName.INT32 -> UnsignedInt32ToDecimal(intAnnotation.bitWidth, targetType)
             else -> UnsignedInt64ToDecimal(targetType)
         }
+    }
+
+    private fun signedIntToDecimalCoercion(
+            targetType: DecimalType,
+            physicalType: PrimitiveType): DucklakeBlockCoercion? {
+        val physicalWidth = when (physicalType.primitiveTypeName) {
+            PrimitiveTypeName.INT32 -> 32
+            PrimitiveTypeName.INT64 -> 64
+            else -> return null
+        }
+        val bitWidth = when (val annotation = physicalType.logicalTypeAnnotation) {
+            null -> physicalWidth
+            is IntLogicalTypeAnnotation -> {
+                if (!annotation.isSigned) return null
+                annotation.bitWidth
+            }
+            else -> return null
+        }
+        val requiredDigits = when {
+            physicalWidth == 32 && bitWidth == 8 -> 3
+            physicalWidth == 32 && bitWidth == 16 -> 5
+            physicalWidth == 32 && bitWidth == 32 -> 10
+            physicalWidth == 64 && bitWidth == 64 -> 19
+            else -> return null
+        }
+        val integerDigits = targetType.precision - targetType.scale
+        if (integerDigits < requiredDigits) {
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    "Cannot read signed Parquet column '${physicalType.name}' ($physicalType) as $targetType: " +
+                            "target has $integerDigits integer digits, requires at least $requiredDigits")
+        }
+        val readType = if (physicalWidth == 32) INTEGER else BIGINT
+        return SignedIntToDecimal(readType, targetType, bitWidth)
     }
 
     private fun unsupportedUnsignedTarget(
@@ -609,6 +644,36 @@ internal object DucklakeParquetPromotedCoercion {
         override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
             if (source.isNull(position)) builder.appendNull()
             else targetType.writeObject(builder, unsignedLongToInt128(BIGINT.getLong(source, position), scaleFactor))
+        }
+    }
+
+    private class SignedIntToDecimal(
+            override val readType: Type,
+            override val targetType: DecimalType,
+            bitWidth: Int) : DucklakeBlockCoercion {
+        private val signedMax = Long.MAX_VALUE shr (Long.SIZE_BITS - bitWidth)
+        private val signedRange = (-signedMax - 1)..signedMax
+        private val scaleFactor = BigInteger.TEN.pow(targetType.scale)
+        private val shortScaleFactor = if (targetType.isShort) scaleFactor.longValueExact() else 1L
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+                return
+            }
+            val value = readType.getLong(source, position)
+            if (value !in signedRange) {
+                throw TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Parquet integer $value is outside its declared signed range")
+            }
+            // The full signed source range fits in precision - scale digits (checked at planning).
+            if (targetType.isShort) {
+                targetType.writeLong(builder, value * shortScaleFactor)
+            }
+            else {
+                val unscaled = if (targetType.scale == 0) Int128.valueOf(value)
+                else Int128.valueOf(BigInteger.valueOf(value).multiply(scaleFactor))
+                targetType.writeObject(builder, unscaled)
+            }
         }
     }
 

@@ -416,17 +416,14 @@ class TestDucklakeDecodedValueConverter {
             )
         }.hasMessageContaining("exceeds historical Trino DECIMAL(38, 0) precision")
 
-        // Unsupported promotions whose historical Parquet type cannot be read at current schema are refused.
-        val badHist = listOf(col(1, "id", "int32"), col(2, "v", "int32"))
-        val badCurr = listOf(col(1, "id", "int32"), col(2, "v", "int128"))
+        // A signed INT32 file is readable as HUGEINT, but not as a decimal with too few integer digits.
+        val intHist = listOf(col(1, "id", "int32"), col(2, "v", "int32"))
+        val wideCurr = listOf(col(1, "id", "int32"), col(2, "v", "int128"))
+        val narrowCurr = listOf(col(1, "id", "int32"), col(2, "v", "decimal(11,2)"))
+        val intRows = listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(1, 42)))
+        DucklakeFlushSchemaPlanner.validateWriteColumns(intHist, intHist, wideCurr, intRows, converter)
         assertThatThrownBy {
-            DucklakeFlushSchemaPlanner.validateWriteColumns(
-                badHist,
-                badHist,
-                badCurr,
-                listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(1, 42))),
-                converter,
-            )
+            DucklakeFlushSchemaPlanner.validateWriteColumns(intHist, intHist, narrowCurr, intRows, converter)
         }.isInstanceOfSatisfying(io.trino.spi.TrinoException::class.java) {
             assertThat(it.errorCode).isEqualTo(io.trino.spi.StandardErrorCode.NOT_SUPPORTED.toErrorCode())
         }

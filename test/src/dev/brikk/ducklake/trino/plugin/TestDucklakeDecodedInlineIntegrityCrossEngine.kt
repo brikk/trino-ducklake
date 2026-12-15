@@ -22,6 +22,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
+import java.math.BigDecimal
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
@@ -29,6 +30,75 @@ import java.sql.DriverManager
 @Execution(ExecutionMode.SAME_THREAD)
 internal class TestDucklakeDecodedInlineIntegrityCrossEngine : AbstractDucklakeDecodedInlineFlushTest() {
     override fun isolatedCatalogName(): String = "decoded-inline-integrity"
+
+    @Test
+    fun signedIntegersFlushedAfterTwoPromotionsRemainExactAtHugeintSnapshot() {
+        val bare = "int_hugeint_double_history"
+        val table = "test_schema.$bare"
+        try {
+            val insertedAt: Long
+            val hugeintAt: Long
+            createDuckdbConnection().use { conn ->
+                conn.createStatement().use { st ->
+                    st.execute("CREATE TABLE ducklake_db.$table (id INT, v INT, b BIGINT, n STRUCT(v INT, b BIGINT))")
+                    st.execute("CALL ducklake_db.set_option('data_inlining_row_limit', 100, " +
+                        "schema => 'test_schema', table_name => '$bare')")
+                    st.execute(
+                        """
+                        INSERT INTO ducklake_db.$table VALUES
+                            (1, -2147483648, '-9223372036854775808'::BIGINT,
+                             {'v': -2147483648, 'b': '9223372036854775807'::BIGINT}),
+                            (2, 2147483647, '9223372036854775807'::BIGINT,
+                             {'v': 2147483647, 'b': '-9223372036854775808'::BIGINT}),
+                            (3, NULL, NULL, NULL)
+                        """.trimIndent(),
+                    )
+                    insertedAt = latestSnapshot()
+                    fun promote(type: String) {
+                        st.execute("ALTER TABLE ducklake_db.$table ALTER v TYPE $type")
+                        st.execute("ALTER TABLE ducklake_db.$table ALTER b TYPE $type")
+                        st.execute("ALTER TABLE ducklake_db.$table ALTER n TYPE STRUCT(v $type, b $type)")
+                    }
+                    promote("HUGEINT")
+                    hugeintAt = latestSnapshot()
+                    promote("DOUBLE")
+                }
+            }
+            val currentAt = latestSnapshot()
+            val columns = "id, v, b, n.v, n.b"
+            val original = "SELECT $columns FROM $table FOR VERSION AS OF $insertedAt ORDER BY id"
+            val intermediate = "SELECT $columns FROM $table FOR VERSION AS OF $hugeintAt ORDER BY id"
+            val current = "SELECT $columns FROM $table ORDER BY id"
+            val cdc = "SELECT $columns FROM TABLE(ducklake.system.table_insertions('test_schema', '$bare', " +
+                "$insertedAt, $currentAt)) ORDER BY id"
+            val originalExact = duckdbRows("SELECT $columns FROM ducklake_db.$table AT (VERSION => $insertedAt) ORDER BY id")
+            val hugeintExact = duckdbRows(
+                "SELECT id, v::DECIMAL(38,0), b::DECIMAL(38,0), n.v::DECIMAL(38,0), n.b::DECIMAL(38,0) " +
+                    "FROM ducklake_db.$table AT (VERSION => $hugeintAt) ORDER BY id",
+            )
+            val promoted = duckdbRows("SELECT $columns FROM ducklake_db.$table ORDER BY id")
+
+            assertRowsStayedInlined(bare, 3L)
+            assertThat(computeActual(original).materializedRows.map { it.fields }).isEqualTo(originalExact)
+            assertThat(computeActual(intermediate).materializedRows.map { it.fields }).isEqualTo(hugeintExact)
+            assertThat(computeActual(current).materializedRows.map { it.fields }).isEqualTo(promoted)
+            assertThat(computeActual(cdc).materializedRows.map { it.fields }).isEqualTo(promoted)
+
+            computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bare')")
+            assertRowsWrittenToParquet(bare)
+            assertThat(computeActual(original).materializedRows.map { it.fields }).isEqualTo(originalExact)
+            assertThat(computeActual(intermediate).materializedRows.map { it.fields }).isEqualTo(hugeintExact)
+            assertThat(computeActual(current).materializedRows.map { it.fields }).isEqualTo(promoted)
+            assertThat(computeActual(cdc).materializedRows.map { it.fields }).isEqualTo(promoted)
+            assertThat(duckdbRows("SELECT $columns FROM ducklake_db.$table ORDER BY id")).isEqualTo(promoted)
+            assertThat(computeScalar(
+                "SELECT b FROM $table FOR VERSION AS OF $hugeintAt WHERE v = DECIMAL '-2147483648'",
+            )).isEqualTo(BigDecimal("-9223372036854775808"))
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
 
     @Test
     fun duplicateNaNKeysAreRejectedWithoutFlushing() = assertDuplicateKeysRefused(

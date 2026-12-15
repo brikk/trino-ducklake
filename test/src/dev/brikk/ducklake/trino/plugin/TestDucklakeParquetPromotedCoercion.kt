@@ -62,6 +62,46 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Optional
 
+internal class TestDucklakeSignedDecimalPromotedCoercion {
+    @Test
+    fun signedIntegersToDecimalScaleExactlyAndRefuseNarrowTargets() {
+        val int32 = Types.optional(PrimitiveTypeName.INT32).named("i")
+        val int64 = Types.optional(PrimitiveTypeName.INT64)
+                .`as`(LogicalTypeAnnotation.intType(64, true)).named("b")
+        val short = DecimalType.createDecimalType(12, 2)
+        val wide = DecimalType.createDecimalType(38, 19)
+        val shortCoercion = DucklakeParquetPromotedCoercion.primitiveCoercion(short, int32)!!
+        val wideCoercion = DucklakeParquetPromotedCoercion.primitiveCoercion(wide, int64)!!
+        assertThat(shortCoercion.readType).isEqualTo(INTEGER)
+        assertThat(wideCoercion.readType).isEqualTo(BIGINT)
+        val ints = INTEGER.createBlockBuilder(null, 3)
+        INTEGER.writeLong(ints, Int.MIN_VALUE.toLong())
+        INTEGER.writeLong(ints, Int.MAX_VALUE.toLong())
+        ints.appendNull()
+        val longs = BIGINT.createBlockBuilder(null, 3)
+        BIGINT.writeLong(longs, Long.MIN_VALUE)
+        BIGINT.writeLong(longs, Long.MAX_VALUE)
+        longs.appendNull()
+
+        val shortBlock = shortCoercion.coerce(ints.build())
+        val wideBlock = wideCoercion.coerce(longs.build())
+        assertThat(short.getLong(shortBlock, 0)).isEqualTo(-214_748_364_800L)
+        assertThat(short.getLong(shortBlock, 1)).isEqualTo(214_748_364_700L)
+        assertThat(wide.getObject(wideBlock, 0)).isEqualTo(Int128.valueOf("-92233720368547758080000000000000000000"))
+        assertThat(wide.getObject(wideBlock, 1)).isEqualTo(Int128.valueOf("92233720368547758070000000000000000000"))
+        assertThat(shortBlock.isNull(2)).isTrue()
+        assertThat(wideBlock.isNull(2)).isTrue()
+
+        val narrowTargets = listOf(DecimalType.createDecimalType(11, 2) to int32, DecimalType.createDecimalType(38, 20) to int64)
+        for ((target, physical) in narrowTargets) {
+            assertThatThrownBy { DucklakeParquetPromotedCoercion.primitiveCoercion(target, physical) }
+                    .isInstanceOfSatisfying(TrinoException::class.java) {
+                        assertThat(it.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                    }
+        }
+    }
+}
+
 class TestDucklakeParquetPromotedCoercion {
     private val typeOperators = TypeOperators()
 
@@ -259,7 +299,7 @@ class TestDucklakeParquetPromotedCoercion {
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsTs, tsLeaf, 0, TIMESTAMP_TZ_MICROS)).isTrue()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, int32Leaf, 0, BIGINT)).isTrue()
 
-        // Unsigned INT32/INT64 and unannotated integer leaves under DECIMAL(20,0) must skip worker pushdown,
+        // Integer leaves read as DECIMAL(20,0) must skip worker pushdown,
         // while genuine Parquet DECIMAL(20,0) leaves remain prunable.
         val uint32Leaf = Types.optional(PrimitiveTypeName.INT32)
                 .`as`(LogicalTypeAnnotation.intType(32, false)).named("v")
@@ -275,6 +315,7 @@ class TestDucklakeParquetPromotedCoercion {
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, uint32Leaf, 0, BIGINT)).isFalse()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt64, uint64Leaf, 0, dec20)).isFalse()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, uint32Leaf, 0, dec20)).isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, int32Leaf, 0, dec20)).isFalse()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt64, int64Leaf, 0, dec20)).isFalse()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsDec20, dec20Leaf, 0, dec20)).isTrue()
     }

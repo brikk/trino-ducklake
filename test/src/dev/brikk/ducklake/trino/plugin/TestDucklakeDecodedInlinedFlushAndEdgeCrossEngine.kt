@@ -538,40 +538,6 @@ internal class TestDucklakeDecodedInlinedFlushAndEdgeCrossEngine : AbstractDuckl
     }
 
     @Test
-    fun flushRefusesUnsupportedPromotionWithoutCreatingUnreadableFiles() {
-        val bare = "prom_refuse_int_hugeint"
-        val table = "test_schema.$bare"
-        try {
-            val sPreAlter: Long
-            createDuckdbConnection().use { conn ->
-                conn.createStatement().use { st ->
-                    st.execute("CREATE TABLE ducklake_db.$table (id INT, v INT)")
-                    st.execute(
-                        "CALL ducklake_db.set_option('data_inlining_row_limit', 100, " +
-                            "schema => 'test_schema', table_name => '$bare')",
-                    )
-                    st.execute("INSERT INTO ducklake_db.$table VALUES (1, 42)")
-                    sPreAlter = latestSnapshot()
-                    st.execute("ALTER TABLE ducklake_db.$table ALTER v TYPE HUGEINT")
-                }
-            }
-            assertRowsStayedInlined(bare, 1L)
-
-            assertTrinoExceptionThrownBy {
-                computeActual("CALL ducklake.system.flush_inlined_data(schema_name => 'test_schema', table_name => '$bare')")
-            }.hasErrorCode(NOT_SUPPORTED)
-                .hasMessageContaining("not readable as")
-
-            // No unreadable Parquet file was created; rows stayed inlined and pre-alter time-travel still works.
-            assertRowsStayedInlined(bare, 1L)
-            assertThat(computeScalar("SELECT v FROM $table FOR VERSION AS OF $sPreAlter")).isEqualTo(42)
-        }
-        finally {
-            tryDropTable(table)
-        }
-    }
-
-    @Test
     fun catalog021MalformedQuotedBlobSignedNanAndBinary32RealAcrossReadCdcAndFlush() {
         val bareFloat = "cat021_nan_b32"
         val bareBadBlob = "cat021_bad_blob"

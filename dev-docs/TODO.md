@@ -17,9 +17,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 - [ ] RV-20c: BCE and five-digit-year temporal bounds compare lexically. Add a test; compare
   chronologically.
-- [ ] Q-06 upgrade verification: connector decoding, footer validation and worker guards
-  landed in 1448b0f, and catalog 0.20.0 contains range-pruning guard 3337069. Run the legacy
-  contradictory-statistics upgrade regression against the adopted release before closing.
 - [ ] RV-G08: 1.0 inline reads and `flush_inlined_data` still parse raw JDBC values, which is
   backend-sensitive (typed CAST strings); only 1.1 catalogs use the decoded API
   (`DucklakeInlinedRowCodec`). Move both to decoded catalog values.

@@ -127,7 +127,6 @@ Unsupported capability that fails loudly, missing work bounds, or missing covera
 
 ### Bounds and performance
 
-- [ ] RV-25b: sorted INSERT buffers the whole input and sorts at finish without spill.
 - [ ] RV-25c: MERGE keeps positions as boxed lists, full lineage arrays, a `TreeSet` union and
   one delete page per file (`DucklakeMergeSink`). Use bitmaps and chunked output.
 - [ ] RV-25d: Puffin CRC is checked after decoding, and the per-snapshot map is still boxed

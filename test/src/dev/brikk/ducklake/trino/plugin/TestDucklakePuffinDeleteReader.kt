@@ -13,12 +13,14 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import com.sun.management.ThreadMXBean
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.roaringbitmap.RoaringBitmap
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.lang.management.ManagementFactory
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.TreeMap
@@ -117,12 +119,70 @@ class TestDucklakePuffinDeleteReader {
     }
 
     @Test
+    fun crcIsCheckedBeforeEitherBitmapDecoder() {
+        for (bitmaps in listOf(mapOf(0 to longArrayOf(1)), mapOf(0 to longArrayOf(1), 1 to longArrayOf(2)))) {
+            val blob = buildBlob(bitmaps)
+            assertThat(DucklakePuffinDeleteReader.decodeBlob(blob)).hasSize(bitmaps.size)
+
+            // Same structural bounds, but neither Roaring decoder can consume a zero cookie.
+            ByteBuffer.wrap(blob).putInt(20, 0)
+            assertThatThrownBy { DucklakePuffinDeleteReader.decodeBlob(blob) }
+                .isInstanceOf(IOException::class.java).hasMessageContaining("CRC mismatch").hasNoCause()
+
+            writeCrc(blob)
+            assertThatThrownBy { DucklakePuffinDeleteReader.decodeBlob(blob) }
+                .isInstanceOf(IOException::class.java).hasMessageContaining("bitmap decode failed")
+        }
+    }
+
+    @Test
+    fun containerChecksEveryVectorBeforeDecodingAny() {
+        val first = mapOf(0 to longArrayOf(1))
+        val second = mapOf(0 to longArrayOf(1, 2))
+        val firstLength = buildBlob(first).size
+        val secondLength = buildBlob(second).size
+        val container = buildContainer(listOf(10L to first, 20L to second))
+        assertThat(DucklakePuffinDeleteReader.decodeFile(container, "test.puffin", 10L)).containsExactly(1L)
+
+        ByteBuffer.wrap(container).putInt(4 + 20, 0)
+        writeCrc(container, 4, firstLength)
+        val secondCrcEnd = 4 + firstLength + secondLength
+        container[secondCrcEnd - 1] = (container[secondCrcEnd - 1].toInt() xor 1).toByte()
+        assertThatThrownBy { DucklakePuffinDeleteReader.decodeFile(container, "test.puffin", 10L) }
+            .isInstanceOf(IOException::class.java).hasMessageContaining("CRC mismatch").hasNoCause()
+        assertThatThrownBy { DucklakePuffinDeleteReader.decodeDeletionGroupsIfPresent(container, "test.puffin") }
+            .isInstanceOf(IOException::class.java).hasMessageContaining("CRC mismatch").hasNoCause()
+    }
+
+    @Test
+    fun truncatedCrcAndTruncatedChecksummedPayloadAreDifferentFailures() {
+        val blob = buildBlob(mapOf(0 to longArrayOf(1, 2)))
+        assertThatThrownBy { DucklakePuffinDeleteReader.decodeBlob(blob.copyOf(blob.size - 1)) }
+            .isInstanceOf(IOException::class.java).hasMessageContaining("vector_size")
+
+        val truncated = blob.copyOf(blob.size - 1)
+        ByteBuffer.wrap(truncated).putInt(truncated.size - 8)
+        writeCrc(truncated)
+        assertThatThrownBy { DucklakePuffinDeleteReader.decodeBlob(truncated) }
+            .isInstanceOf(IOException::class.java).hasMessageContaining("bitmap decode failed")
+    }
+
+    @Test
+    fun checksummedPayloadWithTrailingGarbageIsRejected() {
+        val blob = buildBlob(mapOf(0 to longArrayOf(1, 2)))
+        val withGarbage = blob.copyOf(blob.size + 1)
+        ByteBuffer.wrap(withGarbage).putInt(withGarbage.size - 8)
+        writeCrc(withGarbage)
+        assertThatThrownBy { DucklakePuffinDeleteReader.decodeBlob(withGarbage) }
+            .isInstanceOf(IOException::class.java).hasMessageContaining("1 unconsumed bytes")
+    }
+
+    @Test
     fun duplicateHighWordsCannotOverwriteTombstones() {
         val blob = buildBlob(mapOf(0 to longArrayOf(1), 1 to longArrayOf(2)))
         val first = RoaringBitmap.bitmapOf(1).apply { runOptimize() }
         ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN).putInt(20 + first.serializedSizeInBytes(), 0)
-        val crc = CRC32().apply { update(blob, 4, blob.size - 8) }
-        ByteBuffer.wrap(blob).putInt(blob.size - 4, crc.value.toInt())
+        writeCrc(blob)
         assertThatThrownBy { DucklakePuffinDeleteReader.decodeBlob(blob) }
                 .isInstanceOf(IOException::class.java)
                 .hasRootCauseMessage("Corrupt puffin deletion vector: duplicate high word")
@@ -140,6 +200,7 @@ class TestDucklakePuffinDeleteReader {
                 ByteBuffer.wrap(this).order(ByteOrder.LITTLE_ENDIAN).putInt(20, 12346).putInt(24, -1)
             })
         for (blob in malformed) {
+            writeCrc(blob)
             val fs = FailureTrackingFileSystem()
             val location = io.trino.filesystem.Location.of("memory:///bad.puffin")
             fs.newOutputFile(location).createOrOverwrite(blob)
@@ -210,6 +271,58 @@ class TestDucklakePuffinDeleteReader {
             10L to mapOf(0 to longArrayOf(1L))))
         assertThat(DucklakePuffinDeleteReader.decodeDeletionSnapshotsIfPresent(container, "test.puffin"))
             .isEqualTo(mapOf(1L to 10L, 2L to 20L))
+    }
+
+    @Test
+    fun denseSnapshotMapDoesNotAllocatePerDeletedPosition() {
+        val count = 524_288
+        val high = 1L shl 32
+        val container = buildContainer(listOf(
+            Long.MAX_VALUE to mapOf(0 to LongArray(count) { it.toLong() }, 1 to longArrayOf(high + 1)),
+            0L to mapOf(0 to LongArray(count / 2) { it.toLong() }),
+            Long.MAX_VALUE to mapOf(-1 to longArrayOf(-1L), 1 to longArrayOf(high + 3))))
+        assertThat(container.size).isLessThan(1024)
+        val thread = ManagementFactory.getPlatformMXBean(ThreadMXBean::class.java)
+        thread.isThreadAllocatedMemoryEnabled = true
+        val before = thread.currentThreadAllocatedBytes
+        val snapshots = checkNotNull(DucklakePuffinDeleteReader.decodeDeletionSnapshotsIfPresent(container, "dense.puffin"))
+        val allocated = thread.currentThreadAllocatedBytes - before
+
+        assertThat(allocated).`as`("snapshot-map construction bytes").isBetween(1L, 8L * 1024 * 1024)
+        assertThat(snapshots.size).isEqualTo(count + 3)
+        assertThat(snapshots[count / 2L - 1]).isEqualTo(0L)
+        assertThat(snapshots[count / 2L]).isEqualTo(Long.MAX_VALUE)
+        assertThat(snapshots[high + 1]).isEqualTo(Long.MAX_VALUE)
+        assertThat(snapshots[high + 3]).isEqualTo(Long.MAX_VALUE)
+        assertThat(snapshots[-1L]).isEqualTo(Long.MAX_VALUE)
+        assertThat(snapshots[high + 2]).isNull()
+        assertThat(snapshots.entries.iterator().next()).isEqualTo(java.util.Map.entry(0L, 0L))
+    }
+
+    @Test
+    fun manySnapshotGroupsStayWithinAllocationBudgetAndKeepEarliestEvents() {
+        val snapshotCount = 4096L
+        val start = Long.MAX_VALUE - snapshotCount
+        val container = buildContainer((snapshotCount downTo 1L).map { index ->
+            start + index to mapOf(0 to longArrayOf(index, index + 1))
+        })
+        val thread = ManagementFactory.getPlatformMXBean(ThreadMXBean::class.java)
+        thread.isThreadAllocatedMemoryEnabled = true
+        val before = thread.currentThreadAllocatedBytes
+        val groups = checkNotNull(DucklakePuffinDeleteReader.decodeDeletionGroupsIfPresent(container, "many.puffin"))
+        val allocated = thread.currentThreadAllocatedBytes - before
+
+        assertThat(allocated).`as`("snapshot-group construction bytes").isBetween(1L, 24L * 1024 * 1024)
+        assertThat(groups).hasSize(snapshotCount.toInt())
+        assertThat(groups[start + 1]).containsExactly(1L, 2L)
+        assertThat(groups[Long.MAX_VALUE]).containsExactly(snapshotCount + 1)
+        assertThat(groups[start]).isNull()
+
+        val window = (start + 2)..(start + 3)
+        val windowed = checkNotNull(DucklakePuffinDeleteReader.decodeDeletionGroupsIfPresent(container, "many.puffin", window))
+        assertThat(windowed.keys).containsExactly(start + 2, start + 3)
+        assertThat(windowed[start + 2]).containsExactly(3L)
+        assertThat(windowed[start + 3]).containsExactly(4L)
     }
 
     @Test
@@ -297,6 +410,11 @@ class TestDucklakePuffinDeleteReader {
     companion object {
         private val DELETION_VECTOR_MAGIC = byteArrayOf(0xD1.toByte(), 0xD3.toByte(), 0x39.toByte(), 0x64.toByte())
         private val PUFFIN_MAGIC = byteArrayOf('P'.code.toByte(), 'F'.code.toByte(), 'A'.code.toByte(), '1'.code.toByte())
+
+        private fun writeCrc(data: ByteArray, offset: Int = 0, length: Int = data.size) {
+            val crc = CRC32().apply { update(data, offset + 4, length - 8) }
+            ByteBuffer.wrap(data).putInt(offset + length - 4, crc.value.toInt())
+        }
 
         /**
          * Build a PFA1 puffin CONTAINER from a list of (snapshotId?, bitmaps) blobs, mirroring

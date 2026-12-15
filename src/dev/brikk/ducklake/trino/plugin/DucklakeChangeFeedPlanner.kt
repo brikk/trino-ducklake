@@ -464,9 +464,8 @@ internal class DucklakeChangeFeedPlanner(
             table: ChangeFeedTableHandle,
             deletion: DucklakeChangeFeedDeletion): Map<Long, DucklakeLongSet> {
         val currentDeletePath = deletion.currentDeletePath
-        puffinDeletionSnapshots(fileSystem, tableDataPath, deletion)?.let { snapshots ->
-            return snapshots.filterKeys { it in table.startSnapshot..table.endSnapshot }
-        }
+        val window = table.startSnapshot..table.endSnapshot
+        puffinDeletionSnapshots(fileSystem, tableDataPath, deletion, window)?.let { return it }
         if (!deletion.fullFileDelete && currentDeletePath != null &&
                 deletion.currentDeleteFormat.equals("parquet", ignoreCase = true)) {
             val currentPath: String = pathResolver.resolveFilePath(
@@ -480,7 +479,6 @@ internal class DucklakeChangeFeedPlanner(
                     parquetReaderOptions,
                     fileFormatDataSourceStats)
             if (posToSnapshot != null) {
-                val window: LongRange = table.startSnapshot..table.endSnapshot
                 val bySnapshot = mutableMapOf<Long, DucklakeLongSet>()
                 for ((position, snapshot) in posToSnapshot) {
                     if (snapshot in window) {
@@ -496,12 +494,14 @@ internal class DucklakeChangeFeedPlanner(
     private fun puffinDeletionSnapshots(
             fileSystem: TrinoFileSystem,
             tableDataPath: String,
-            deletion: DucklakeChangeFeedDeletion): Map<Long, DucklakeLongSet>? {
+            deletion: DucklakeChangeFeedDeletion,
+            snapshotWindow: LongRange): Map<Long, DucklakeLongSet>? {
         if (deletion.fullFileDelete) return null
         val currentPath = deletion.currentDeletePath ?: return null
         if (!deletion.currentDeleteFormat.equals("puffin", ignoreCase = true) && !DucklakeReadSupport.isPuffinPath(currentPath)) return null
         val path = pathResolver.resolveFilePath(currentPath, deletion.currentDeletePathIsRelative ?: false, tableDataPath)
-        return DucklakePuffinDeleteReader.readDeletionGroupsIfPresent(fileSystem.newInputFile(DucklakeReadSupport.toLocation(path)))
+        return DucklakePuffinDeleteReader.readDeletionGroupsIfPresent(
+                fileSystem.newInputFile(DucklakeReadSupport.toLocation(path)), snapshotWindow)
     }
 
     /** rowids that were BOTH deleted and inserted in the same snapshot (update pairing). Inserted

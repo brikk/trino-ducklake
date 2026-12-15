@@ -20,6 +20,7 @@ import java.io.DataInput
 class DucklakeLongSet private constructor(private val bitmap: Roaring64NavigableMap) : AbstractMutableSet<Long>() {
     constructor() : this(Roaring64NavigableMap(false, false))
 
+    val longCardinality: Long get() = bitmap.longCardinality
     override val size: Int get() = bitmap.longCardinality.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     override fun isEmpty(): Boolean = bitmap.isEmpty
     override fun contains(element: Long): Boolean = bitmap.contains(element)
@@ -54,6 +55,7 @@ class DucklakeLongSet private constructor(private val bitmap: Roaring64Navigable
     fun copy(): DucklakeLongSet = DucklakeLongSet(bitmap.clone())
     fun subtract(other: DucklakeLongSet): DucklakeLongSet = copy().also { it.bitmap.andNot(other.bitmap) }
     fun addRange(start: Long, end: Long) = bitmap.addRange(start, end)
+    internal fun lastLong(): Long = bitmap.last()
     @PublishedApi
     internal fun longIterator() = bitmap.longIterator
     inline fun forEachLong(action: (Long) -> Unit) {

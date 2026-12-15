@@ -31,19 +31,20 @@ import io.trino.spi.Page
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.TrinoException
 import io.trino.spi.block.Block
+import io.trino.spi.block.RunLengthEncodedBlock
 import io.trino.spi.connector.ConnectorMergeSink
 import io.trino.spi.connector.ConnectorPageSink
 import io.trino.spi.connector.MergePage
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.TinyintType.TINYINT
 import io.trino.spi.type.Type
+import io.trino.spi.type.TypeUtils.writeNativeValue
 import io.trino.spi.type.VarcharType.VARCHAR
 import org.apache.parquet.format.CompressionCodec
 import org.apache.parquet.schema.MessageType
 import java.io.IOException
 import java.io.OutputStream
 import java.io.UncheckedIOException
-import java.util.TreeSet
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletableFuture.completedFuture
@@ -126,7 +127,7 @@ open class DucklakeMergeSink(
 
     private val dataColumnCount: Int = mergeHandle.insertHandle.columns.size
 
-    private val deletesByDataFile: MutableMap<Long, MutableList<Long>> = mutableMapOf()
+    private val deletesByDataFile = mutableMapOf<Long, DucklakeLongSet>()
     private var childSinksAborted: Boolean = false
     internal var deleteParquetWriterFactory: (OutputStream, MessageType, Map<List<String>, Type>) -> ParquetWriter =
         { outputStream, messageType, primitiveTypes ->
@@ -153,15 +154,9 @@ open class DucklakeMergeSink(
         return lineageInsertSink ?: factory().also { lineageInsertSink = it }
     }
 
-    private fun reportRetainedMemory() {
-        // Reserve conservatively for boxed delete positions/list capacity and per-file map entries.
-        val deletes = deletesByDataFile.values.sumOf { 128L + 40L * it.size }
-        val lineage = lineageBySourceFile.values.sumOf { 128L + 8L * (it?.size ?: 0) }
-        reportMemory(
-            128L * filesById.size + deletes + lineage +
-                (insertSink?.memoryUsage ?: 0L) + (lineageInsertSink?.memoryUsage ?: 0L),
-        )
-    }
+    private fun retainedMemory(): Long =
+        128L * filesById.size + deletesByDataFile.values.sumOf { it.getRetainedSizeInBytes() } +
+            (insertSink?.memoryUsage ?: 0L) + (lineageInsertSink?.memoryUsage ?: 0L)
 
     @Suppress("TooGenericExceptionCaught") // MergeWriterOperator.close() never calls abort(); must abort created child sinks before rethrowing any Throwable.
     override fun storeMergedRows(page: Page) {
@@ -175,11 +170,11 @@ open class DucklakeMergeSink(
                         getOrCreateInsertSink().appendPage(insertPage)
                     }
                 }
-                reportRetainedMemory()
-                return
             }
-            routeInsertsWithLineage(page)
-            reportRetainedMemory()
+            else if (mergePage.insertionsPage.isPresent) {
+                routeInsertsWithLineage(page)
+            }
+            reportMemory(retainedMemory())
         }
         catch (failure: Throwable) {
             abortAllOutputsOnFailure(failure)
@@ -199,73 +194,40 @@ open class DucklakeMergeSink(
     private fun routeInsertsWithLineage(page: Page) {
         val opBlock: Block = page.getBlock(dataColumnCount)
         val rowIdBlock: Block = page.getBlock(page.channelCount - 1)
-        val plainPositions = mutableListOf<Int>()
-        val updatePositions = mutableListOf<Int>()
-        val lineage = mutableListOf<Long>()
+        val plainPositions = IntArray(page.positionCount)
+        val updatePositions = IntArray(page.positionCount)
+        var plainCount = 0
+        var updateCount = 0
+        val lineage = BIGINT.createBlockBuilder(null, page.positionCount)
         for (position in 0 until page.positionCount) {
             when (TINYINT.getByte(opBlock, position).toInt()) {
-                ConnectorMergeSink.INSERT_OPERATION_NUMBER -> plainPositions.add(position)
+                ConnectorMergeSink.INSERT_OPERATION_NUMBER -> plainPositions[plainCount++] = position
                 ConnectorMergeSink.UPDATE_INSERT_OPERATION_NUMBER -> {
                     check(!rowIdBlock.isNull(position)) { "update-insert row has no source row ID" }
-                    // Construct/validate the lineage insert sink before reading source files for lineage.
                     getOrCreateLineageInsertSink()
                     val locator = DucklakeMergeRowId.read(rowIdBlock, position)
-                    updatePositions.add(position)
-                    // Resolve the logical identity separately so chained updates preserve it.
-                    lineage.add(resolveTrueRowId(locator))
+                    val file = sourceFile(locator)
+                    updatePositions[updateCount++] = position
+                    BIGINT.writeLong(lineage, locator.lineage
+                            ?: DucklakeRowIdentity.rowId(null, file.rowIdStart, locator.position))
                 }
                 else -> Unit // DELETE / UPDATE_DELETE rows: tombstones only, handled via processDeletes
             }
         }
-        if (plainPositions.isNotEmpty()) {
-            getOrCreateInsertSink().appendPage(dataOnlyPage(page, plainPositions))
+        if (plainCount > 0) {
+            getOrCreateInsertSink().appendPage(dataOnlyPage(page, plainPositions, plainCount))
         }
-        if (updatePositions.isNotEmpty()) {
-            getOrCreateLineageInsertSink().appendPage(withLineageChannel(dataOnlyPage(page, updatePositions), lineage))
+        if (updateCount > 0) {
+            val dataPage = dataOnlyPage(page, updatePositions, updateCount)
+            getOrCreateLineageInsertSink().appendPage(dataPage.appendColumn(lineage.build()))
         }
     }
 
-    /** Per-source-file embedded lineage (null = none), loaded lazily for chained-update resolution. */
-    private val lineageBySourceFile = mutableMapOf<Long, LongArray?>()
-
-    /**
-     * Resolves the physical mutation locator to the row's logical DuckLake id:
-     * when the source data file carries the embedded lineage column (written by a
-     * prior lineage UPDATE or compaction), the value at that file position wins —
-     * so chained updates keep the ORIGINAL id forever, matching DuckDB.
-     */
-    private fun resolveTrueRowId(locator: DucklakeMergeRowId.Locator): Long {
-        val file = sourceFile(locator)
-        // Cache absence too: nullable getOrPut would reopen a file with no lineage for every row.
-        if (!lineageBySourceFile.containsKey(file.dataFileId)) {
-            lineageBySourceFile[file.dataFileId] = try {
-                DucklakeDeleteFileReader.readInternalRowIds(
-                        fileSystem, file.dataFilePath, 0L, parquetReaderOptions, fileFormatDataSourceStats)
-            }
-            catch (e: IOException) {
-                throw UncheckedIOException("Failed to read row lineage from ${file.dataFilePath}", e)
-            }
-            reportRetainedMemory()
-        }
-        return DucklakeRowIdentity.rowId(lineageBySourceFile[file.dataFileId], file.rowIdStart, locator.position)
-    }
-
-    private fun dataOnlyPage(page: Page, positions: List<Int>): Page {
-        val positionArray = positions.toIntArray()
+    private fun dataOnlyPage(page: Page, positions: IntArray, count: Int): Page {
         val blocks = Array(dataColumnCount) { channel ->
-            page.getBlock(channel).getPositions(positionArray, 0, positionArray.size)
+            page.getBlock(channel).getPositions(positions, 0, count)
         }
-        return Page(positionArray.size, *blocks)
-    }
-
-    private fun withLineageChannel(dataPage: Page, lineage: List<Long>): Page {
-        val builder = BIGINT.createBlockBuilder(null, lineage.size)
-        lineage.forEach { BIGINT.writeLong(builder, it) }
-        val lineageBlock = builder.build()
-        val blocks = Array(dataPage.channelCount + 1) { channel ->
-            if (channel < dataPage.channelCount) dataPage.getBlock(channel) else lineageBlock
-        }
-        return Page(dataPage.positionCount, *blocks)
+        return Page(count, *blocks)
     }
 
     private fun processDeletes(deletePage: Page) {
@@ -277,7 +239,7 @@ open class DucklakeMergeSink(
         while (position < deletePage.positionCount) {
             val locator = DucklakeMergeRowId.read(rowIdBlock, position)
             sourceFile(locator) // Reject unknown files or out-of-file positions before writing.
-            deletesByDataFile.getOrPut(locator.dataFileId) { mutableListOf() }.add(locator.position)
+            deletesByDataFile.getOrPut(locator.dataFileId, ::DucklakeLongSet).addLong(locator.position)
             position++
         }
     }
@@ -295,30 +257,29 @@ open class DucklakeMergeSink(
     override fun finish(): CompletableFuture<Collection<Slice>> {
         val fragments: MutableList<Slice> = mutableListOf()
         try {
-            for (entry in deletesByDataFile.entries) {
-                val dataFileId = entry.key
-                val rowIds: List<Long> = entry.value
-
-                if (rowIds.isEmpty()) {
-                    continue
-                }
-
+            val deletes = deletesByDataFile.iterator()
+            var retained = retainedMemory()
+            while (deletes.hasNext()) {
+                val (dataFileId, positions) = deletes.next()
                 try {
-                    val fragment = writeDeleteFile(dataFileId, rowIds)
+                    val fragment = writeDeleteFile(dataFileId, positions, retained)
                     fragments.add(DucklakeMergeFragment(
                         DucklakeMergeFragment.Kind.DELETE, deleteFragmentCodec.toJson(fragment)).toSlice())
                 }
                 catch (e: IOException) {
                     throw UncheckedIOException("Failed to write delete file for data file $dataFileId", e)
                 }
+                deletes.remove()
+                retained -= positions.getRetainedSizeInBytes()
+                reportMemory(retained)
             }
 
             for (sink in listOfNotNull(insertSink, lineageInsertSink)) {
                 fragments.addAll(finishInsertSink(sink))
             }
 
-            val asCollection: Collection<Slice> = fragments
-            return completedFuture(asCollection)
+            reportMemory(0)
+            return completedFuture(fragments)
         }
         catch (failure: Throwable) {
             abortAllOutputsOnFailure(failure)
@@ -350,63 +311,70 @@ open class DucklakeMergeSink(
     }
 
     @Throws(IOException::class)
-    private fun writeDeleteFile(dataFileId: Long, rowIds: List<Long>): DucklakeDeleteFragment {
+    private fun writeDeleteFile(dataFileId: Long, positions: DucklakeLongSet, retained: Long): DucklakeDeleteFragment {
         // The catalog replaces prior delete files atomically, so the new file must retain
         // their positions or rows resurrect. Only newly deleted positions reduce record_count.
         // Legacy global row IDs are rebased to the file-local positions required by DuckLake.
-        val range: DataFileRange = checkNotNull(findDataFileRange(dataFileId)) {
+        val range = checkNotNull(filesById[dataFileId]) {
             "No data file range for data file $dataFileId"
         }
-        // Upstream's delete writer uses std::set, and its reader rejects positions that are not
-        // strictly increasing. TreeSet also deduplicates pathological input while enforcing the wire
-        // invariant for both Parquet and Puffin writers.
-        val unionPositions: TreeSet<Long> = TreeSet()
-        for (existingPath in range.existingDeleteFilePaths) {
-            unionPositions.addAll(readPriorPositions(existingPath, range))
+        val prior = if (range.existingDeleteFilePaths.isEmpty()) null else DucklakeLongSet().apply {
+            for (path in range.existingDeleteFilePaths) addPriorPositions(path, range, this)
         }
-        // rowIds are disjoint from prior positions by engine invariant: the SELECT phase of
-        // DELETE/UPDATE/MERGE only sees rows that aren't already tombstoned, so the engine
-        // never issues a delete for a position that's in any prior active delete file. We
-        // still go through a set to defend against pathological input rather than relying on
-        // engine semantics for correctness of the size math.
-        val preNewSize: Long = unionPositions.size.toLong()
-        unionPositions.addAll(rowIds)
-        val totalPositions: Long = unionPositions.size.toLong()
-        val newDeleteCount: Long = totalPositions - preNewSize
+        val priorCount = prior?.longCardinality ?: 0L
+        val union = prior?.apply { addAll(positions) } ?: positions
+        val totalPositions = union.longCardinality
+        // A position in both inputs must not reduce the table cardinality twice.
+        val newDeleteCount = totalPositions - priorCount
+        val retainedWithUnion = retained + (prior?.getRetainedSizeInBytes() ?: 0L)
+        reportMemory(retainedWithUnion)
 
         return if (writeDeletionVectors) {
-            writePuffinDeleteFile(dataFileId, unionPositions, totalPositions, newDeleteCount)
+            writePuffinDeleteFile(dataFileId, union, totalPositions, newDeleteCount, retainedWithUnion)
         }
         else {
-            writeParquetDeleteFile(dataFileId, range, unionPositions, totalPositions, newDeleteCount)
+            writeParquetDeleteFile(dataFileId, range, union, totalPositions, newDeleteCount, retainedWithUnion)
         }
     }
 
-    /** Read a prior active delete file's positions as FILE-LOCAL offsets (handles parquet + puffin). */
+    /** Fold prior positions into the current snapshot's union; original files retain their historical snapshots. */
     @Throws(IOException::class)
-    private fun readPriorPositions(existingPath: String, range: DataFileRange): Set<Long> {
-        if (existingPath.endsWith(".puffin", ignoreCase = true)) {
-            return DucklakePuffinDeleteReader.readDeletedPositions(fileSystem.newInputFile(toLocation(existingPath)))
+    private fun addPriorPositions(existingPath: String, range: DataFileRange, union: DucklakeLongSet) {
+        val prior = if (DucklakeReadSupport.isPuffinPath(existingPath)) {
+            DucklakeDeleteFileReader.DeletePositions(
+                    DucklakePuffinDeleteReader.readDeletedPositions(fileSystem.newInputFile(toLocation(existingPath))),
+                    global = false)
+        } else {
+            DucklakeDeleteFileReader.readPositions(fileSystem, existingPath, 0L, parquetReaderOptions, fileFormatDataSourceStats)
         }
-        val prior = DucklakeDeleteFileReader.readPositions(
-                fileSystem, existingPath, 0L, parquetReaderOptions, fileFormatDataSourceStats)
         // Legacy `row_id` files carry GLOBAL ids → rebase to file-local; spec/puffin are already local.
-        return if (prior.global) {
-            val start = DucklakeRowIdentity.requireStart(range.rowIdStart)
-            prior.values.mapTo(TreeSet()) { it - start }
-        } else prior.values
+        val start = if (prior.global) DucklakeRowIdentity.requireStart(range.rowIdStart) else 0L
+        if (prior.values.isEmpty()) return
+        if (start == 0L && prior.values.lastLong() in 0 until range.recordCount) {
+            union.addAll(prior.values)
+        } else {
+            prior.values.forEachLong { value ->
+                val position = Math.subtractExact(value, start)
+                if (position !in 0 until range.recordCount) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR, "Prior delete position outside data file: $existingPath")
+                }
+                union.addLong(position)
+            }
+        }
     }
 
     /** Write the union positions as a DuckLake puffin deletion-vector (bare blob) delete file. */
     @Throws(IOException::class)
     private fun writePuffinDeleteFile(
             dataFileId: Long,
-            unionPositions: Set<Long>,
+            unionPositions: DucklakeLongSet,
             totalPositions: Long,
-            newDeleteCount: Long): DucklakeDeleteFragment {
+            newDeleteCount: Long,
+            retained: Long): DucklakeDeleteFragment {
         val fileName = "ducklake-delete-" + UUID.randomUUID() + ".puffin"
         val filePath: Location = Location.of(mergeHandle.insertHandle.tableDataPath).appendPath(fileName)
         val blob: ByteArray = DucklakePuffinDeleteWriter.encodeBlob(unionPositions)
+        reportMemory(retained + blob.size)
         var trackedStream: AbortableOutputStream? = null
         var completed = false
         try {
@@ -432,9 +400,10 @@ open class DucklakeMergeSink(
     private fun writeParquetDeleteFile(
             dataFileId: Long,
             range: DataFileRange,
-            unionPositions: Set<Long>,
+            unionPositions: DucklakeLongSet,
             totalPositions: Long,
-            newDeleteCount: Long): DucklakeDeleteFragment {
+            newDeleteCount: Long,
+            retained: Long): DucklakeDeleteFragment {
         val fileName = "ducklake-delete-" + UUID.randomUUID() + ".parquet"
         val tableDataPath: String = mergeHandle.insertHandle.tableDataPath
         val filePath: Location = Location.of(tableDataPath).appendPath(fileName)
@@ -460,16 +429,7 @@ open class DucklakeMergeSink(
                     schemaConverter.primitiveTypes)
             parquetWriter = writer
 
-            val dataFilePathSlice: Slice = Slices.utf8Slice(range.dataFilePath)
-            val pathBuilder: io.trino.spi.block.BlockBuilder = VARCHAR.createBlockBuilder(null, totalPositions.toInt())
-            val posBuilder: io.trino.spi.block.BlockBuilder = BIGINT.createBlockBuilder(null, totalPositions.toInt())
-            for (position in unionPositions) {
-                VARCHAR.writeSlice(pathBuilder, dataFilePathSlice)
-                BIGINT.writeLong(posBuilder, position)
-            }
-            val pathBlock: Block = pathBuilder.build()
-            val posBlock: Block = posBuilder.build()
-            writer.write(Page(pathBlock.positionCount, pathBlock, posBlock))
+            writeDeletePages(writer, range.dataFilePath, unionPositions, retained)
             writer.close()
 
             val fileMetaData = writer.getFileMetaData()
@@ -497,18 +457,31 @@ open class DucklakeMergeSink(
     internal fun footerSizeOf(fileMetaData: org.apache.parquet.format.FileMetaData): Long =
         parquetFooterSize(fileMetaData, "delete file")
 
-    private fun findDataFileRange(dataFileId: Long): DataFileRange? =
-            filesById[dataFileId]
+    @Throws(IOException::class)
+    private fun writeDeletePages(writer: ParquetWriter, dataFilePath: String, positions: DucklakeLongSet, retained: Long) {
+        val path = writeNativeValue(VARCHAR, Slices.utf8Slice(dataFilePath))
+        val iterator = positions.longIterator()
+        var remaining = positions.longCardinality
+        // Roaring iterates non-negative offsets in ascending order, the order DuckDB requires.
+        while (remaining > 0) {
+            val count = minOf(remaining, DELETE_PAGE_ROWS.toLong()).toInt()
+            val builder = BIGINT.createFixedSizeBlockBuilder(count)
+            repeat(count) { BIGINT.writeLong(builder, iterator.next()) }
+            val page = Page(RunLengthEncodedBlock.create(path, count), builder.build())
+            writer.write(page)
+            reportMemory(retained + page.retainedSizeInBytes + writer.retainedBytes)
+            remaining -= count
+        }
+    }
 
     override fun abort() {
-        var firstFailure: Throwable? = null
-        try {
-            firstFailure = abortChildSinksIfNeeded(null)
+        val firstFailure = try {
+            abortChildSinksIfNeeded(null)
         }
         finally {
             deletesByDataFile.clear()
-            lineageBySourceFile.clear()
         }
+        releaseMemory(firstFailure)
         firstFailure?.let { throw it }
     }
 
@@ -518,7 +491,14 @@ open class DucklakeMergeSink(
         }
         finally {
             deletesByDataFile.clear()
-            lineageBySourceFile.clear()
+            releaseMemory(primary)
+        }
+    }
+
+    private fun releaseMemory(primary: Throwable?) {
+        runCatching { reportMemory(0) }.onFailure { failure ->
+            if (primary == null) throw failure
+            if (primary !== failure) primary.addSuppressed(failure)
         }
     }
 
@@ -543,6 +523,7 @@ open class DucklakeMergeSink(
     }
 
     companion object {
+        private const val DELETE_PAGE_ROWS = 8192
         private val log: Logger = Logger.get(DucklakeMergeSink::class.java)
     }
 }

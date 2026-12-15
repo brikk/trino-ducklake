@@ -91,10 +91,16 @@ class TestDucklakePartialDeleteFilter : AbstractTestQueryFramework() {
     }
 
     @Test
-    fun latestAppliesAllDeletions() {
+    fun mergeSupersedesTaggedDeleteFileWithoutChangingItsHistoricalSnapshots() {
         // Both deletions are <= latest → id 1 and 5 gone, 8 rows remain.
         assertThat(computeScalar("SELECT count(*) FROM t")).isEqualTo(8L)
         assertThat(computeActual("SELECT id FROM t WHERE id IN (1, 5)").materializedRows).isEmpty()
+        computeActual("MERGE INTO t USING (VALUES 7) AS s(id) ON t.id = s.id WHEN MATCHED THEN DELETE")
+        val latest = computeActual("SELECT id FROM t ORDER BY id").materializedRows.map { it.getField(0) }
+        assertThat(latest).containsExactly(0, 2, 3, 4, 6, 8, 9)
+        val historical = computeActual("SELECT id FROM t FOR VERSION AS OF $firstDeleteSnapshot ORDER BY id")
+            .materializedRows.map { it.getField(0) }
+        assertThat(historical).containsExactly(0, 2, 3, 4, 5, 6, 7, 8, 9)
     }
 
     @Test

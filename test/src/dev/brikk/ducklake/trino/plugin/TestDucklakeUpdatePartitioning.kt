@@ -33,6 +33,7 @@ class TestDucklakeUpdatePartitioning {
             block.buildEntry<RuntimeException> { fields ->
                 BIGINT.writeLong(fields[0], file)
                 BIGINT.writeLong(fields[1], position)
+                BIGINT.writeLong(fields[2], 1000L - position) // Logical lineage does not affect affinity.
             }
         }
         block.appendNull() // NOT MATCHED INSERT: no source file

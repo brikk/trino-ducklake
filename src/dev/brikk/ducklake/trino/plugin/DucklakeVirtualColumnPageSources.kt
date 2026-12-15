@@ -97,7 +97,7 @@ internal class PositionalInjection(
      * PRESERVED rowid instead of `rowIdStart + position`.
      */
     val resolveLineage: Boolean = false,
-    /** The MERGE channel (-100) is a ROW(data_file_id, physical position). */
+    /** The MERGE channel (-100) carries file ID, physical position and optional embedded lineage. */
     val mutationLocator: Boolean = false)
 
 /** Pass-through of everything but the next page to a delegate page source. */
@@ -146,7 +146,9 @@ internal class PositionalVirtualInjectingPageSource(
     private val rowIdStart: Long?,
     /** Embedded lineage values by file position (null = file carries none). */
     private val lineage: LongArray? = null,
-    private val dataFileId: Long? = null) : DelegatingDucklakePageSource(delegate)
+    private val dataFileId: Long? = null,
+    /** Projected internal lineage channel, removed from the output after packing it into the locator. */
+    private val mutationLineageChannel: Int? = null) : DelegatingDucklakePageSource(delegate)
 {
     private val injections: List<PositionalInjection> = injections.toList()
     private var nextRowOffset: Long = 0
@@ -171,7 +173,10 @@ internal class PositionalVirtualInjectingPageSource(
             }
             val positions = blockBuilder.build()
             injectedBlocks[injection.outputPosition] = if (injection.mutationLocator) {
-                DucklakeMergeRowId.block(checkNotNull(dataFileId) { "Missing data file ID for DuckLake mutation scan" }, positions)
+                DucklakeMergeRowId.block(
+                        checkNotNull(dataFileId) { "Missing data file ID for DuckLake mutation scan" },
+                        positions,
+                        mutationLineageChannel?.let(sourcePage::getBlock))
             } else positions
         }
         nextRowOffset += positionCount

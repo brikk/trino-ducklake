@@ -38,34 +38,30 @@ object DucklakePuffinDeleteWriter {
         // Group low 32 bits by high 32 bits (sorted high keys keep output deterministic; the reader
         // is order-independent). runOptimize so the serialized size matches what readSafe expects.
         val byHigh = sortedMapOf<Int, RoaringBitmap>()
-        for (p in positions) {
+        fun addPosition(p: Long) {
             val high = (p shr 32).toInt()
             byHigh.getOrPut(high) { RoaringBitmap() }.add((p and 0xFFFFFFFFL).toInt())
         }
-        val serialized = LinkedHashMap<Int, ByteArray>()
-        for ((key, rb) in byHigh) {
-            rb.runOptimize()
-            val b = ByteBuffer.allocate(rb.serializedSizeInBytes()).order(ByteOrder.LITTLE_ENDIAN)
-            rb.serialize(b)
-            serialized[key] = b.array()
-        }
+        if (positions is DucklakeLongSet) positions.forEachLong { addPosition(it) }
+        else positions.forEach(::addPosition)
 
         var bitmapsTotal = 0
-        for (s in serialized.values) {
-            bitmapsTotal += 4 + s.size // 4-byte high_bits + portable Roaring body
+        for (rb in byHigh.values) {
+            rb.runOptimize()
+            bitmapsTotal = Math.addExact(bitmapsTotal, Math.addExact(4, rb.serializedSizeInBytes()))
         }
         // vector_size counts magic + bitmap_count + bitmaps (everything between vector_size and CRC).
-        val checksummedLength = 4 /*magic*/ + 8 /*bitmap_count*/ + bitmapsTotal
-        val total = 4 /*vector_size*/ + checksummedLength + 4 /*CRC*/
+        val checksummedLength = Math.addExact(4 /*magic*/ + 8 /*bitmap_count*/, bitmapsTotal)
+        val total = Math.addExact(4 /*vector_size*/ + 4 /*CRC*/, checksummedLength)
 
         val buf = ByteBuffer.allocate(total)
         buf.order(ByteOrder.BIG_ENDIAN).putInt(checksummedLength)
         val checksummedStart = buf.position()
         buf.put(DELETION_VECTOR_MAGIC)
-        buf.order(ByteOrder.LITTLE_ENDIAN).putLong(serialized.size.toLong())
-        for ((key, body) in serialized) {
+        buf.order(ByteOrder.LITTLE_ENDIAN).putLong(byHigh.size.toLong())
+        for ((key, bitmap) in byHigh) {
             buf.putInt(key)
-            buf.put(body)
+            bitmap.serialize(buf)
         }
         val crc = CRC32()
         crc.update(buf.array(), checksummedStart, buf.position() - checksummedStart)

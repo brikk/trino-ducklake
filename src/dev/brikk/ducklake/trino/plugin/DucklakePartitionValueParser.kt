@@ -97,20 +97,106 @@ object DucklakePartitionValueParser
             else -> throw IllegalArgumentException("Unsupported partition value type: $type")
         }
 
-    // DuckDB-compatible decimal/exponent floating literal grammar (used by REAL and DOUBLE):
-    // supports single underscores strictly between ASCII digits in integer, fractional, and
-    // exponent parts (e.g. 1_000.0, 1e1_2), while rejecting Unicode digits, Java-only trailing
-    // 'd'/'f' suffixes, hex '0x...p...' floats, and invalid underscore placements.
-    private val DECIMAL_FLOAT_PATTERN = Regex(
-        "^[+-]?(?:[0-9](?:_?[0-9])*(?:\\.(?:[0-9](?:_?[0-9])*)?)?|\\.[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?$",
-    )
+    // Stack-safe O(N) iterative validator for DuckDB's decimal/exponent floating literal grammar
+    // (used by REAL and DOUBLE): supports single underscores strictly between ASCII digits in
+    // integer, fractional, and exponent parts (e.g. 1_000.0, 1e1_2), while rejecting Unicode
+    // digits, Java-only trailing 'd'/'f' suffixes, hex '0x...p...' floats, and invalid underscore
+    // placements without recursing in java.util.regex.Pattern on long inputs.
+    private fun isValidDecimalFloatLiteral(trimmed: String): Boolean {
+        val len = trimmed.length
+        if (len == 0) {
+            return false
+        }
+        var idx = if (trimmed[0] == '+' || trimmed[0] == '-') 1 else 0
+        var hasIntDigits = false
+        if (idx < len && trimmed[idx] in '0'..'9') {
+            hasIntDigits = true
+            idx = scanDigitsWithSingleUnderscores(trimmed, idx)
+            if (idx < 0) {
+                return false
+            }
+        }
+        var hasFracDigits = false
+        if (idx < len && trimmed[idx] == '.') {
+            idx++
+            if (idx < len && trimmed[idx] in '0'..'9') {
+                hasFracDigits = true
+                idx = scanDigitsWithSingleUnderscores(trimmed, idx)
+                if (idx < 0) {
+                    return false
+                }
+            }
+            else if (idx < len && trimmed[idx] == '_') {
+                return false
+            }
+        }
+        if (!hasIntDigits && !hasFracDigits) {
+            return false
+        }
+        if (idx < len && (trimmed[idx] == 'e' || trimmed[idx] == 'E')) {
+            idx++
+            if (idx < len && (trimmed[idx] == '+' || trimmed[idx] == '-')) {
+                idx++
+            }
+            idx = scanDigitsWithSingleUnderscores(trimmed, idx)
+            if (idx < 0) {
+                return false
+            }
+        }
+        return idx == len
+    }
 
-    // DuckDB / C99 NaN literal grammar including optional `[0-9A-Za-z_]*` payload (e.g. `nan(foo)`,
-    // `nan()`). Infinity does not accept a parenthesized payload.
-    private val NAN_LITERAL_PATTERN = Regex("^[+-]?[nN][aA][nN](?:\\([0-9A-Za-z_]*\\))?$")
+    private fun scanDigitsWithSingleUnderscores(text: String, start: Int): Int {
+        val len = text.length
+        if (start >= len || text[start] !in '0'..'9') {
+            return -1
+        }
+        var idx = start + 1
+        while (idx < len) {
+            val c = text[idx]
+            if (c in '0'..'9') {
+                idx++
+            }
+            else if (c == '_') {
+                if (idx + 1 >= len || text[idx + 1] !in '0'..'9') {
+                    return -1
+                }
+                idx += 2
+            }
+            else {
+                break
+            }
+        }
+        return idx
+    }
+
+    // Stack-safe iterative matcher for DuckDB / C99 NaN literal grammar including optional
+    // `[0-9A-Za-z_]*` payload (e.g. `nan(foo)`, `nan()`).
+    private fun isValidNanLiteral(trimmed: String): Boolean {
+        val len = trimmed.length
+        var idx = if (len > 0 && (trimmed[0] == '+' || trimmed[0] == '-')) 1 else 0
+        if (idx + 3 > len || !trimmed.regionMatches(idx, "nan", 0, 3, ignoreCase = true)) {
+            return false
+        }
+        idx += 3
+        if (idx == len) {
+            return true
+        }
+        if (trimmed[idx] != '(' || trimmed[len - 1] != ')') {
+            return false
+        }
+        for (i in (idx + 1) until (len - 1)) {
+            val c = trimmed[i]
+            val validPayloadChar = c in '0'..'9' || c in 'A'..'Z' || c in 'a'..'z' || c == '_'
+            if (!validPayloadChar) {
+                return false
+            }
+        }
+        return true
+    }
 
     private fun normalizeTrimmedFloatNumber(trimmed: String, rawValue: String, typeName: String): String {
-        if (!DECIMAL_FLOAT_PATTERN.matches(trimmed)) {
+        if (!isValidDecimalFloatLiteral(trimmed)) {
             throw NumberFormatException("Invalid $typeName partition value: $rawValue")
         }
         return stripDigitUnderscores(trimmed)
@@ -133,7 +219,7 @@ object DucklakePartitionValueParser
         if ('_' in trimmed) trimmed.replace("_", "") else trimmed
 
     private fun parseNonFiniteDouble(trimmed: String): Double? {
-        if (NAN_LITERAL_PATTERN.matches(trimmed)) {
+        if (isValidNanLiteral(trimmed)) {
             return Double.NaN
         }
         return when (trimmed.lowercase(Locale.ROOT)) {

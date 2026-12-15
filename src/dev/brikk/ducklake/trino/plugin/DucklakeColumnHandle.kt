@@ -53,7 +53,16 @@ data class DucklakeColumnHandle @JsonCreator constructor(
          */
         @get:JvmName("catalogColumnType")
         @get:com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-        @param:JsonProperty("catalogColumnType") val catalogColumnType: String? = null)
+        @param:JsonProperty("catalogColumnType") val catalogColumnType: String? = null,
+        /**
+         * Translated Trino SQL expression for `ColumnMetadata.getDefaultValue()`, derived from
+         * `ducklake_column.default_value` / `default_value_type` / `default_value_dialect`
+         * (distinct from [initialDefault], which projects historical pre-ADD rows). Null = no
+         * current default.
+         */
+        @get:JvmName("defaultValue")
+        @get:com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        @param:JsonProperty("defaultValue") val defaultValue: String? = null)
         : ColumnHandle
 {
     fun isRowIdColumn(): Boolean
@@ -81,7 +90,11 @@ data class DucklakeColumnHandle @JsonCreator constructor(
     {
         // INSTANCE_SIZE already accounts for primitive fields (columnId, nullable).
         // columnType is omitted as Type instances are shared by Trino type registry.
-        return INSTANCE_SIZE.toLong() + estimatedSizeOf(columnName)
+        return INSTANCE_SIZE.toLong() +
+                estimatedSizeOf(columnName) +
+                estimatedSizeOf(initialDefault) +
+                estimatedSizeOf(catalogColumnType) +
+                estimatedSizeOf(defaultValue)
     }
 
     companion object {

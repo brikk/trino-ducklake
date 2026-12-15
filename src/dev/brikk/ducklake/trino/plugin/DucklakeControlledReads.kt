@@ -325,7 +325,16 @@ internal object BoundedVersionHistory {
                 fetch = fetch,
                 cursor = { DucklakeColumnVersionCursor(it.beginSnapshot, it.columnId) },
                 budget = budget,
-                charge = { textBudget.charge("column", it.columnName, it.columnType, it.initialDefault) })
+                charge = {
+                    textBudget.charge(
+                            "column",
+                            it.columnName,
+                            it.columnType,
+                            it.initialDefault,
+                            it.defaultValue,
+                            it.defaultValueType,
+                            it.defaultValueDialect)
+                })
 
     internal fun <C, R> drain(
             kind: String,

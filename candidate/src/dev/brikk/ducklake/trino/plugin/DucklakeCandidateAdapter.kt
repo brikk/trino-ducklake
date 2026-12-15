@@ -350,7 +350,8 @@ internal class PagedDucklakeCatalog internal constructor(
     override fun getAllColumnsWithParentage(tableId: Long, snapshotId: Long): List<DucklakeColumn> {
         if (!paged()) return jdbc.getAllColumnsWithParentage(tableId, snapshotId)
         val rows = drain<Long, DucklakeColumn>({ after, limit -> jdbc.readPlanningMetadata().getColumnsPage(tableId, snapshotId, after, limit) },
-            { it.columnId }, { budget().text(it.columnName, it.columnType, it.initialDefault) })
+            { it.columnId },
+            { budget().text(it.columnName, it.columnType, it.initialDefault, it.defaultValue, it.defaultValueType, it.defaultValueDialect) })
         validateColumns(rows, tableId)
         return rows.sortedWith(compareBy<DucklakeColumn> { it.columnOrder }.thenBy { it.columnId })
     }
@@ -704,5 +705,5 @@ internal class PagedDucklakeCatalog internal constructor(
         else drain<DucklakeColumnVersionCursor, DucklakeColumn>(
             { after, limit -> jdbc.readPlanningMetadata().listColumnVersionsPage(tableId, fromSnapshot, toSnapshot, after, limit) },
             { DucklakeColumnVersionCursor(it.beginSnapshot, it.columnId) },
-            { budget().text(it.columnName, it.columnType, it.initialDefault) })
+            { budget().text(it.columnName, it.columnType, it.initialDefault, it.defaultValue, it.defaultValueType, it.defaultValueDialect) })
 }

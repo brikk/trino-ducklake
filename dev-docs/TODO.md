@@ -15,9 +15,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Reads, types and statistics
 
-- [ ] RV-G08: 1.0 inline reads and `flush_inlined_data` still parse raw JDBC values, which is
-  backend-sensitive (typed CAST strings); only 1.1 catalogs use the decoded API
-  (`DucklakeInlinedRowCodec`). Move both to decoded catalog values.
 - [ ] Files written before a DuckDB `ALTER ... TYPE` to HUGEINT or TIMESTAMP cannot be read:
   trino-parquet has no reader from the old physical type to the promoted Trino type and the
   scan fails with `Unsupported Trino column type (decimal(38,0)) for Parquet column ([c] optional

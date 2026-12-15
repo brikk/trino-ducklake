@@ -1060,6 +1060,7 @@ class TestR07ConsumerTrial {
             Lane.NATIVE_QUACK -> "jdbc:duckdb:quack://${quack!!.getHost()}:${quack.getMappedPort()}?metadata_catalog=trial_meta"
         }
         val config = DucklakeConfig().setCatalogDatabaseUrl(url).setDataPath(data.toString()).setMaxCatalogConnections(1)
+            .setCatalogFormatVersion("1.1")
             .setCatalogDatabaseUser(pg?.getUser() ?: mysql?.getUser())
             .setCatalogDatabasePassword(pg?.getPassword() ?: mysql?.getPassword() ?: quack?.getToken())
         private var initialized = false
@@ -1104,7 +1105,7 @@ class TestR07ConsumerTrial {
 
         fun head(): Long = reader().use { c -> c.readSession(Supplier { c.currentSnapshotId }) }
 
-        fun reader() = JdbcDucklakeCatalog(config.toCatalogConfig().apply { enableFinal11Reads = true })
+        fun reader() = JdbcDucklakeCatalog(config.toCatalogConfig())
 
         fun runner(extra: Map<String, String> = emptyMap()): DistributedQueryRunner {
             val runner = DistributedQueryRunner.builder(testSessionBuilder().setCatalog("ducklake").setSchema("main").build())

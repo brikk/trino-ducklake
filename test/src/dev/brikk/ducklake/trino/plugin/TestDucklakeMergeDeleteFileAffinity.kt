@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.trino.Session
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import java.sql.DriverManager
@@ -24,6 +25,60 @@ import java.sql.DriverManager
  */
 class TestDucklakeMergeDeleteFileAffinity : AbstractDucklakeCrossEngineTest() {
     override fun isolatedCatalogName(): String = "merge-delete-affinity"
+
+    @Test
+    fun largeMergeAndChainedUpdateAreExactInBothEngines() {
+        val table = "test_schema.large_merge"
+        try {
+            createDuckdbConnection().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute("SET threads = 1")
+                    statement.execute("CREATE TABLE ducklake_db.$table AS SELECT i AS id, i AS v FROM range(100000) AS s(i)")
+                }
+            }
+            val original = duckdbRows(table).associate { it[0] to it[2] }
+            assertThat(original).hasSize(100_000)
+
+            computeActual(
+                    "MERGE INTO $table t USING (SELECT id FROM $table WHERE mod(id, 10) <> 0) s ON t.id = s.id " +
+                            "WHEN MATCHED AND mod(s.id, 2) = 0 THEN DELETE " +
+                            "WHEN MATCHED THEN UPDATE SET v = -s.id")
+            val puffinSession = Session.builder(session)
+                .setCatalogSessionProperty("ducklake", DucklakeSessionProperties.WRITE_DELETION_VECTORS, "true")
+                .build()
+            // Replace the large Parquet tombstone with Puffin while updating rows from lineage files.
+            computeActual(puffinSession,
+                    "MERGE INTO $table t USING (SELECT id FROM $table WHERE mod(id, 20) = 0 OR mod(id, 4) = 1) s " +
+                            "ON t.id = s.id WHEN MATCHED AND mod(s.id, 20) = 0 THEN DELETE " +
+                            "WHEN MATCHED THEN UPDATE SET v = -2 * s.id")
+
+            val expected = (0L until 100_000L).filter { it % 2 == 1L || it % 20 == 10L }.map { id ->
+                val value = when {
+                    id % 4 == 1L -> -2 * id
+                    id % 2 == 1L -> -id
+                    else -> id
+                }
+                listOf(id, value, original.getValue(id))
+            }
+            val trino = computeActual("SELECT id, v, \"\$row_id\" FROM $table ORDER BY id").materializedRows
+                .map { row -> row.fields.map { it as Long } }
+            assertThat(trino).containsExactlyElementsOf(expected)
+            assertThat(duckdbRows(table)).containsExactlyElementsOf(expected)
+        }
+        finally {
+            tryDropTable(table)
+        }
+    }
+
+    private fun duckdbRows(table: String): List<List<Long>> = createDuckdbConnection().use { connection ->
+        connection.createStatement().use { statement ->
+            statement.executeQuery("SELECT id, v, rowid FROM ducklake_db.$table ORDER BY id").use { rows ->
+                buildList {
+                    while (rows.next()) add(listOf(rows.getLong(1), rows.getLong(2), rows.getLong(3)))
+                }
+            }
+        }
+    }
 
     @Test
     fun mergeWritesAtMostOneActiveDeleteFilePerDataFile()

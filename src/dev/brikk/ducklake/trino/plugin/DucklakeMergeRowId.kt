@@ -20,15 +20,18 @@ import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.RowType
 import io.trino.spi.type.TypeUtils.writeNativeValue
 
-/** Worker-exchanged mutation locator, matching upstream's file identity + physical position. */
+/** Physical file identity + position, with optional embedded logical lineage for an UPDATE. */
 object DucklakeMergeRowId {
-    val TYPE: RowType = RowType.from(listOf(RowType.field("data_file_id", BIGINT), RowType.field("position", BIGINT)))
+    val TYPE: RowType = RowType.from(listOf(
+            RowType.field("data_file_id", BIGINT), RowType.field("position", BIGINT), RowType.field("lineage", BIGINT)))
 
-    data class Locator(val dataFileId: Long, val position: Long)
+    data class Locator(val dataFileId: Long, val position: Long, val lineage: Long?)
 
-    fun block(dataFileId: Long, positions: Block): Block = RowBlock.fromFieldBlocks(
+    fun block(dataFileId: Long, positions: Block, lineage: Block? = null): Block = RowBlock.fromFieldBlocks(
             positions.positionCount, arrayOf(
-                    RunLengthEncodedBlock.create(writeNativeValue(BIGINT, dataFileId), positions.positionCount), positions))
+                    RunLengthEncodedBlock.create(writeNativeValue(BIGINT, dataFileId), positions.positionCount),
+                    positions,
+                    lineage ?: RunLengthEncodedBlock.create(BIGINT.createNullBlock(), positions.positionCount)))
 
     fun read(block: Block, position: Int): Locator {
         require(!block.isNull(position)) { "DuckLake mutation locator is null" }
@@ -37,8 +40,12 @@ object DucklakeMergeRowId {
         require(!row.getRawFieldBlock(0).isNull(index) && !row.getRawFieldBlock(1).isNull(index)) {
             "DuckLake mutation locator has a null file ID or position"
         }
-        val result = Locator(BIGINT.getLong(row.getRawFieldBlock(0), index), BIGINT.getLong(row.getRawFieldBlock(1), index))
+        val embedded = row.getRawFieldBlock(2)
+        val lineage = if (embedded.isNull(index)) null else BIGINT.getLong(embedded, index)
+        val result = Locator(
+                BIGINT.getLong(row.getRawFieldBlock(0), index), BIGINT.getLong(row.getRawFieldBlock(1), index), lineage)
         require(result.dataFileId >= 0 && result.position >= 0) { "Negative DuckLake mutation locator: $result" }
+        require(lineage == null || lineage >= 0) { "Negative DuckLake mutation row lineage: $lineage" }
         return result
     }
 }

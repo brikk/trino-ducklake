@@ -41,6 +41,7 @@ import io.trino.plugin.hive.parquet.ParquetPageSourceFactory.createDataSource
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import io.trino.spi.block.Block
 import io.trino.spi.connector.ConnectorPageSource
 import io.trino.spi.connector.ConnectorTableHandle
 import io.trino.spi.predicate.Domain
@@ -82,7 +83,8 @@ internal class DucklakeParquetPageSourceFactory(
             effectivePredicate: TupleDomain<DucklakeColumnHandle>,
             fileSystem: TrinoFileSystem,
             cachedMetadata: ParquetMetadata? = null,
-            queryId: String? = null): ConnectorPageSource
+             queryId: String? = null,
+             carryMutationLineage: Boolean = false): ConnectorPageSource
     = catalog.queryPageSourceSession(queryId) {
         readStrategy.pinReadSession(catalog)
         val format = ducklakeSplit.fileFormat
@@ -105,7 +107,7 @@ internal class DucklakeParquetPageSourceFactory(
         else
             emptyList()
         val target = FileTarget(ducklakeSplit, currentTree, eraTree, defaults)
-        createParquetPageSource(inputFile, sourceColumns, target, effectivePredicate, fileSystem, cachedMetadata)
+        createParquetPageSource(inputFile, sourceColumns, target, effectivePredicate, fileSystem, cachedMetadata, carryMutationLineage)
     }
 
     /** What a file is projected onto: the split, the current and file-era column trees, and qualified defaults. */
@@ -121,7 +123,8 @@ internal class DucklakeParquetPageSourceFactory(
             target: FileTarget,
             effectivePredicate: TupleDomain<DucklakeColumnHandle>,
             fileSystem: TrinoFileSystem,
-            cachedMetadata: ParquetMetadata?): ConnectorPageSource
+             cachedMetadata: ParquetMetadata?,
+             carryMutationLineage: Boolean): ConnectorPageSource
     {
         val split = target.split
         return withDataSource(inputFile, split) { source, memoryContext ->
@@ -138,7 +141,12 @@ internal class DucklakeParquetPageSourceFactory(
                     Optional.empty(),
                     Optional.empty())
             readStrategy.chargeRows(catalog) { parquetMetadata.blocks.fold(0L) { n, block -> Math.addExact(n, block.rowCount) } }
-            val file = FileSchema(parquetMetadata.fileMetaData.schema)
+            val schema = parquetMetadata.fileMetaData.schema
+            if (carryMutationLineage) {
+                DucklakeDeleteFileSchema.requireUniqueInternalMarkerPaths(
+                        schema, split.dataFilePath, checkLineage = true, checkOrigins = false)
+            }
+            val file = FileSchema(schema)
             val resolvedColumnIO = resolveColumns(file, columns, target, effectivePredicate)
             val rowGroups = filterRowGroups(file, dataSource, parquetMetadata, columns, split, resolvedColumnIO, effectivePredicate)
 
@@ -147,6 +155,10 @@ internal class DucklakeParquetPageSourceFactory(
 
             val projection = FileColumnProjection(target, resolvedColumnIO, file.hasNameMap(split))
             fileColumns.forEach(projection::add)
+            val mutationLineage = if (carryMutationLineage) {
+                DucklakeDeleteFileSchema.resolveInternalRowIdColumn(file.messageColumnIO, split.dataFilePath)
+            } else null
+            mutationLineage?.let(projection::addMutationLineage)
 
             val dataSourceId: ParquetDataSourceId = dataSource.id
             val parquetReader = ParquetReader(
@@ -164,7 +176,8 @@ internal class DucklakeParquetPageSourceFactory(
                     Optional.empty()) // rowFilter
 
             var pageSource: ConnectorPageSource = projection.transforms.build(ParquetPageSource(parquetReader))
-            pageSource = injectPositionalColumns(pageSource, inputFile, fileSystem, split, fileColumns.size, positionalInjections)
+            pageSource = injectPositionalColumns(pageSource, inputFile, fileSystem, split,
+                    fileColumns.size, positionalInjections, fileColumns.size.takeIf { mutationLineage != null })
             pageSource = deleteFilter.apply(fileSystem, split, pageSource)
 
             log.debug("Created Parquet page source for %d columns from file: %s",
@@ -311,6 +324,13 @@ internal class DucklakeParquetPageSourceFactory(
         val transforms: TransformConnectorPageSource.Builder = TransformConnectorPageSource.builder()
         private var parquetColumnOrdinal = 0
 
+        fun addMutationLineage(column: Column) {
+            parquetColumns.add(column)
+            transforms.transform(parquetColumnOrdinal++) { block ->
+                validateMutationLineage(block, target.split.dataFilePath)
+            }
+        }
+
         fun add(column: DucklakeColumnHandle) {
             if (column.virtualKind() == VirtualKind.ROW_SNAPSHOT_ID) {
                 addNativeSnapshot(resolvedColumnIO[column])
@@ -397,7 +417,8 @@ internal class DucklakeParquetPageSourceFactory(
             fileSystem: TrinoFileSystem,
             split: DucklakeSplit,
             fileColumnCount: Int,
-            positionalInjections: List<PositionalInjection>): ConnectorPageSource
+             positionalInjections: List<PositionalInjection>,
+             mutationLineageChannel: Int?): ConnectorPageSource
     {
         if (positionalInjections.isEmpty()) {
             return pageSource
@@ -410,7 +431,7 @@ internal class DucklakeParquetPageSourceFactory(
                 }
         return PositionalVirtualInjectingPageSource(
                 pageSource, fileColumnCount + positionalInjections.size, positionalInjections,
-                split.rowIdStart, lineage, split.dataFileId)
+                 split.rowIdStart, lineage, split.dataFileId, mutationLineageChannel)
     }
 
     /** The embedded row-lineage array for a data file (parquet only), or null when it isn't carried. */
@@ -430,6 +451,18 @@ internal class DucklakeParquetPageSourceFactory(
 
     companion object {
         private val log: Logger = Logger.get(DucklakeParquetPageSourceFactory::class.java)
+
+        private fun validateMutationLineage(block: Block, path: String): Block {
+            for (position in 0 until block.positionCount) {
+                if (block.isNull(position)) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR, "Embedded DuckLake row-ID column contains NULL: $path")
+                }
+                if (BIGINT.getLong(block, position) < 0) {
+                    throw TrinoException(GENERIC_INTERNAL_ERROR, "Embedded DuckLake row-ID column contains negative value: $path")
+                }
+            }
+            return block
+        }
 
         /**
          * Whether the split carries any active position deletes — either external parquet/puffin

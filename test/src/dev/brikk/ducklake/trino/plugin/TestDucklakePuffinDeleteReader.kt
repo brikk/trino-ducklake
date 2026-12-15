@@ -17,6 +17,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.roaringbitmap.RoaringBitmap
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -259,14 +260,19 @@ class TestDucklakePuffinDeleteReader {
     }
 
     @Test
-    fun writerEncodeRoundTripsThroughReader() {
+    fun writerMatchesDucklakeWireFormatAndRoundTripsThroughReader() {
         for (positions in listOf(
                 setOf<Long>(),
                 setOf(0L),
                 setOf(0L, 5L, 1000L, 65535L),
                 setOf(1L, 2L, (1L shl 32) or 7L, (1L shl 32) or 99L),
                 (0L until 5000L).toSet() + setOf(4_000_000L, 4_294_967_290L))) {
-            val blob = DucklakePuffinDeleteWriter.encodeBlob(positions)
+            val output = ByteArrayOutputStream()
+            val fileSize = DucklakePuffinDeleteWriter.writeBlob(DucklakeLongSet.copyOf(positions), output)
+            val blob = output.toByteArray()
+            val expected = buildBlob(positions.groupBy { (it ushr 32).toInt() }.mapValues { it.value.toLongArray() })
+            assertThat(fileSize).isEqualTo(expected.size.toLong())
+            assertThat(blob).containsExactly(*expected)
             assertThat(DucklakePuffinDeleteReader.decodeBlob(blob))
                 .`as`("encode→decode round trip for %d positions", positions.size)
                 .containsExactlyInAnyOrderElementsOf(positions)

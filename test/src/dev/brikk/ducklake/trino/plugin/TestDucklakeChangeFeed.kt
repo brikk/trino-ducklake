@@ -195,9 +195,8 @@ class TestDucklakeChangeFeed : AbstractDucklakeIntegrationTest() {
     @Test
     fun rowidStableAcrossChainedUpdates() {
         // Default-on lineage: consecutive UPDATEs of the same row keep its ORIGINAL
-        // rowid forever. The second update reads its old rowid from the MERGE channel
-        // (positional) and the sink translates it through the source file's embedded
-        // lineage — without that translation the chain would break at hop two.
+        // rowid forever. The second update reads the preserved rowid from the source
+        // file's embedded lineage — without it the chain would break at hop two.
         val table = "test_schema.cf_chained_updates"
         try {
             computeActual("CREATE TABLE $table (id INTEGER, val VARCHAR)")

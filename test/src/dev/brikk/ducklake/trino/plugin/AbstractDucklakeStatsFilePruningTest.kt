@@ -67,8 +67,13 @@ abstract class AbstractDucklakeStatsFilePruningTest : AbstractDucklakeCrossEngin
         }
     }
 
-    /** Data-file paths the split manager emits for `c` constrained to [domain], as Trino would request them. */
-    protected fun splitPaths(tableName: String, domain: Domain): List<String> {
+    /** Data-file paths the split manager emits for the constrained column, as Trino would request them. */
+    protected fun splitPaths(
+            tableName: String,
+            domain: Domain,
+            columnName: String = "c",
+            footerInspectionEnabled: Boolean = true,
+            maxFooterInspections: Int = DucklakeCatalogStatsGuard.DEFAULT_MAX_INSPECTED_FILES): List<String> {
         val isolated = getIsolatedCatalog()
         val config = DucklakeConfig()
                 .setCatalogDatabaseUrl(isolated.jdbcUrl)
@@ -78,8 +83,8 @@ abstract class AbstractDucklakeStatsFilePruningTest : AbstractDucklakeCrossEngin
         JdbcDucklakeCatalog(config.toCatalogConfig()).use { catalog: DucklakeCatalog ->
             val snapshotId = catalog.currentSnapshotId
             val table = catalog.getTable("test_schema", tableName, snapshotId)!!
-            val column = catalog.getTableColumns(table.tableId, snapshotId).single { it.columnName == "c" }
-            val handle = DucklakeColumnHandle(column.columnId, "c", domain.type, true)
+            val column = catalog.getTableColumns(table.tableId, snapshotId).single { it.columnName == columnName }
+            val handle = DucklakeColumnHandle(column.columnId, columnName, domain.type, true)
             val tableHandle = DucklakeTableHandle(
                     "test_schema", tableName, table.tableId, snapshotId,
                     TupleDomain.withColumnDomains(mapOf(handle to domain)), TupleDomain.all())
@@ -90,7 +95,9 @@ abstract class AbstractDucklakeStatsFilePruningTest : AbstractDucklakeCrossEngin
                     NoopSplitAffinityProvider(),
                     DefaultDucklakeFileSystemFactory(LocalFileSystemFactory(java.nio.file.Path.of("/"))),
                     ParquetReaderConfig(),
-                    FileFormatDataSourceStats())
+                    FileFormatDataSourceStats(),
+                    maxStatsGuardFooterInspections = maxFooterInspections,
+                    footerInspectionEnabled = footerInspectionEnabled)
             splitManager.getSplits(null, SESSION, tableHandle, mutableSetOf(), Constraint.alwaysTrue()).use { source ->
                 val paths = mutableListOf<String>()
                 while (!source.isFinished) {

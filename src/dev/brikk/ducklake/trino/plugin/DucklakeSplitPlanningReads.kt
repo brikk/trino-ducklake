@@ -13,6 +13,7 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import dev.brikk.ducklake.catalog.ColumnRangePredicate
 import dev.brikk.ducklake.catalog.DucklakeCatalog
 import dev.brikk.ducklake.catalog.DucklakeDataFile
 import dev.brikk.ducklake.catalog.DucklakeDataFileCursor
@@ -23,6 +24,7 @@ import dev.brikk.ducklake.catalog.DucklakePartitionSpec
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
+import java.time.LocalDate
 import java.util.concurrent.CancellationException
 
 /**
@@ -77,6 +79,17 @@ internal class SplitPlanningAccounting(private val limits: SplitPlanningLimits) 
         }
     }
 
+    fun tryReserveRangeProbe(activeFileCount: Int): Boolean {
+        // Catalog 0.21 processes 1024 files per page, using one lookahead row. Round up the reservation.
+        val probePages = activeFileCount / SplitPlanningLimits.MAX_CATALOG_PAGE_SIZE + 1
+        if (probePages > limits.maxPages - pages || activeFileCount > limits.maxMetadataRows - metadataRows) {
+            return false
+        }
+        pages += probePages
+        metadataRows += activeFileCount
+        return true
+    }
+
     fun file(file: DucklakeDataFile) {
         metadataRow()
         if (++files > limits.maxFiles) refuse("total file descriptor budget (${limits.maxFiles})")
@@ -128,6 +141,83 @@ internal class DucklakeSplitPlanningReads(
 
     fun supportsByIdPartitionSpecs(): Boolean =
             catalog is JdbcDucklakeCatalog || catalog is DucklakeControlledReads
+
+    /**
+     * The catalog range API pages over active file IDs in the owned read session. A one-sided
+     * probe keeps files whose opposite stat is unknown or reaches the probe. Use its bounded
+     * scan instead of fetching the table's raw file-column stats into the connector.
+     */
+    fun probeTemporalStats(
+            table: DucklakeTableHandle,
+            range: ColumnRangePredicate,
+            activeFileCount: Int,
+            accounting: SplitPlanningAccounting?): List<Long>? {
+        checkNotInterrupted()
+        if (accounting?.tryReserveRangeProbe(activeFileCount) == false) {
+            return null
+        }
+        return catalog.findDataFileIdsInRange(table.tableId, table.snapshotId, range)
+    }
+
+    /**
+     * Prove which files excluded by an ordinary lower bound could not have hidden an unsigned wide
+     * year between their stored extrema. The legacy Trino writer padded ordinary years to four
+     * digits and wrote zoned stats in UTC. An unsigned wide year sorts in the gap after an ordinary
+     * year, never inside it. The caller has already checked that the min is ordinary and that the
+     * catalog could compare the max to the predicate. Both probes use that same catalog snapshot.
+     */
+    fun proveTimestampBoundsHaveNoWideYearGap(
+            table: DucklakeTableHandle,
+            range: ColumnRangePredicate,
+            fileIds: Set<Long>,
+            activeFileCount: Int,
+            accounting: SplitPlanningAccounting?): Set<Long> {
+        val lastYear = range.minValue?.substringBefore('-')?.toIntOrNull() ?: return emptySet()
+        if (lastYear <= 1000) return fileIds
+        if (fileIds.isEmpty() || accounting == null) return emptySet()
+
+        val proved = mutableSetOf<Long>()
+        // The first window includes all years through 1000: the first possible bare wide year,
+        // 10000, sorts after every ordinary timestamp through the end of 1000.
+        val windows = ArrayDeque(listOf(TimestampYearWindow(1000, lastYear, fileIds)))
+        while (windows.isNotEmpty()) {
+            val children = splitTimestampYearWindow(
+                    table, range.columnId, windows.removeFirst(), activeFileCount, accounting) ?: break
+            for (child in children) {
+                if (child.firstYear == child.lastYear) {
+                    proved += child.fileIds
+                }
+                else if (child.fileIds.isNotEmpty()) {
+                    windows.addLast(child)
+                }
+            }
+        }
+        return proved
+    }
+
+    private fun splitTimestampYearWindow(
+            table: DucklakeTableHandle,
+            columnId: Long,
+            window: TimestampYearWindow,
+            activeFileCount: Int,
+            accounting: SplitPlanningAccounting): List<TimestampYearWindow>? {
+        val splitYear = (window.firstYear + window.lastYear + 1) / 2
+        val firstDay = LocalDate.of(splitYear, 1, 1)
+        val earlyMin = probeTemporalStats(
+                table, ColumnRangePredicate(columnId, null, "${firstDay.minusDays(1)}T23:59:59.999999999Z"),
+                activeFileCount, accounting)?.filterTo(hashSetOf()) { it in window.fileIds } ?: return null
+        val lateMax = probeTemporalStats(
+                table, ColumnRangePredicate(columnId, "${firstDay}T00:00:00Z", null),
+                activeFileCount, accounting)?.filterTo(hashSetOf()) { it in window.fileIds } ?: return null
+
+        // A file returned by both probes straddles the lexical gap. Neither probe returning
+        // it provides contradictory evidence. Leave both cases subject to verification.
+        return listOf(
+                TimestampYearWindow(window.firstYear, splitYear - 1, earlyMin - lateMax),
+                TimestampYearWindow(splitYear, window.lastYear, lateMax - earlyMin))
+    }
+
+    private data class TimestampYearWindow(val firstYear: Int, val lastYear: Int, val fileIds: Set<Long>)
 
     fun loadDataFiles(
             tableHandle: DucklakeTableHandle,

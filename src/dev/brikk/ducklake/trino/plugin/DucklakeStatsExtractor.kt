@@ -15,6 +15,8 @@ package dev.brikk.ducklake.trino.plugin
 
 import dev.brikk.ducklake.catalog.DucklakeFileColumnStats
 import dev.brikk.ducklake.catalog.DucklakeStatTypes
+import dev.brikk.ducklake.trino.plugin.DucklakeTimestampValues.formatDuckdbDate
+import dev.brikk.ducklake.trino.plugin.DucklakeTimestampValues.formatDuckdbTimestamp
 import io.trino.spi.type.BigintType
 import io.trino.spi.type.BooleanType
 import io.trino.spi.type.DateType
@@ -504,7 +506,9 @@ object DucklakeStatsExtractor {
         if (physicalType != null && physicalType != org.apache.parquet.format.Type.INT32) {
             return null
         }
-        return littleEndianIntOrNull(value)?.let { LocalDate.ofEpochDay(it.toLong()).toString() }
+        return littleEndianIntOrNull(value)
+                ?.takeIf(DucklakeDuckdbTemporalParser::isFiniteDuckdbEpochDay)
+                ?.let { formatDuckdbDate(LocalDate.ofEpochDay(it.toLong())) }
     }
 
     private fun convertInt32(
@@ -555,9 +559,9 @@ object DucklakeStatsExtractor {
         if (physicalType == org.apache.parquet.format.Type.INT96) {
             return null
         }
-        val raw = littleEndianLongOrNull(value) ?: return null
+        val raw = littleEndianLongOrNull(value)?.takeIf(DucklakeDuckdbTemporalParser::isFiniteLong) ?: return null
         val instant = timestampInstant(raw, unit ?: inferredTimestampUnit(type))
-        return formatTimestamp(LocalDateTime.ofInstant(instant, ZoneOffset.UTC))
+        return formatDuckdbTimestamp(LocalDateTime.ofInstant(instant, ZoneOffset.UTC))
     }
 
     private fun convertTimestampTz(
@@ -567,9 +571,9 @@ object DucklakeStatsExtractor {
         if (physicalType == org.apache.parquet.format.Type.INT96) {
             return null
         }
-        val raw = littleEndianLongOrNull(value) ?: return null
+        val raw = littleEndianLongOrNull(value)?.takeIf(DucklakeDuckdbTemporalParser::isFiniteLong) ?: return null
         val instant = timestampInstant(raw, unit ?: TimeUnit.MICROS)
-        return formatTimestamp(LocalDateTime.ofInstant(instant, ZoneOffset.UTC)) + "+00"
+        return formatDuckdbTimestamp(LocalDateTime.ofInstant(instant, ZoneOffset.UTC)) + "+00"
     }
 
     /** DuckDB `Time::ToString`: mandatory seconds, trimmed fraction. */
@@ -699,19 +703,6 @@ object DucklakeStatsExtractor {
                 Math.floorMod(value, unitsPerSecond) * nanosPerUnit)
     }
 
-    /** DuckDB `Timestamp::ToString`: space separator, mandatory seconds, trimmed fraction. */
-    private fun formatTimestamp(value: LocalDateTime): String {
-        val base = String.format(
-                Locale.ROOT,
-                "%04d-%02d-%02d %02d:%02d:%02d",
-                value.year, value.monthValue, value.dayOfMonth,
-                value.hour, value.minute, value.second)
-        if (value.nano == 0) {
-            return base
-        }
-        return "$base.${value.nano.toString().padStart(9, '0').trimEnd('0')}"
-    }
-
     /**
      * Non-string DuckLake catalog types degraded to Trino `VARCHAR` (`uint128`, `interval`,
      * `variant`) produce lexicographic UTF-8 Parquet min/max bounds whose ordering disagrees with
@@ -734,13 +725,17 @@ object DucklakeStatsExtractor {
         is TinyintType, is SmallintType, is IntegerType, is BigintType, is DecimalType ->
             runCatching { BigDecimal(left).compareTo(BigDecimal(right)) }.getOrNull()
         is BooleanType -> compareBooleanBounds(left, right)
-        is DateType -> DucklakeStatTypes.compareOrNull(left, right, "date")
+        is DateType, is TimestampType, is TimestampWithTimeZoneType -> compareTemporalBounds(type, left, right)
         is TimeType -> DucklakeStatTypes.compareOrNull(left, right, "time")
-        is TimestampType -> DucklakeStatTypes.compareOrNull(left, right, "timestamp")
-        is TimestampWithTimeZoneType -> DucklakeStatTypes.compareOrNull(left, right, "timestamptz")
         is VarcharType -> DucklakeStatTypes.compareOrNull(left, right, "varchar")
         is UuidType -> DucklakeStatTypes.compareOrNull(left, right, "uuid")
         else -> null
+    }
+
+    private fun compareTemporalBounds(type: Type, left: String, right: String): Int? {
+        val a = DucklakeDuckdbTemporalParser.statKey(type, left) ?: return null
+        val b = DucklakeDuckdbTemporalParser.statKey(type, right) ?: return null
+        return a.compareTo(b)
     }
 
     private fun compareBooleanBounds(left: String, right: String): Int? {

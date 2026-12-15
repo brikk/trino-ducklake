@@ -744,7 +744,7 @@ internal class TestDucklakeStatsExtractor {
         private val INT_TYPE: Type = Type.INT32
         private val BYTE_ARRAY_TYPE: Type = Type.BYTE_ARRAY
 
-        private fun fileMetaData(vararg rowGroups: RowGroup): FileMetaData {
+        fun fileMetaData(vararg rowGroups: RowGroup): FileMetaData {
             val fm = FileMetaData()
             fm.setVersion(1)
             fm.setSchema(listOf(SchemaElement("root")))
@@ -753,7 +753,7 @@ internal class TestDucklakeStatsExtractor {
             return fm
         }
 
-        private fun rowGroup(valueCountPerColumn: Long, vararg columns: ColumnChunk): RowGroup {
+        fun rowGroup(valueCountPerColumn: Long, vararg columns: ColumnChunk): RowGroup {
             val rg = RowGroup()
             rg.setColumns(listOf(*columns))
             // num_rows must be set on a valid thrift RowGroup, but extractStats reads
@@ -766,7 +766,7 @@ internal class TestDucklakeStatsExtractor {
             return rg
         }
 
-        private fun column(
+        fun column(
                 type: Type,
                 minValue: ByteArray,
                 maxValue: ByteArray,
@@ -819,11 +819,11 @@ internal class TestDucklakeStatsExtractor {
             return chunk
         }
 
-        private fun intBytes(v: Int): ByteArray {
+        fun intBytes(v: Int): ByteArray {
             return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
         }
 
-        private fun longBytes(v: Long): ByteArray =
+        fun longBytes(v: Long): ByteArray =
             ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array()
 
         private fun floatBytes(v: Float): ByteArray =

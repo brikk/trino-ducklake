@@ -18,11 +18,17 @@ import dev.brikk.ducklake.catalog.DucklakeInvalidOperationException
 import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import io.airlift.slice.Slices
 import io.trino.filesystem.cache.NoopSplitAffinityProvider
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats
+import io.trino.plugin.hive.parquet.ParquetReaderConfig
 import io.trino.spi.TrinoException
 import io.trino.spi.connector.Constraint
 import io.trino.spi.predicate.Domain
+import io.trino.spi.predicate.Range
 import io.trino.spi.predicate.TupleDomain
+import io.trino.spi.predicate.ValueSet
+import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.IntegerType.INTEGER
+import io.trino.spi.type.TimestampType.TIMESTAMP_MICROS
 import io.trino.spi.type.VarcharType.VARCHAR
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -32,6 +38,7 @@ import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
+import java.time.LocalDate
 import java.util.concurrent.CancellationException
 import java.util.function.Supplier
 
@@ -56,8 +63,8 @@ class TestDucklakeReleasedSplitPlanning {
                         "AUTOMATIC_MIGRATION FALSE, METADATA_CATALOG 'meta')",
                 )
                 stmt.execute("CALL lake.set_option('data_inlining_row_limit', 0)")
-                stmt.execute("CREATE TABLE lake.big(i INTEGER)")
-                stmt.execute("INSERT INTO lake.big VALUES (1)")
+                stmt.execute("CREATE TABLE lake.big(i INTEGER, d DATE, ts TIMESTAMP)")
+                stmt.execute("INSERT INTO lake.big SELECT i, DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00' FROM range(3) t(i)")
                 stmt.execute("CREATE TABLE lake.small(i INTEGER)")
                 stmt.execute("INSERT INTO lake.small VALUES (7)")
                 stmt.execute("DETACH lake")
@@ -79,8 +86,17 @@ class TestDucklakeReleasedSplitPlanning {
                         "(data_file_id, table_id, begin_snapshot, end_snapshot, file_order, path, path_is_relative, " +
                         "file_format, record_count, file_size_bytes, footer_size, row_id_start, partition_id) " +
                         "SELECT ${maxFileId + 1} + r, $tableId, $beginSnap, NULL, r + 1, " +
-                        "'f_' || CAST(r AS VARCHAR) || '.parquet', TRUE, 'parquet', 1, 128, 64, r + 1, NULL " +
+                        "'f_' || CAST(r AS VARCHAR) || '.parquet', TRUE, 'parquet', 3, 128, 64, 3 * r + 3, NULL " +
                         "FROM range(10000) t(r)",
+                )
+                stmt.execute(
+                    "INSERT INTO ducklake_file_column_stats " +
+                        "(table_id, data_file_id, column_id, min_value, max_value, null_count, value_count) " +
+                        "SELECT f.table_id, f.data_file_id, c.column_id, " +
+                        "CASE WHEN c.column_name='d' THEN '2000-01-01' ELSE '2000-01-01 00:00:00' END, " +
+                        "CASE WHEN c.column_name='d' THEN '2000-12-31' ELSE '2000-12-31 23:59:59.999999' END, 0, 3 " +
+                        "FROM ducklake_data_file f JOIN ducklake_column c ON c.table_id=f.table_id " +
+                        "WHERE f.table_id=$tableId AND f.data_file_id>$maxFileId AND c.column_name IN ('d', 'ts')",
                 )
             }
         }
@@ -109,6 +125,31 @@ class TestDucklakeReleasedSplitPlanning {
                 Constraint.alwaysTrue(),
             )
             assertThat(bigSplits).hasSize(10_001)
+
+            val cachePolicy = DucklakeCatalogStatsGuardPolicy.fromCatalogConfig(mapOf("fs.cache.enabled" to "true"))
+            val cacheEnabledManager = DucklakeSplitManager(
+                catalog, config, pathResolver, NoopSplitAffinityProvider(), null,
+                ParquetReaderConfig(), FileFormatDataSourceStats(),
+                footerInspectionEnabled = cachePolicy.footerInspectionEnabled,
+            )
+            // All files describe three rows. The synthetic files have no Parquet bodies, so the
+            // planner must prune them using the catalog alone while footer inspection is disabled.
+            val date = LocalDate.of(2024, 1, 1).toEpochDay()
+            val timestamp = DucklakeTimestampValues.timestamp("2024-01-01 00:00:00", TIMESTAMP_MICROS)
+            val columns = catalog.getTableColumns(bigId, snapshotId).associateBy { it.columnName }
+            for ((columnName, type, value) in listOf(Triple("d", DATE, date), Triple("ts", TIMESTAMP_MICROS, timestamp))) {
+                val column = DucklakeColumnHandle(columns.getValue(columnName).columnId, columnName, type, true)
+                for (range in listOf(Range.equal(type, value), Range.greaterThanOrEqual(type, value))) {
+                    val filtered = DucklakeTableHandle(
+                        "main", "big", bigId, snapshotId,
+                        TupleDomain.withColumnDomains(mapOf(column to Domain.create(ValueSet.ofRanges(range), false))),
+                        TupleDomain.all(),
+                    )
+                    assertThat(allSplits(cacheEnabledManager, filtered, Constraint.alwaysTrue()))
+                        .`as`("catalog-only $columnName $range pruning with fs.cache.enabled")
+                        .hasSize(1)
+                }
+            }
 
             // Normal aggregate ceiling (files / pages / metadata rows) still rejects loudly and recovers.
             val fileCappedManager = DucklakeSplitManager(

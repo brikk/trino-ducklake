@@ -12,9 +12,6 @@ Wrong values, unsafe behaviour, or a supported operation that fails.
 
 ### Values, history and transactions
 
-- [ ] RV-17a: current column defaults are not exposed through `ColumnMetadata`, so Trino INSERT
-  writes NULL for an omitted column that has a DuckDB `DEFAULT`. Expose supported current
-  defaults (distinct from initial defaults).
 
 ### Reads, types and statistics
 

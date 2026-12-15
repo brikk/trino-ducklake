@@ -55,15 +55,35 @@ internal class DucklakeWriteSort(
         get() = runBytes + outputBufferBytes + pageBuilderBytes + readers.sumOf { it.retainedBytes }
 
     fun append(page: Page) {
-        val bytes = page.retainedSizeInBytes + INDEX_BYTES_PER_ROW * page.positionCount +
-                INDEX_BYTES_PER_PAGE_BLOCK * (1L + page.channelCount)
-        if (page.positionCount > MAX_RUN_ROWS || (bytes > MAX_RUN_BYTES && page.positionCount > 1)) {
-            val middle = page.positionCount / 2
-            append(compactRegion(page, 0, middle))
-            append(compactRegion(page, middle, page.positionCount - middle))
-            return
+        val bytes = page.retainedSizeInBytes + indexBytes(page)
+        if (page.positionCount in 2..MAX_RUN_ROWS && bytes <= MAX_RUN_BYTES) {
+            addToRun(page, bytes)
         }
+        else {
+            appendCompactRegions(page)
+        }
+    }
 
+    private fun appendCompactRegions(page: Page) {
+        val rows = page.positionCount
+        // Use the logical size to skip copying a region that already needs splitting.
+        // copyPositions also compacts dictionaries that retain unused backing entries.
+        if (rows <= MAX_RUN_ROWS && (rows == 1 || page.sizeInBytes + indexBytes(page) <= MAX_RUN_BYTES)) {
+            val positions = IntArray(rows) { it }
+            val compact = page.copyPositions(positions, 0, rows)
+            val bytes = compact.retainedSizeInBytes + indexBytes(compact)
+            // Only a detached single row may exceed the run budget.
+            if (rows == 1 || bytes <= MAX_RUN_BYTES) {
+                addToRun(compact, bytes)
+                return
+            }
+        }
+        val middle = rows / 2
+        appendCompactRegions(page.getRegion(0, middle))
+        appendCompactRegions(page.getRegion(middle, rows - middle))
+    }
+
+    private fun addToRun(page: Page, bytes: Long) {
         if (runRows != 0 && (runBytes + bytes > MAX_RUN_BYTES || runRows + page.positionCount > MAX_RUN_ROWS)) {
             spillRun()
         }
@@ -72,12 +92,8 @@ internal class DucklakeWriteSort(
         runRows += page.positionCount
     }
 
-    // Drop oversized backing storage before retaining a region. A single oversized value
-    // can still exceed the run target, but it never shares a run with any other input page.
-    private fun compactRegion(page: Page, start: Int, length: Int): Page =
-            page.getRegion(start, length).also {
-                if (it.sizeInBytes <= MAX_RUN_BYTES) it.compact()
-            }
+    private fun indexBytes(page: Page): Long =
+            INDEX_BYTES_PER_ROW * page.positionCount + INDEX_BYTES_PER_PAGE_BLOCK * (1L + page.channelCount)
 
     fun writeSorted(output: (Page) -> Unit) {
         if (runCount == 0L) {

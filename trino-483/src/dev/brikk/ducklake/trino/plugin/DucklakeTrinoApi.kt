@@ -15,6 +15,7 @@ package dev.brikk.ducklake.trino.plugin
 
 import io.airlift.slice.Slice
 import io.trino.parquet.ParquetTypeUtils
+import io.trino.spi.block.BlockEncoding
 import io.trino.spi.connector.ConnectorMergeSink
 import io.trino.spi.connector.ConnectorMergeTableHandle
 import io.trino.spi.connector.ConnectorMetadata
@@ -68,6 +69,9 @@ abstract class DucklakePageSourceProviderFactorySpi : ConnectorPageSourceProvide
 }
 
 internal object DucklakeTrinoApi {
+    // BOOLEAN uses the shared ByteArrayBlockEncoding on 483.
+    val additionalSpillBlockEncodings: List<BlockEncoding> = emptyList()
+
     @Suppress("UnusedParameter") // 484's equivalent helper needs the logical element type.
     fun arrayElementColumn(elementType: Type, column: ColumnIO): ColumnIO = ParquetTypeUtils.getArrayElementColumn(column)
 

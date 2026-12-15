@@ -86,7 +86,7 @@ internal class DucklakeSpillBlockSerde(types: List<Type>) : BlockEncodingSerde {
                 RowBlockEncoding(),
                 DictionaryBlockEncoding(),
                 RunLengthBlockEncoding(),
-                VariantBlockEncoding())
+                VariantBlockEncoding()) + DucklakeTrinoApi.additionalSpillBlockEncodings
         private val encodingIds = encodings.withIndex().associate { it.value.blockClass to it.index }
     }
 }

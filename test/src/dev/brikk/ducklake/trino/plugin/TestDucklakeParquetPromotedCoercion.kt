@@ -62,6 +62,46 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Optional
 
+internal class TestDucklakeSignedDecimalPromotedCoercion {
+    @Test
+    fun signedIntegersToDecimalScaleExactlyAndRefuseNarrowTargets() {
+        val int32 = Types.optional(PrimitiveTypeName.INT32).named("i")
+        val int64 = Types.optional(PrimitiveTypeName.INT64)
+                .`as`(LogicalTypeAnnotation.intType(64, true)).named("b")
+        val short = DecimalType.createDecimalType(12, 2)
+        val wide = DecimalType.createDecimalType(38, 19)
+        val shortCoercion = DucklakeParquetPromotedCoercion.primitiveCoercion(short, int32)!!
+        val wideCoercion = DucklakeParquetPromotedCoercion.primitiveCoercion(wide, int64)!!
+        assertThat(shortCoercion.readType).isEqualTo(INTEGER)
+        assertThat(wideCoercion.readType).isEqualTo(BIGINT)
+        val ints = INTEGER.createBlockBuilder(null, 3)
+        INTEGER.writeLong(ints, Int.MIN_VALUE.toLong())
+        INTEGER.writeLong(ints, Int.MAX_VALUE.toLong())
+        ints.appendNull()
+        val longs = BIGINT.createBlockBuilder(null, 3)
+        BIGINT.writeLong(longs, Long.MIN_VALUE)
+        BIGINT.writeLong(longs, Long.MAX_VALUE)
+        longs.appendNull()
+
+        val shortBlock = shortCoercion.coerce(ints.build())
+        val wideBlock = wideCoercion.coerce(longs.build())
+        assertThat(short.getLong(shortBlock, 0)).isEqualTo(-214_748_364_800L)
+        assertThat(short.getLong(shortBlock, 1)).isEqualTo(214_748_364_700L)
+        assertThat(wide.getObject(wideBlock, 0)).isEqualTo(Int128.valueOf("-92233720368547758080000000000000000000"))
+        assertThat(wide.getObject(wideBlock, 1)).isEqualTo(Int128.valueOf("92233720368547758070000000000000000000"))
+        assertThat(shortBlock.isNull(2)).isTrue()
+        assertThat(wideBlock.isNull(2)).isTrue()
+
+        val narrowTargets = listOf(DecimalType.createDecimalType(11, 2) to int32, DecimalType.createDecimalType(38, 20) to int64)
+        for ((target, physical) in narrowTargets) {
+            assertThatThrownBy { DucklakeParquetPromotedCoercion.primitiveCoercion(target, physical) }
+                    .isInstanceOfSatisfying(TrinoException::class.java) {
+                        assertThat(it.errorCode).isEqualTo(NOT_SUPPORTED.toErrorCode())
+                    }
+        }
+    }
+}
+
 class TestDucklakeParquetPromotedCoercion {
     private val typeOperators = TypeOperators()
 
@@ -109,7 +149,7 @@ class TestDucklakeParquetPromotedCoercion {
                 .isEqualTo(106_751L * 86_400_000_000L)
         assertThat(DucklakeParquetPromotedCoercion.dateDaysToNanoTimestampEpochMicros(-106_751))
                 .isEqualTo(-106_751L * 86_400_000_000L)
-        for (outOfNanoRange in listOf(106_752, -106_752, 193_578, Int.MAX_VALUE, Int.MIN_VALUE)) {
+        for (outOfNanoRange in listOf(106_752L, -106_752L, 193_578L, Long.MAX_VALUE, Long.MIN_VALUE)) {
             assertThatThrownBy { DucklakeParquetPromotedCoercion.dateDaysToNanoTimestampEpochMicros(outOfNanoRange) }
                     .isInstanceOfSatisfying(TrinoException::class.java) {
                         assertThat(it.errorCode).isEqualTo(NUMERIC_VALUE_OUT_OF_RANGE.toErrorCode())
@@ -259,7 +299,7 @@ class TestDucklakeParquetPromotedCoercion {
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsTs, tsLeaf, 0, TIMESTAMP_TZ_MICROS)).isTrue()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, int32Leaf, 0, BIGINT)).isTrue()
 
-        // Unsigned INT32/INT64 and unannotated integer leaves under DECIMAL(20,0) must skip worker pushdown,
+        // Integer leaves read as DECIMAL(20,0) must skip worker pushdown,
         // while genuine Parquet DECIMAL(20,0) leaves remain prunable.
         val uint32Leaf = Types.optional(PrimitiveTypeName.INT32)
                 .`as`(LogicalTypeAnnotation.intType(32, false)).named("v")
@@ -275,6 +315,7 @@ class TestDucklakeParquetPromotedCoercion {
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, uint32Leaf, 0, BIGINT)).isFalse()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt64, uint64Leaf, 0, dec20)).isFalse()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, uint32Leaf, 0, dec20)).isFalse()
+        assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt32, int32Leaf, 0, dec20)).isFalse()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(noStatsInt64, int64Leaf, 0, dec20)).isFalse()
         assertThat(DucklakeStatsExtractor.hasSafeRowGroupBounds(withStatsDec20, dec20Leaf, 0, dec20)).isTrue()
     }
@@ -521,6 +562,141 @@ class TestDucklakeParquetPromotedCoercion {
 
         assertThat(stats[0]).isEqualTo(DucklakeFileColumnStats(1L, 110L, 3L, 1L, null, null, null))
         assertThat(stats[1]).isEqualTo(DucklakeFileColumnStats(2L, 70L, 2L, 2L, null, null, null))
+    }
+
+    @Test
+    fun mapCoercionRejectsWideIntegerTextKeysThatBothRoundToInfinity() {
+        val sourceType = MapType(VARCHAR, VARCHAR, typeOperators)
+        val targetType = MapType(REAL, VARCHAR, typeOperators)
+        val physicalKey = Types.required(PrimitiveTypeName.BINARY)
+                .`as`(LogicalTypeAnnotation.stringType()).named("key")
+        val keyCoercion = DucklakeParquetPromotedCoercion.primitiveCoercion(REAL, physicalKey)!!
+        val coercion = DucklakeParquetPromotedCoercion.mapCoercion(sourceType, targetType, keyCoercion, null)
+        val builder = sourceType.createBlockBuilder(null, 1) as MapBlockBuilder
+        builder.buildEntry<RuntimeException> { keys, values ->
+            VARCHAR.writeString(keys, "340282356779733661637539395458142568448")
+            VARCHAR.writeString(values, "rounds to infinity")
+            VARCHAR.writeString(keys, "340282366920938463463374607431768211455")
+            VARCHAR.writeString(values, "also rounds to infinity")
+        }
+        assertThatThrownBy { coercion.coerce(builder.build()) }
+                .isInstanceOf(io.trino.spi.block.DuplicateMapKeyException::class.java)
+                .hasMessageContaining("Duplicate map keys")
+    }
+
+    @Test
+    fun mapCoercionRejectsDuplicateKeysAfterCoercionIncludingNestedMaps() {
+        val dec18 = DecimalType.createDecimalType(18, 0)
+        val readMapType = MapType(dec18, VARCHAR, typeOperators)
+        val targetMapType = MapType(REAL, VARCHAR, typeOperators)
+        val mapFactory: (io.trino.spi.type.Type, io.trino.spi.type.Type) -> MapType =
+                { k, v -> MapType(k, v, typeOperators) }
+
+        val decKeyLeaf = Types.required(PrimitiveTypeName.INT64)
+                .`as`(LogicalTypeAnnotation.decimalType(0, 18)).named("key")
+        val valLeaf = Types.optional(PrimitiveTypeName.BINARY)
+                .`as`(LogicalTypeAnnotation.stringType()).named("value")
+        val mapGroup = Types.optionalGroup()
+                .`as`(LogicalTypeAnnotation.mapType())
+                .addField(Types.repeatedGroup().addField(decKeyLeaf).addField(valLeaf).named("key_value"))
+                .named("m")
+
+        fun buildReadMapBlock(entries: List<Pair<Long, String>>): io.trino.spi.block.Block {
+            val builder = readMapType.createBlockBuilder(null, 1) as MapBlockBuilder
+            builder.buildEntry<RuntimeException> { k, v ->
+                for ((key, value) in entries) {
+                    dec18.writeLong(k, key)
+                    VARCHAR.writeString(v, value)
+                }
+            }
+            return builder.build()
+        }
+
+        val topSchema = Types.buildMessage().addField(mapGroup).named("root")
+        val topPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                targetMapType, ColumnIOFactory().getColumnIO(topSchema).getChild(0), mapTypeFactory = mapFactory).orElseThrow()
+        val topCoercion = topPlan.coercion!!
+        // Distinct coerced keys succeed.
+        val okCoerced = topCoercion.coerce(buildReadMapBlock(listOf(16_777_216L to "a", 16_777_218L to "b")))
+        assertThat(targetMapType.getObject(okCoerced, 0).size).isEqualTo(2)
+        // Colliding keys (16777216 and 16777217 both coerce to 16777216.0f) fail loudly before page return.
+        assertThatThrownBy {
+            topCoercion.coerce(buildReadMapBlock(listOf(16_777_216L to "a", 16_777_217L to "b")))
+        }.isInstanceOf(io.trino.spi.block.DuplicateMapKeyException::class.java)
+                .hasMessageContaining("Duplicate map keys")
+
+        // Nested inside ROW: ROW(m MAP(DECIMAL(18, 0), VARCHAR)) -> ROW(m MAP(REAL, VARCHAR))
+        val rowSchema = Types.buildMessage()
+                .addField(Types.optionalGroup().addField(mapGroup).named("r"))
+                .named("root")
+        val targetRow = RowType.from(listOf(RowType.Field(Optional.of("m"), targetMapType)))
+        val rowPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                targetRow, ColumnIOFactory().getColumnIO(rowSchema).getChild(0), mapTypeFactory = mapFactory).orElseThrow()
+        val readRowType = (rowPlan.field as GroupField).type as RowType
+        val rowBuilder = readRowType.createBlockBuilder(null, 1) as RowBlockBuilder
+        rowBuilder.buildEntry<RuntimeException> { fields ->
+            (fields[0] as MapBlockBuilder).buildEntry<RuntimeException> { k, v ->
+                dec18.writeLong(k, 16_777_216L); VARCHAR.writeString(v, "a")
+                dec18.writeLong(k, 16_777_217L); VARCHAR.writeString(v, "b")
+            }
+        }
+        assertThatThrownBy { rowPlan.coercion!!.coerce(rowBuilder.build()) }
+                .isInstanceOf(io.trino.spi.block.DuplicateMapKeyException::class.java)
+
+        // Nested inside ARRAY: ARRAY(MAP(DECIMAL(18, 0), VARCHAR)) -> ARRAY(MAP(REAL, VARCHAR))
+        val arrSchema = Types.buildMessage()
+                .addField(Types.optionalGroup()
+                        .`as`(LogicalTypeAnnotation.listType())
+                        .addField(Types.repeatedGroup()
+                                .addField(Types.optionalGroup()
+                                        .`as`(LogicalTypeAnnotation.mapType())
+                                        .addField(Types.repeatedGroup().addField(decKeyLeaf).addField(valLeaf).named("key_value"))
+                                        .named("element"))
+                                .named("list"))
+                        .named("a"))
+                .named("root")
+        val targetArr = ArrayType(targetMapType)
+        val arrPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                targetArr, ColumnIOFactory().getColumnIO(arrSchema).getChild(0), mapTypeFactory = mapFactory).orElseThrow()
+        val readArrType = (arrPlan.field as GroupField).type as ArrayType
+        val arrBuilder = readArrType.createBlockBuilder(null, 1) as ArrayBlockBuilder
+        arrBuilder.buildEntry<RuntimeException> { elem ->
+            (elem as MapBlockBuilder).buildEntry<RuntimeException> { k, v ->
+                dec18.writeLong(k, 16_777_216L); VARCHAR.writeString(v, "a")
+                dec18.writeLong(k, 16_777_217L); VARCHAR.writeString(v, "b")
+            }
+        }
+        assertThatThrownBy { arrPlan.coercion!!.coerce(arrBuilder.build()) }
+                .isInstanceOf(io.trino.spi.block.DuplicateMapKeyException::class.java)
+
+        // Nested inside outer MAP value: MAP(VARCHAR, MAP(DECIMAL(18, 0), VARCHAR)) -> MAP(VARCHAR, MAP(REAL, VARCHAR))
+        val mapOfMapSchema = Types.buildMessage()
+                .addField(Types.optionalGroup()
+                        .`as`(LogicalTypeAnnotation.mapType())
+                        .addField(Types.repeatedGroup()
+                                .addField(Types.required(PrimitiveTypeName.BINARY)
+                                        .`as`(LogicalTypeAnnotation.stringType()).named("key"))
+                                .addField(Types.optionalGroup()
+                                        .`as`(LogicalTypeAnnotation.mapType())
+                                        .addField(Types.repeatedGroup().addField(decKeyLeaf).addField(valLeaf).named("key_value"))
+                                        .named("value"))
+                                .named("key_value"))
+                        .named("mm"))
+                .named("root")
+        val targetMapOfMap = MapType(VARCHAR, targetMapType, typeOperators)
+        val mmPlan = DucklakeParquetTypeUtils.constructFieldPlan(
+                targetMapOfMap, ColumnIOFactory().getColumnIO(mapOfMapSchema).getChild(0), mapTypeFactory = mapFactory).orElseThrow()
+        val readMmType = (mmPlan.field as GroupField).type as MapType
+        val mmBuilder = readMmType.createBlockBuilder(null, 1) as MapBlockBuilder
+        mmBuilder.buildEntry<RuntimeException> { outerK, outerV ->
+            VARCHAR.writeString(outerK, "outer")
+            (outerV as MapBlockBuilder).buildEntry<RuntimeException> { k, v ->
+                dec18.writeLong(k, 16_777_216L); VARCHAR.writeString(v, "a")
+                dec18.writeLong(k, 16_777_217L); VARCHAR.writeString(v, "b")
+            }
+        }
+        assertThatThrownBy { mmPlan.coercion!!.coerce(mmBuilder.build()) }
+                .isInstanceOf(io.trino.spi.block.DuplicateMapKeyException::class.java)
     }
 
     private fun columnChunk(

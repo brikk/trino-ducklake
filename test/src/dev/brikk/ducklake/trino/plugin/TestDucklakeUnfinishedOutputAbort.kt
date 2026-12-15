@@ -281,7 +281,7 @@ class TestDucklakeUnfinishedOutputAbort {
                 "countInlinedRows" -> 1L
                 "resolveSchemaVersionSnapshot" -> 1L
                 "getTableColumns", "getAllColumnsWithParentage" -> listOf(idColumn)
-                "getInlinedChangesBetween" -> listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(7L)))
+                "getInlinedChangesBetweenDecoded" -> listOf(DucklakeInlinedChangeRow(0L, 1L, null, listOf(7L)))
                 "getInlinedFileDeletesBetween", "getPartitionSpecs" -> emptyList<Any>()
                 "getDataPath" -> dataPath
                 else -> error("Unexpected catalog call: $method")

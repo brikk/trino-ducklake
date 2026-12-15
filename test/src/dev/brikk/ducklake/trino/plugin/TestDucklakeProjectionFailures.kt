@@ -125,7 +125,7 @@ class TestDucklakeProjectionFailures {
                     "getSpecVersion" -> "1.0"
                     "getAllColumnsWithParentage" -> if ((args[1] as Long) <= 1L) eraTree else currentTree
                     "getTableColumns" -> listOf(currentTree.first())
-                    "readInlinedData" -> listOf(listOf("{'a': 10}"))
+                    "readInlinedDataDecoded" -> listOf(listOf(mapOf("a" to 10L)))
                     "resolveSchemaVersionSnapshot" -> 1L
                     else -> error("Unexpected catalog call ${method.name}")
                 }
@@ -404,7 +404,7 @@ class TestDucklakeProjectionFailures {
                 "getAllColumnsWithParentage" -> if (eraContainsColumn)
                     listOf(DucklakeColumn(2, 2, null, 1, 1, "added", "BIGINT", true, null)) else emptyList<DucklakeColumn>()
                 "getTableColumns" -> listOf(DucklakeColumn(2, 2, null, 1, 1, "added", "BIGINT", true, null))
-                "readInlinedData" -> listOf(listOf(null))
+                "readInlinedDataDecoded" -> listOf(listOf(null))
                 "resolveSchemaVersionSnapshot" -> 1L
                 else -> error("Unexpected catalog call ${method.name}")
             }

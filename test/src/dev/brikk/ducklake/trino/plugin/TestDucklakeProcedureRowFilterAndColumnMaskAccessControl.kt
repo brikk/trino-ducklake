@@ -382,6 +382,17 @@ class TestDucklakeProcedureRowFilterAndColumnMaskAccessControl : AbstractDucklak
                         return rawCatalog.getInlinedChangesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
                     }
 
+                    override fun getInlinedChangesBetweenDecoded(
+                            tableId: Long,
+                            schemaVersion: Long,
+                            startSnapshot: Long,
+                            endSnapshot: Long,
+                            columnIds: List<Long>,
+                    ): List<DucklakeInlinedChangeRow> {
+                        changeCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
+                        return rawCatalog.getInlinedChangesBetweenDecoded(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
+                    }
+
                     override fun getInlinedFileDeletesBetween(
                             tableId: Long,
                             startSnapshot: Long,
@@ -656,6 +667,17 @@ class TestDucklakeProcedureRowFilterAndColumnMaskAccessControl : AbstractDucklak
                         return rawCatalog.getInlinedChangesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
                     }
 
+                    override fun getInlinedChangesBetweenDecoded(
+                            tableId: Long,
+                            schemaVersion: Long,
+                            startSnapshot: Long,
+                            endSnapshot: Long,
+                            columnIds: List<Long>,
+                    ): List<DucklakeInlinedChangeRow> {
+                        changeCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
+                        return rawCatalog.getInlinedChangesBetweenDecoded(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
+                    }
+
                     override fun getInlinedFileDeletesBetween(
                             tableId: Long,
                             startSnapshot: Long,
@@ -858,6 +880,17 @@ class TestDucklakeProcedureRowFilterAndColumnMaskAccessControl : AbstractDucklak
                     ): List<DucklakeInlinedChangeRow> {
                         changeCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
                         return rawCatalog.getInlinedChangesBetween(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
+                    }
+
+                    override fun getInlinedChangesBetweenDecoded(
+                            tableId: Long,
+                            schemaVersion: Long,
+                            startSnapshot: Long,
+                            endSnapshot: Long,
+                            columnIds: List<Long>,
+                    ): List<DucklakeInlinedChangeRow> {
+                        changeCalls.computeIfAbsent(tableId) { AtomicInteger() }.incrementAndGet()
+                        return rawCatalog.getInlinedChangesBetweenDecoded(tableId, schemaVersion, startSnapshot, endSnapshot, columnIds)
                     }
 
                     override fun getInlinedFileDeletesBetween(

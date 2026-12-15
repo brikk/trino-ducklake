@@ -13,6 +13,8 @@
  */
 package dev.brikk.ducklake.trino.plugin
 
+import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
+import io.trino.spi.TrinoException
 import io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone
 import io.trino.spi.type.LongTimestamp
 import io.trino.spi.type.LongTimestampWithTimeZone
@@ -39,6 +41,11 @@ internal sealed interface ParsedIdentityTimestamp {
 }
 
 internal object DucklakeTimestampValues {
+    private const val NANOS_PER_MICRO = 1_000L
+    private val MIN_NANO_EPOCH_MICROS = Math.floorDiv(Long.MIN_VALUE, NANOS_PER_MICRO)
+    private val MAX_NANO_EPOCH_MICROS = Math.floorDiv(Long.MAX_VALUE, NANOS_PER_MICRO)
+    private val MIN_NANOS_OF_MICRO = Math.floorMod(Long.MIN_VALUE, NANOS_PER_MICRO)
+    private val MAX_NANOS_OF_MICRO = Math.floorMod(Long.MAX_VALUE, NANOS_PER_MICRO)
     private val BC_TIMESTAMP = Regex("^([0-9]{4,})(-[0-9]{2}-[0-9]{2})\\s+\\(BC\\)[ T](.+)$", RegexOption.IGNORE_CASE)
     private val LONG_CE_TIMESTAMP = Regex("^([0-9]{5,})(-[0-9]{2}-[0-9]{2})[ T](.+)$")
     private val ISO_DATE_PREFIX = Regex("^([+-]?[0-9]{4,})-([0-9]{2})-([0-9]{2})T.*")
@@ -69,6 +76,21 @@ internal object DucklakeTimestampValues {
         val local = if (value is Number) null else local(value, jdbcOffsetAsInstant)
         val micros = if (local == null) (value as Number).toLong() else epochMicros(local.toEpochSecond(ZoneOffset.UTC), local.nano)
         return if (type.isShort) micros else LongTimestamp(micros, (local?.nano ?: 0) % 1_000 * 1_000)
+    }
+
+    fun requireTimestampNsRange(timestamp: LongTimestamp): LongTimestamp {
+        val micros = timestamp.epochMicros
+        val nanos = timestamp.picosOfMicro / 1_000
+        // Compare both parts so the fractional nanoseconds at the negative boundary can bring
+        // the full value back into range even when the floored microsecond alone cannot fit.
+        val belowMinimum = micros < MIN_NANO_EPOCH_MICROS ||
+                (micros == MIN_NANO_EPOCH_MICROS && nanos < MIN_NANOS_OF_MICRO)
+        val aboveMaximum = micros > MAX_NANO_EPOCH_MICROS ||
+                (micros == MAX_NANO_EPOCH_MICROS && nanos > MAX_NANOS_OF_MICRO)
+        if (belowMinimum || aboveMaximum) {
+            throw TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp value is out of INT64 nanosecond range for TIMESTAMP(9)")
+        }
+        return timestamp
     }
 
     fun timestampWithTimeZone(value: Any, type: TimestampWithTimeZoneType): Any {

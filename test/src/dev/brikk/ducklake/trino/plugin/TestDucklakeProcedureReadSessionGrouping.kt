@@ -442,7 +442,7 @@ class TestDucklakeProcedureReadSessionGrouping {
                     recordRead(method.name)
                     5L
                 }
-                "getInlinedChangesBetween" -> {
+                "getInlinedChangesBetweenDecoded" -> {
                     recordRead(method.name)
                     inlinedChanges
                 }

@@ -16,6 +16,7 @@ package dev.brikk.ducklake.trino.plugin
 import io.airlift.slice.Slice
 import io.airlift.slice.Slices
 import io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR
+import io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE
 import io.trino.spi.TrinoException
@@ -28,6 +29,7 @@ import io.trino.spi.type.ArrayType
 import io.trino.spi.type.BigintType.BIGINT
 import io.trino.spi.type.DateType.DATE
 import io.trino.spi.type.DecimalType
+import io.trino.spi.type.Decimals
 import io.trino.spi.type.DoubleType.DOUBLE
 import io.trino.spi.type.Int128
 import io.trino.spi.type.IntegerType.INTEGER
@@ -48,12 +50,15 @@ import io.trino.spi.type.VarbinaryType.VARBINARY
 import io.trino.spi.type.VarcharType
 import io.trino.spi.type.VarcharType.VARCHAR
 import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntervalLogicalTypeAnnotation
+import org.apache.parquet.schema.LogicalTypeAnnotation.StringLogicalTypeAnnotation
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation
 import org.apache.parquet.schema.PrimitiveType
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
+import java.math.BigDecimal
 import java.math.BigInteger
 import java.util.Locale
 
@@ -65,8 +70,11 @@ import java.util.Locale
  *  - unsigned `INT32` (`INTEGER(8/16/32, false)`) -> `BIGINT` (avoiding signed sign-extension)
  *  - unsigned `INT32` / `INT64` (`INTEGER(8/16/32/64, false)`) -> wide `DECIMAL(p, s)` (including
  *    `DECIMAL(20, 0)` for DuckLake `uint64`)
+ *  - signed `INT32` / `INT64` -> `DECIMAL(p, s)` (including `DECIMAL(38, 0)` for DuckLake `int128`)
  *  - signed/unsigned `INT32` / `INT64` -> `REAL` / `DOUBLE`
+ *  - UTF-8 wide-integer storage -> `REAL` / `DOUBLE`
  *  - `INT32 (DATE)` -> `TIMESTAMP(p)` (all short and long precisions)
+ *  - `INT64 (TIMESTAMP(MILLIS/MICROS))` -> `TIMESTAMP(9)` with the DuckDB nanosecond range check
  *  - `INT64 (TIMESTAMP(MILLIS))` -> long `TIMESTAMP(p) WITH TIME ZONE` (e.g. DuckLake `timestamptz`)
  *  - `FIXED_LEN_BYTE_ARRAY(12) (INTERVAL)` -> `VARCHAR` (decoded into DuckDB interval text rather
  *    than leaking raw 12-byte binary payloads)
@@ -98,6 +106,8 @@ internal object DucklakeParquetPromotedCoercion {
     private const val UINT16_MAX_DIGITS = 5
     private const val UINT32_MAX_DIGITS = 10
     private const val UINT64_MAX_DIGITS = 20
+    private const val UINT128_BITS = 128
+    private val WIDE_INTEGER_TEXT = Regex("0|-?[1-9][0-9]{0,38}")
     internal const val INTERVAL_BYTE_LENGTH = 12
     private const val MONTHS_PER_YEAR = 12
     private const val MICROS_PER_MILLI = 1_000L
@@ -143,9 +153,8 @@ internal object DucklakeParquetPromotedCoercion {
      * materialize [targetType], or `null` when `trino-parquet` reads the pair natively (or when
      * the mismatch is not a supported conversion and should fail in `ColumnReaderFactory`).
      *
-     * Throws `NOT_SUPPORTED` explicitly when an unsigned Parquet integer targets a signed integer
-     * or `DECIMAL` type too narrow to hold its full unsigned range, preventing silent fallback to
-     * `trino-parquet`'s signed decoders (such as `INT32 -> short DECIMAL`).
+     * Throws `NOT_SUPPORTED` explicitly when a target cannot represent the full source integer
+     * range, preventing silent fallback to `trino-parquet`'s signed or unscaled decimal decoders.
      */
     fun primitiveCoercion(targetType: Type, physicalType: PrimitiveType): DucklakeBlockCoercion? {
         val primitiveName = physicalType.primitiveTypeName
@@ -156,9 +165,11 @@ internal object DucklakeParquetPromotedCoercion {
         return when (targetType) {
             TINYINT, SMALLINT, INTEGER, BIGINT -> integerTargetCoercion(targetType, physicalType)
             is DecimalType -> unsignedIntToDecimalCoercion(targetType, physicalType)
-            REAL -> integerToFloatingCoercion(REAL, primitiveName, annotation)
-            DOUBLE -> integerToFloatingCoercion(DOUBLE, primitiveName, annotation)
+                    ?: signedIntToDecimalCoercion(targetType, physicalType)
+            REAL -> numericToFloatingCoercion(REAL, primitiveName, annotation)
+            DOUBLE -> numericToFloatingCoercion(DOUBLE, primitiveName, annotation)
             is TimestampType -> dateToTimestampCoercion(targetType, primitiveName, annotation)
+                    ?: timestampToNanosCoercion(targetType, primitiveName, annotation)
             is TimestampWithTimeZoneType -> timestampMillisToLongTimestampTzCoercion(targetType, primitiveName, annotation)
             is VarcharType -> varcharTargetCoercion(targetType, physicalType)
             else -> null
@@ -217,6 +228,40 @@ internal object DucklakeParquetPromotedCoercion {
         }
     }
 
+    private fun signedIntToDecimalCoercion(
+            targetType: DecimalType,
+            physicalType: PrimitiveType): DucklakeBlockCoercion? {
+        val physicalWidth = when (physicalType.primitiveTypeName) {
+            PrimitiveTypeName.INT32 -> 32
+            PrimitiveTypeName.INT64 -> 64
+            else -> return null
+        }
+        val bitWidth = when (val annotation = physicalType.logicalTypeAnnotation) {
+            null -> physicalWidth
+            is IntLogicalTypeAnnotation -> {
+                if (!annotation.isSigned) return null
+                annotation.bitWidth
+            }
+            else -> return null
+        }
+        val requiredDigits = when {
+            physicalWidth == 32 && bitWidth == 8 -> 3
+            physicalWidth == 32 && bitWidth == 16 -> 5
+            physicalWidth == 32 && bitWidth == 32 -> 10
+            physicalWidth == 64 && bitWidth == 64 -> 19
+            else -> return null
+        }
+        val integerDigits = targetType.precision - targetType.scale
+        if (integerDigits < requiredDigits) {
+            throw TrinoException(
+                    NOT_SUPPORTED,
+                    "Cannot read signed Parquet column '${physicalType.name}' ($physicalType) as $targetType: " +
+                            "target has $integerDigits integer digits, requires at least $requiredDigits")
+        }
+        val readType = if (physicalWidth == 32) INTEGER else BIGINT
+        return SignedIntToDecimal(readType, targetType, bitWidth)
+    }
+
     private fun unsupportedUnsignedTarget(
             physicalType: PrimitiveType,
             targetType: Type,
@@ -231,6 +276,45 @@ internal object DucklakeParquetPromotedCoercion {
                 NOT_SUPPORTED,
                 "Cannot read unsigned Parquet column '${physicalType.name}' ($physicalType) as $targetType: $detail")
     }
+
+    private fun numericToFloatingCoercion(
+            targetType: Type,
+            primitiveName: PrimitiveTypeName,
+            annotation: org.apache.parquet.schema.LogicalTypeAnnotation?): DucklakeBlockCoercion? {
+        if (annotation is DecimalLogicalTypeAnnotation) {
+            return decimalToFloatingCoercion(targetType, primitiveName, annotation)
+        }
+        if (primitiveName == PrimitiveTypeName.BINARY && annotation is StringLogicalTypeAnnotation) {
+            return WideIntegerTextToFloating(targetType)
+        }
+        return integerToFloatingCoercion(targetType, primitiveName, annotation)
+    }
+
+    private fun decimalToFloatingCoercion(
+            targetType: Type,
+            primitiveName: PrimitiveTypeName,
+            annotation: DecimalLogicalTypeAnnotation): DucklakeBlockCoercion? {
+        if (primitiveName !in DECIMAL_PRIMITIVES) {
+            return null
+        }
+        val precision = annotation.precision
+        val scale = annotation.scale
+        if (precision !in 1..Decimals.MAX_PRECISION || scale !in 0..precision) {
+            return null
+        }
+        val readDecimalType = DecimalType.createDecimalType(precision, scale)
+        return when (targetType) {
+            REAL -> DecimalToReal(readDecimalType)
+            DOUBLE -> DecimalToDouble(readDecimalType)
+            else -> null
+        }
+    }
+
+    private val DECIMAL_PRIMITIVES = setOf(
+            PrimitiveTypeName.INT32,
+            PrimitiveTypeName.INT64,
+            PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY,
+            PrimitiveTypeName.BINARY)
 
     private fun integerToFloatingCoercion(
             targetType: Type,
@@ -280,6 +364,23 @@ internal object DucklakeParquetPromotedCoercion {
             return null
         }
         return TimestampMillisToLongTimestampTz(targetType)
+    }
+
+    private fun timestampToNanosCoercion(
+            targetType: TimestampType,
+            primitiveName: PrimitiveTypeName,
+            annotation: org.apache.parquet.schema.LogicalTypeAnnotation?): DucklakeBlockCoercion? {
+        if (targetType.precision != 9 || primitiveName != PrimitiveTypeName.INT64) {
+            return null
+        }
+        if (annotation !is TimestampLogicalTypeAnnotation || annotation.isAdjustedToUTC) {
+            return null
+        }
+        return when (annotation.unit) {
+            TimeUnit.MILLIS -> TimestampToNanos(targetType, MICROS_PER_MILLI)
+            TimeUnit.MICROS -> TimestampToNanos(targetType, 1)
+            else -> null
+        }
     }
 
     private fun intervalCoercion(targetType: Type, physicalType: PrimitiveType): DucklakeBlockCoercion {
@@ -332,18 +433,21 @@ internal object DucklakeParquetPromotedCoercion {
      * signs, fractional-second trailing-zero trimming, and `Int.MIN_VALUE` / `Long.MIN_VALUE`
      * without signed-negation overflow.
      */
-    internal fun formatDuckdbInterval(months: Int, days: Int, micros: Long): String {
+    internal fun formatDuckdbInterval(months: Int, days: Int, micros: Long): String =
+        formatDuckdbInterval(months.toLong(), days.toLong(), micros)
+
+    internal fun formatDuckdbInterval(months: Long, days: Long, micros: Long): String {
         val years = months / MONTHS_PER_YEAR
         val remMonths = months % MONTHS_PER_YEAR
         val parts = ArrayList<String>(4)
-        if (years != 0) {
-            parts += if (years == 1 || years == -1) "$years year" else "$years years"
+        if (years != 0L) {
+            parts += if (years == 1L || years == -1L) "$years year" else "$years years"
         }
-        if (remMonths != 0) {
-            parts += if (remMonths == 1 || remMonths == -1) "$remMonths month" else "$remMonths months"
+        if (remMonths != 0L) {
+            parts += if (remMonths == 1L || remMonths == -1L) "$remMonths month" else "$remMonths months"
         }
-        if (days != 0) {
-            parts += if (days == 1 || days == -1) "$days day" else "$days days"
+        if (days != 0L) {
+            parts += if (days == 1L || days == -1L) "$days day" else "$days days"
         }
         if (micros != 0L || parts.isEmpty()) {
             parts += formatIntervalMicros(micros)
@@ -396,6 +500,77 @@ internal object DucklakeParquetPromotedCoercion {
         if (raw >= 0L) raw.toFloat()
         else ((raw ushr 1) or (raw and 1L)).toFloat() * 2.0f
 
+    /**
+     * Exact IEEE-754 round-to-nearest-even conversion of arbitrary-precision integer to `REAL`.
+     *
+     * Matches DuckDB's `UHUGEINT -> FLOAT` promotion semantics: unsigned 128-bit values
+     * (`0 <= value < 2^128`) at or above `(2 - 2^-24) * 2^127` round to `+Infinity`, while
+     * out-of-domain values (`< 0` or `>= 2^128`) that overflow `REAL` are rejected with
+     * [NUMERIC_VALUE_OUT_OF_RANGE].
+     */
+    internal fun bigIntegerToFloat(value: BigInteger): Float {
+        val result = if (value.signum() >= 0 && value.bitLength() <= 64) {
+            unsignedLongToFloat(value.toLong())
+        }
+        else {
+            value.toFloat()
+        }
+        val withinUint128 = value.signum() >= 0 && value.bitLength() <= UINT128_BITS
+        if (!result.isFinite() && !withinUint128) {
+            throw TrinoException(
+                    NUMERIC_VALUE_OUT_OF_RANGE,
+                    "Integer value $value overflows REAL without finite representation")
+        }
+        return result
+    }
+
+    /**
+     * Exact IEEE-754 round-to-nearest-even conversion of arbitrary-precision integer to `DOUBLE`,
+     * rejecting finite values that would overflow to `±Infinity`.
+     */
+    internal fun bigIntegerToDouble(value: BigInteger): Double {
+        val result = if (value.signum() >= 0 && value.bitLength() <= 64) {
+            unsignedLongToDouble(value.toLong())
+        }
+        else {
+            value.toDouble()
+        }
+        if (!result.isFinite()) {
+            throw TrinoException(
+                    NUMERIC_VALUE_OUT_OF_RANGE,
+                    "Integer value $value overflows DOUBLE without finite representation")
+        }
+        return result
+    }
+
+    /**
+     * Exact IEEE-754 round-to-nearest-even conversion of `BigDecimal` to `REAL`, rejecting finite
+     * values that would overflow to `±Infinity`.
+     */
+    internal fun bigDecimalToFloat(value: BigDecimal): Float {
+        val result = value.toFloat()
+        if (!result.isFinite()) {
+            throw TrinoException(
+                    NUMERIC_VALUE_OUT_OF_RANGE,
+                    "Decimal value $value overflows REAL without finite representation")
+        }
+        return result
+    }
+
+    /**
+     * Exact IEEE-754 round-to-nearest-even conversion of `BigDecimal` to `DOUBLE`, rejecting finite
+     * values that would overflow to `±Infinity`.
+     */
+    internal fun bigDecimalToDouble(value: BigDecimal): Double {
+        val result = value.toDouble()
+        if (!result.isFinite()) {
+            throw TrinoException(
+                    NUMERIC_VALUE_OUT_OF_RANGE,
+                    "Decimal value $value overflows DOUBLE without finite representation")
+        }
+        return result
+    }
+
     internal fun dateDaysToEpochMicros(days: Int): Long = try {
         Math.multiplyExact(days.toLong(), MICROS_PER_DAY)
     }
@@ -410,9 +585,9 @@ internal object DucklakeParquetPromotedCoercion {
      * Validates that a DATE epoch-day value fits in signed 64-bit Parquet/DuckDB `TIMESTAMP_NS`
      * nanoseconds (`1677-09-22`..`2262-04-11`) before materializing a Trino `LongTimestamp`.
      */
-    internal fun dateDaysToNanoTimestampEpochMicros(days: Int): Long = try {
-        Math.multiplyExact(days.toLong(), NANOS_PER_DAY)
-        days.toLong() * MICROS_PER_DAY
+    internal fun dateDaysToNanoTimestampEpochMicros(days: Long): Long = try {
+        Math.multiplyExact(days, NANOS_PER_DAY)
+        days * MICROS_PER_DAY
     }
     catch (e: ArithmeticException) {
         throw TrinoException(
@@ -469,6 +644,36 @@ internal object DucklakeParquetPromotedCoercion {
         override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
             if (source.isNull(position)) builder.appendNull()
             else targetType.writeObject(builder, unsignedLongToInt128(BIGINT.getLong(source, position), scaleFactor))
+        }
+    }
+
+    private class SignedIntToDecimal(
+            override val readType: Type,
+            override val targetType: DecimalType,
+            bitWidth: Int) : DucklakeBlockCoercion {
+        private val signedMax = Long.MAX_VALUE shr (Long.SIZE_BITS - bitWidth)
+        private val signedRange = (-signedMax - 1)..signedMax
+        private val scaleFactor = BigInteger.TEN.pow(targetType.scale)
+        private val shortScaleFactor = if (targetType.isShort) scaleFactor.longValueExact() else 1L
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+                return
+            }
+            val value = readType.getLong(source, position)
+            if (value !in signedRange) {
+                throw TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Parquet integer $value is outside its declared signed range")
+            }
+            // The full signed source range fits in precision - scale digits (checked at planning).
+            if (targetType.isShort) {
+                targetType.writeLong(builder, value * shortScaleFactor)
+            }
+            else {
+                val unscaled = if (targetType.scale == 0) Int128.valueOf(value)
+                else Int128.valueOf(BigInteger.valueOf(value).multiply(scaleFactor))
+                targetType.writeObject(builder, unscaled)
+            }
         }
     }
 
@@ -552,6 +757,63 @@ internal object DucklakeParquetPromotedCoercion {
         }
     }
 
+    private class DecimalToReal(override val readType: DecimalType) : DucklakeBlockCoercion {
+        override val targetType: Type = REAL
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+            }
+            else {
+                REAL.writeFloat(builder, bigDecimalToFloat(readDecimal(readType, source, position)))
+            }
+        }
+    }
+
+    private class WideIntegerTextToFloating(override val targetType: Type) : DucklakeBlockCoercion {
+        override val readType: Type = VARCHAR
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+                return
+            }
+            val text = VARCHAR.getSlice(source, position).toStringUtf8()
+            val value = text.takeIf(WIDE_INTEGER_TEXT::matches)?.toBigInteger()
+            val rangeBits = if (text.startsWith('-')) UINT128_BITS - 1 else UINT128_BITS
+            if (value == null || value.bitLength() > rangeBits) {
+                throw TrinoException(INVALID_CAST_ARGUMENT, "Invalid 128-bit integer text for Parquet promotion to $targetType")
+            }
+            if (targetType == REAL) {
+                REAL.writeFloat(builder, bigIntegerToFloat(value))
+            }
+            else {
+                DOUBLE.writeDouble(builder, bigIntegerToDouble(value))
+            }
+        }
+    }
+
+    private class DecimalToDouble(override val readType: DecimalType) : DucklakeBlockCoercion {
+        override val targetType: Type = DOUBLE
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+            }
+            else {
+                DOUBLE.writeDouble(builder, bigDecimalToDouble(readDecimal(readType, source, position)))
+            }
+        }
+    }
+
+    private fun readDecimal(type: DecimalType, source: Block, position: Int): BigDecimal =
+        if (type.isShort) {
+            BigDecimal.valueOf(type.getLong(source, position), type.scale)
+        }
+        else {
+            BigDecimal((type.getObject(source, position) as Int128).toBigInteger(), type.scale)
+        }
+
     private class DateToShortTimestamp(override val targetType: TimestampType) : DucklakeBlockCoercion {
         override val readType: Type = DATE
 
@@ -568,7 +830,28 @@ internal object DucklakeParquetPromotedCoercion {
             if (source.isNull(position)) builder.appendNull()
             else targetType.writeObject(
                     builder,
-                    LongTimestamp(dateDaysToNanoTimestampEpochMicros(DATE.getInt(source, position)), 0))
+                    LongTimestamp(dateDaysToNanoTimestampEpochMicros(DATE.getLong(source, position)), 0))
+        }
+    }
+
+    private class TimestampToNanos(
+            override val targetType: TimestampType,
+            private val microsPerUnit: Long) : DucklakeBlockCoercion {
+        override val readType: Type = BIGINT
+
+        override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
+            if (source.isNull(position)) {
+                builder.appendNull()
+                return
+            }
+            val micros = try {
+                Math.multiplyExact(BIGINT.getLong(source, position), microsPerUnit)
+            }
+            catch (e: ArithmeticException) {
+                throw TrinoException(
+                        NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp value is out of INT64 nanosecond range for $targetType", e)
+            }
+            targetType.writeObject(builder, DucklakeTimestampValues.requireTimestampNsRange(LongTimestamp(micros, 0)))
         }
     }
 
@@ -649,7 +932,10 @@ internal object DucklakeParquetPromotedCoercion {
             private val keyCoercion: DucklakeBlockCoercion?,
             private val valueCoercion: DucklakeBlockCoercion?) : DucklakeBlockCoercion {
         override fun appendPosition(source: Block, position: Int, builder: BlockBuilder) {
-            val mapBuilder = builder as MapBlockBuilder
+            // Validate coerced map key uniqueness eagerly during block build (before page return)
+            // using IS NOT DISTINCT FROM semantics matching DuckDB (rejects lossy key collisions,
+            // -0.0/+0.0, duplicate NaN, and duplicate composite keys containing NULL fields).
+            val mapBuilder = (builder as MapBlockBuilder).strictNotDistinctFrom()
             if (source.isNull(position)) {
                 mapBuilder.appendNull()
                 return

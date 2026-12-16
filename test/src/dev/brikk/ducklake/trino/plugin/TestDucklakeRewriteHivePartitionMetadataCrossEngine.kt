@@ -374,8 +374,26 @@ internal class TestDucklakeRewriteHivePartitionMetadataCrossEngine : AbstractDuc
             assertThat(meta.partitionId).isNull()
             assertThat(meta.partitionValues).isEmpty()
 
+            // Catalog 0.22 treats DuckDB's (BC) bounds as unknown. With no partition metadata
+            // either, both predicates must scan the file and let Trino distinguish the eras.
+            val isolated = getIsolatedCatalog()
+            DriverManager.getConnection(isolated.jdbcUrl, isolated.user, isolated.password).use { conn ->
+                val fileId = loadActiveDataFiles(conn, bceName).single().first
+                conn.prepareStatement(
+                    "SELECT s.min_value, s.max_value FROM ducklake_file_column_stats s " +
+                        "JOIN ducklake_column c USING (table_id, column_id) " +
+                        "WHERE s.data_file_id = ? AND c.column_name = 'ts' AND c.end_snapshot IS NULL",
+                ).use { ps ->
+                    ps.setLong(1, fileId)
+                    ps.executeQuery().use { rs ->
+                        assertThat(rs.next()).isTrue()
+                        assertThat(rs.getString(1)).isEqualTo("0001-01-01 (BC) 00:00:00")
+                        assertThat(rs.getString(2)).isEqualTo(rs.getString(1))
+                    }
+                }
+            }
             assertScan("SELECT id FROM $bceTable WHERE ts = TIMESTAMP '0000-01-01 00:00:00.000000'", setOf(1, 2), expectedSplits = 1L)
-            assertScan("SELECT id FROM $bceTable WHERE ts = TIMESTAMP '0001-01-01 00:00:00.000000'", emptySet(), expectedSplits = 0L)
+            assertScan("SELECT id FROM $bceTable WHERE ts = TIMESTAMP '0001-01-01 00:00:00.000000'", emptySet(), expectedSplits = 1L)
             assertThat(queryDuckdb(
                 "SELECT id FROM ducklake_db.$bceTable WHERE ts = TIMESTAMP '0001-01-01 (BC) 00:00:00' ORDER BY id",
             ) { it.getInt(1) }).containsExactly(1, 2)

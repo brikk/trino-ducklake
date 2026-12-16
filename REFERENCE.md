@@ -298,6 +298,13 @@ outcomes rather than returning structured result tables.
   paths must carry a fixed numeric offset or a rule-independent UTC/GMT offset: zone-less
   values and named/region zones are rejected because DuckDB's session/ICU interpretation
   cannot be reproduced safely. Use an explicit fixed offset for those imports.
+- For Hive paths and numeric column defaults, use ASCII base-10 integers and
+  fixed-point decimals. For example, `+42`, `0042` and `-12.50` are supported.
+  Decimal ties round away from zero at the target scale. Integer values cannot
+  contain a decimal point. Hex, binary, digit separators and exponent notation
+  are unsupported for these types, even where DuckDB accepts them. Normalize such
+  paths before import; an existing partition with unsupported text may fail to read.
+  `uint128` requires unsigned digits only. Floating-point values have separate rules.
 - Snapshot expiration destroys selected history but only schedules newly unowned
   files. `cleanup_old_files` performs the later physical deletion. The latest
   snapshot cannot be expired. Explicit snapshot IDs bypass the age floor.

@@ -3,6 +3,13 @@
 Every path that is not production-clean: what it is, what it costs, the real fix, when it
 can go, and where it lives. Open work without an accepted shortcut is in [TODO.md](TODO.md).
 
+## Numeric partition literals
+
+Hive integer and decimal paths and literal defaults use a base-10 subset of DuckDB
+casts (see REFERENCE). Nonstandard spellings require normalization at the source.
+Expand this contract only for demonstrated producer needs, with registration,
+projection and pruning checked against the same files in both engines.
+
 ## Path comparison fails closed
 
 - **Shortcut:** scheduled-file cleanup compares paths only within verified

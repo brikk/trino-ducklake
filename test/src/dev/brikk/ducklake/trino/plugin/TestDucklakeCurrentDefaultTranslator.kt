@@ -125,6 +125,16 @@ class TestDucklakeCurrentDefaultTranslator {
     }
 
     @Test
+    fun nonstandardIntegerAndFixedPointDefaultsAreUnsupported() {
+        for (literal in listOf("0x10", "0b11", "1_000", "1e2")) {
+            assertUnsupported(column("int32", literal), INTEGER)
+            assertUnsupported(column("uint16", literal), INTEGER)
+            assertUnsupported(column("decimal(10,2)", literal), DecimalType.createDecimalType(10, 2))
+        }
+        assertUnsupported(column("int32", "1.5"), INTEGER)
+    }
+
+    @Test
     fun translatesSupportedLiteralsAcrossScalarTypes() {
         assertLiteral(column("boolean", "true"), BOOLEAN, "true")
         assertLiteral(column("boolean", "false"), BOOLEAN, "false")

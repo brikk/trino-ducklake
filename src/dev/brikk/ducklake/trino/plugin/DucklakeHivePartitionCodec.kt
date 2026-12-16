@@ -163,7 +163,7 @@ internal object DucklakeHivePartitionCodec {
      *  - For string catalog types (`varchar`): raw `p=` -> `""`, raw `p=NULL` -> `"NULL"`,
      *    `p=%5F_HIVE_DEFAULT_PARTITION__` -> `"__HIVE_DEFAULT_PARTITION__"`.
      *  - For unsigned integer types (`uint8`/`uint16`/`uint32`/`uint64`/`uint128`): validates
-     *    strict ASCII digits in `0..max` via [DucklakePartitionComputer.tryCanonicalizeUnsignedDecimal]
+     *    the base-10 range via [DucklakePartitionComputer.tryCanonicalizeUnsigned]
      *    and returns canonical leading-zero-stripped decimal text.
      *  - Throws [IllegalArgumentException] on invalid UTF-8 or invalid/out-of-range unsigned literals.
      */

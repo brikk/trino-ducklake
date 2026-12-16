@@ -120,7 +120,7 @@ internal object DucklakeDuckdbTimeZoneResolver {
         if (hoursPart == "0" && (signChar == '+' || signChar == '-')) {
             return 0L
         }
-        if (hoursPart[0] == '0' || hoursPart.any { !DucklakeDuckdbNumericParser.isAsciiDigit(it) }) {
+        if (hoursPart[0] == '0' || hoursPart.any { !DucklakeNumericParser.isAsciiDigit(it) }) {
             return null
         }
         val hours = hoursPart.toIntOrNull() ?: return null
@@ -143,7 +143,7 @@ internal object DucklakeDuckdbTimeZoneResolver {
         }
         for (i in 4 until tzName.length) {
             val ch = tzName[i]
-            if (ch != ':' && !DucklakeDuckdbNumericParser.isAsciiDigit(ch)) {
+            if (ch != ':' && !DucklakeNumericParser.isAsciiDigit(ch)) {
                 return null
             }
         }
@@ -225,7 +225,7 @@ internal object DucklakeDuckdbTimeZoneResolver {
     private fun readMax6Digits(str: String, start: Int): Pair<Int, Int>? {
         var pos = start
         var acc = 0
-        while (pos < str.length && DucklakeDuckdbNumericParser.isAsciiDigit(str[pos])) {
+        while (pos < str.length && DucklakeNumericParser.isAsciiDigit(str[pos])) {
             acc = acc * 10 + (str[pos++] - '0')
             if (pos - start > 6) {
                 return null

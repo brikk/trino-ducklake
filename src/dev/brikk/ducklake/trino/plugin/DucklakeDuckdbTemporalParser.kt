@@ -285,11 +285,11 @@ internal object DucklakeDuckdbTemporalParser {
                 return DateParseResult(ParseStatus.ERROR_FORMAT)
             }
         }
-        if (!DucklakeDuckdbNumericParser.isAsciiDigit(str[pos])) {
+        if (!DucklakeNumericParser.isAsciiDigit(str[pos])) {
             return parseSpecialDate(str, pos, len)
         }
         var year = 0
-        while (pos < len && DucklakeDuckdbNumericParser.isAsciiDigit(str[pos])) {
+        while (pos < len && DucklakeNumericParser.isAsciiDigit(str[pos])) {
             if (year >= 100_000_000) {
                 return DateParseResult(ParseStatus.ERROR_RANGE)
             }
@@ -322,7 +322,7 @@ internal object DucklakeDuckdbTemporalParser {
             year = -year + 1
             pos += 5
         }
-        if (pos < len && DucklakeDuckdbNumericParser.isAsciiDigit(str[pos])) {
+        if (pos < len && DucklakeNumericParser.isAsciiDigit(str[pos])) {
             return DateParseResult(ParseStatus.ERROR_FORMAT)
         }
         if (!isValidDuckdbDate(year, month, day)) {
@@ -488,17 +488,17 @@ internal object DucklakeDuckdbTemporalParser {
     }
 
     private fun canStartTimestampSuffix(c: Char): Boolean =
-        c == 'Z' || c == '+' || c == '-' || DucklakeDuckdbNumericParser.isAsciiSpace(c)
+        c == 'Z' || c == '+' || c == '-' || DucklakeNumericParser.isAsciiSpace(c)
 
     /** Exact port of DuckDB 2.0.1 `Time::TryConvertInternal(strict = false)`. */
     private fun parseTimeInterval(str: String, start: Int, end: Int, captureNanos: Boolean): TimeParseResult {
         var pos = skipAsciiSpaces(str, start, end)
-        if (pos >= end || !DucklakeDuckdbNumericParser.isAsciiDigit(str[pos])) {
+        if (pos >= end || !DucklakeNumericParser.isAsciiDigit(str[pos])) {
             return TimeParseResult(false)
         }
         var hour = 0L
         var hourDigits = 0
-        while (pos < end && DucklakeDuckdbNumericParser.isAsciiDigit(str[pos])) {
+        while (pos < end && DucklakeNumericParser.isAsciiDigit(str[pos])) {
             if (hourDigits >= 10) {
                 return TimeParseResult(false)
             }
@@ -537,7 +537,7 @@ internal object DucklakeDuckdbTemporalParser {
             pos++
             var mult = if (captureNanos) 100_000_000 else 100_000
             var acc = 0
-            while (pos < end && DucklakeDuckdbNumericParser.isAsciiDigit(str[pos])) {
+            while (pos < end && DucklakeNumericParser.isAsciiDigit(str[pos])) {
                 if (mult > 0) {
                     acc += (str[pos] - '0') * mult
                     mult /= 10
@@ -596,8 +596,8 @@ internal object DucklakeDuckdbTemporalParser {
 
     private fun parseTwoStrictDigits(str: String, pos: Int, len: Int): Int? {
         if (pos + 2 > len ||
-            !DucklakeDuckdbNumericParser.isAsciiDigit(str[pos]) ||
-            !DucklakeDuckdbNumericParser.isAsciiDigit(str[pos + 1])
+            !DucklakeNumericParser.isAsciiDigit(str[pos]) ||
+            !DucklakeNumericParser.isAsciiDigit(str[pos + 1])
         ) {
             return null
         }
@@ -605,12 +605,12 @@ internal object DucklakeDuckdbTemporalParser {
     }
 
     private fun parseDoubleDigit(str: String, start: Int, end: Int): Pair<Int, Int>? {
-        if (start >= end || !DucklakeDuckdbNumericParser.isAsciiDigit(str[start])) {
+        if (start >= end || !DucklakeNumericParser.isAsciiDigit(str[start])) {
             return null
         }
         var value = str[start] - '0'
         var pos = start + 1
-        if (pos < end && DucklakeDuckdbNumericParser.isAsciiDigit(str[pos])) {
+        if (pos < end && DucklakeNumericParser.isAsciiDigit(str[pos])) {
             value = value * 10 + (str[pos++] - '0')
         }
         return value to pos
@@ -618,7 +618,7 @@ internal object DucklakeDuckdbTemporalParser {
 
     private fun hasBcSuffix(str: String, pos: Int, len: Int): Boolean =
         len - pos >= 5 &&
-            DucklakeDuckdbNumericParser.isAsciiSpace(str[pos]) &&
+            DucklakeNumericParser.isAsciiSpace(str[pos]) &&
             str[pos + 1] == '(' &&
             asciiLower(str[pos + 2]) == 'b' &&
             asciiLower(str[pos + 3]) == 'c' &&
@@ -673,7 +673,7 @@ internal object DucklakeDuckdbTemporalParser {
 
     private fun skipAsciiSpaces(str: String, start: Int, end: Int = str.length): Int {
         var pos = start
-        while (pos < end && DucklakeDuckdbNumericParser.isAsciiSpace(str[pos])) {
+        while (pos < end && DucklakeNumericParser.isAsciiSpace(str[pos])) {
             pos++
         }
         return pos

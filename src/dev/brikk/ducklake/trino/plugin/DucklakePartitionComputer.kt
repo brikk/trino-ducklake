@@ -413,10 +413,7 @@ object DucklakePartitionComputer {
 
     /**
      * Shared DuckLake unsigned integer catalog validation & canonicalization:
-     *  - `uint8`/`uint16`/`uint32`/`uint64`: DuckDB 2.0.1 `TrySimpleIntegerCast<uintN_t, false>`
-     *    semantics via [DucklakeDuckdbNumericParser.tryParseUnsignedCanonical] (decimal/exponent
-     *    rounding, underscores, `+`/`-0`, `0x`/`0b`, full unsigned range, returning canonical
-     *    base-10 text).
+     *  - `uint8` through `uint64`: signed or unsigned base-10 text in the unsigned range.
      *  - `uint128`: strict ASCII digits only in `0..2^128-1` (no leading sign), preserving the
      *    connector's strict `uint128` bucket/registration contract.
      */
@@ -424,7 +421,7 @@ object DucklakePartitionComputer {
         val normalized = catalogColumnType?.trim()?.lowercase(Locale.ROOT) ?: return null
         return when (normalized) {
             "uint8", "uint16", "uint32", "uint64" ->
-                DucklakeDuckdbNumericParser.tryParseUnsignedCanonical(normalized, raw)
+                DucklakeNumericParser.tryParseUnsignedCanonical(normalized, raw)
             "uint128" -> tryCanonicalizeUint128(raw)
             else -> null
         }

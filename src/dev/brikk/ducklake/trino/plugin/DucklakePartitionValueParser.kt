@@ -53,17 +53,17 @@ object DucklakePartitionValueParser
     ): Any
     {
         if (catalogColumnType != null && isNarrowUnsignedCatalogType(catalogColumnType)) {
-            return DucklakeDuckdbNumericParser.parseUnsignedAsTrinoValue(catalogColumnType, value)
+            return DucklakeNumericParser.parseUnsignedAsTrinoValue(catalogColumnType, value)
         }
         return when {
             type == VARCHAR || type is VarcharType -> Slices.utf8Slice(value)
-            type == BIGINT -> DucklakeDuckdbNumericParser.parseSignedInteger(
+            type == BIGINT -> DucklakeNumericParser.parseSignedInteger(
                 value, Long.MIN_VALUE, Long.MAX_VALUE, "BIGINT")
-            type == INTEGER -> DucklakeDuckdbNumericParser.parseSignedInteger(
+            type == INTEGER -> DucklakeNumericParser.parseSignedInteger(
                 value, Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong(), "INTEGER")
-            type == SMALLINT -> DucklakeDuckdbNumericParser.parseSignedInteger(
+            type == SMALLINT -> DucklakeNumericParser.parseSignedInteger(
                 value, Short.MIN_VALUE.toLong(), Short.MAX_VALUE.toLong(), "SMALLINT")
-            type == TINYINT -> DucklakeDuckdbNumericParser.parseSignedInteger(
+            type == TINYINT -> DucklakeNumericParser.parseSignedInteger(
                 value, Byte.MIN_VALUE.toLong(), Byte.MAX_VALUE.toLong(), "TINYINT")
             type == DOUBLE -> parseDouble(value)
             type == REAL -> parseReal(value)
@@ -87,7 +87,7 @@ object DucklakePartitionValueParser
     ): Any =
         when (type) {
             is DecimalType -> if (DucklakeHivePartitionCodec.isCatalogInt128Type(catalogColumnType)) {
-                DucklakeDuckdbNumericParser.parseInt128AsDecimal38(value)
+                DucklakeNumericParser.parseInt128AsDecimal38(value)
             } else {
                 parseDecimal(type, value)
             }
@@ -230,13 +230,13 @@ object DucklakePartitionValueParser
     }
 
     private fun trimAsciiSpace(value: String): String =
-        value.trim { DucklakeDuckdbNumericParser.isAsciiSpace(it) }
+        value.trim { DucklakeNumericParser.isAsciiSpace(it) }
 
     private fun parseDate(value: String): Long =
         DucklakeDuckdbTemporalParser.parseDate(value)
 
     private fun parseDecimal(type: DecimalType, value: String): Any =
-        DucklakeDuckdbNumericParser.parseDecimal(type, value)
+        DucklakeNumericParser.parseDecimal(type, value)
 
     /**
      * DuckDB 2.0.1-compatible ASCII-only `BOOLEAN` parser mirroring `TryCastToBoolean::Operation`

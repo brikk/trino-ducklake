@@ -30,11 +30,6 @@ import java.sql.SQLException
 /**
  * Cross-engine regressions pinning catalog `int128` (`HUGEINT` in DuckDB, mapped to Trino
  * `DECIMAL(38, 0)`) Hive partition semantics against DuckDB/DuckLake 2.0.1:
- *  - `int128` uses DuckDB's `HugeIntegerCastOperation` rather than `DECIMAL(38, 0)` cast
- *    (e.g. `p=0.<38 zeros>5e38` -> `1`, `1<38 zeros>e-1` -> `10^37`, `0x1_0` -> `16`,
- *    `0b10_10` -> `10`) across registration, pruning, agreement, and projection.
- *  - Ordinary `DECIMAL(38, 0)` retains its distinct DuckDB decimal semantics on the exact same
- *    files (`p=0.<38 zeros>5e38` -> `0`; `0x1_0` and `1<38 zeros>e-1` rejected).
  *  - Values outside DuckDB's 128-bit range OR valid in `HUGEINT` (`|x| >= 10^38`) but outside
  *    Trino's `DECIMAL(38, 0)` range fail loudly and atomically on `add_files` and fail loudly on
  *    worker projection of DuckDB-registered files rather than corrupting values.
@@ -47,26 +42,13 @@ class TestDucklakeHiveInt128CrossEngine : AbstractDucklakeCrossEngineTest() {
     @Test
     fun int128HivePartitionsMatchDuckdbHugeintWhilePreservingDecimal38Semantics() {
         val baseDir = getIsolatedCatalog().dataDir.parent.resolve("rv16_int128_semantics")
-        val solPathVal = "0.${"0".repeat(38)}5e38"
         val tenTo37 = "1${"0".repeat(37)}"
         val maxDec38 = "9".repeat(38)
 
         val validCases = listOf(
-            1 to (solPathVal to "1"),
-            2 to ("0.${"0".repeat(38)}4e38" to "0"),
-            3 to ("-0.${"0".repeat(38)}5e38" to "-1"),
-            4 to ("0.${"0".repeat(38)}1e39" to "1"),
-            5 to ("1${"0".repeat(38)}e-1" to tenTo37),
-            6 to ("-1${"0".repeat(38)}e-1" to "-$tenTo37"),
-            7 to ("170141183460469231731687303715884105727e-1" to "17014118346046923173168730371588410573"),
-            8 to ("-170141183460469231731687303715884105728e-1" to "-17014118346046923173168730371588410573"),
-            9 to ("$maxDec38.4" to maxDec38),
-            10 to ("-$maxDec38.4" to "-$maxDec38"),
-            11 to ("0x1_0" to "16"),
-            12 to ("0b10_10" to "10"),
-            13 to ("1.5" to "2"),
-            14 to ("-1.5" to "-2"),
-            15 to ("1e0_2" to "100"),
+            1 to ("1" to "1"), 2 to ("0" to "0"), 3 to ("-1" to "-1"), 4 to ("001" to "1"),
+            5 to (tenTo37 to tenTo37), 6 to ("-$tenTo37" to "-$tenTo37"),
+            7 to (maxDec38 to maxDec38), 8 to ("-$maxDec38" to "-$maxDec38"),
         )
         val validFiles = validCases.map { (id, pair) ->
             writeParquet(baseDir.resolve("ok_$id").resolve("p=${pair.first}").resolve("ok.parquet"), "SELECT $id AS id")
@@ -88,14 +70,10 @@ class TestDucklakeHiveInt128CrossEngine : AbstractDucklakeCrossEngineTest() {
                 assertThat(trinoRows).`as`("Trino int128 rows (%s)", regTag).containsExactlyElementsOf(expectedRows)
                 assertThat(duckRows).`as`("DuckDB HUGEINT rows (%s)", regTag).containsExactlyElementsOf(expectedRows)
 
-                // Sol's exact filter: WHERE p = 1 matches Sol's example (id=1) and id=4 (2 splits),
-                // while WHERE p = 0 matches only id=2 (1 split) — never misclassifying Sol's file as 0.
                 assertScan("SELECT id FROM $table WHERE p = 1", expectedIds = setOf(1, 4), expectedSplits = 2L)
                 assertScan("SELECT id FROM $table WHERE p = 0", expectedIds = setOf(2), expectedSplits = 1L)
                 assertScan("SELECT id FROM $table WHERE p = -1", expectedIds = setOf(3), expectedSplits = 1L)
                 assertScan("SELECT id FROM $table WHERE p = DECIMAL '$tenTo37'", expectedIds = setOf(5), expectedSplits = 1L)
-                assertScan("SELECT id FROM $table WHERE p = 16", expectedIds = setOf(11), expectedSplits = 1L)
-                assertScan("SELECT id FROM $table WHERE p = 10", expectedIds = setOf(12), expectedSplits = 1L)
 
                 assertThat(queryDuckdb("SELECT id FROM ducklake_db.$table WHERE p = 1") { it.getInt(1) }.toSet())
                     .isEqualTo(setOf(1, 4))
@@ -107,34 +85,6 @@ class TestDucklakeHiveInt128CrossEngine : AbstractDucklakeCrossEngineTest() {
             }
         }
 
-        // Control: ordinary DECIMAL(38, 0) on the EXACT SAME Sol file (0.<38 zeros>5e38) must STILL read 0!
-        val solFile = validFiles.first()
-        for ((regTag, useDuckdb) in listOf("trino" to false, "duckdb" to true)) {
-            val tableName = "rv16_dec38_ctrl_$regTag"
-            val table = "test_schema.$tableName"
-            computeActual("CREATE TABLE $table (p DECIMAL(38, 0), id INTEGER) WITH (partitioned_by = ARRAY['p'])")
-            try {
-                if (useDuckdb) addDuckdbHiveFiles(tableName, listOf(solFile)) else addHiveFiles(tableName, listOf(solFile))
-                val trinoRows = computeActual("SELECT id, p FROM $table ORDER BY id")
-                    .materializedRows.map { (it.getField(0) as Int) to formatNumeric(it.getField(1)) }
-                val duckRows = queryDuckdb("SELECT id, p FROM ducklake_db.$table ORDER BY id") {
-                    it.getInt(1) to formatNumeric(it.getBigDecimal(2))
-                }
-                assertThat(trinoRows).containsExactly(1 to "0")
-                assertThat(duckRows).containsExactly(1 to "0")
-                assertScan("SELECT id FROM $table WHERE p = 0", expectedIds = setOf(1), expectedSplits = 1L)
-                assertScan("SELECT id FROM $table WHERE p = 1", expectedIds = emptySet(), expectedSplits = 0L)
-                // Ordinary DECIMAL(38, 0) must still reject hex and 39-digit integer before negative exponent.
-                for (dec38Bad in listOf(validFiles[4], validFiles[10])) {
-                    assertTrinoExceptionThrownBy { addHiveFiles(tableName, listOf(dec38Bad)) }
-                        .hasErrorCode(INVALID_PROCEDURE_ARGUMENT)
-                        .hasMessageContaining("Invalid hive partition value")
-                }
-            }
-            finally {
-                tryDropTable(table)
-            }
-        }
     }
 
     @Test
@@ -156,7 +106,7 @@ class TestDucklakeHiveInt128CrossEngine : AbstractDucklakeCrossEngineTest() {
             "٤٢",
         )
         // 2. Valid in DuckDB HUGEINT (|x| >= 10^38) but outside Trino DECIMAL(38, 0): Trino must fail loud!
-        val trinoDecimal38Overflow = listOf(
+        val trinoRejected = listOf("1.5", "0x1_0", "0b10", "1e2", "1_000",
             "1${"0".repeat(38)}",
             "-1${"0".repeat(38)}",
             "${"9".repeat(38)}.5",
@@ -178,7 +128,7 @@ class TestDucklakeHiveInt128CrossEngine : AbstractDucklakeCrossEngineTest() {
                     .isInstanceOf(SQLException::class.java)
                 assertTrinoAtomicRefusal(tableName, validFile, badFile, bad)
             }
-            for ((idx, over) in trinoDecimal38Overflow.withIndex()) {
+            for ((idx, over) in trinoRejected.withIndex()) {
                 val overFile = writeParquet(baseDir.resolve("tover_$idx").resolve("p=$over").resolve("bad.parquet"), "SELECT ${idx + 50} AS id")
                 assertTrinoAtomicRefusal(tableName, validFile, overFile, over)
             }

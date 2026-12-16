@@ -174,23 +174,23 @@ internal object DucklakeCurrentDefaultTranslator {
                 catalogType == "boolean" && trinoType == BOOLEAN ->
                     if (DucklakePartitionValueParser.parseIdentity(BOOLEAN, raw) as Boolean) "true" else "false"
                 catalogType == "int8" && trinoType == TINYINT ->
-                    "TINYINT '${DucklakeDuckdbNumericParser.parseSignedInteger(raw, Byte.MIN_VALUE.toLong(), Byte.MAX_VALUE.toLong(), "TINYINT")}'"
+                    "TINYINT '${DucklakeNumericParser.parseSignedInteger(raw, Byte.MIN_VALUE.toLong(), Byte.MAX_VALUE.toLong(), "TINYINT")}'"
                 catalogType == "int16" && trinoType == SMALLINT ->
-                    "SMALLINT '${DucklakeDuckdbNumericParser.parseSignedInteger(raw, Short.MIN_VALUE.toLong(), Short.MAX_VALUE.toLong(), "SMALLINT")}'"
+                    "SMALLINT '${DucklakeNumericParser.parseSignedInteger(raw, Short.MIN_VALUE.toLong(), Short.MAX_VALUE.toLong(), "SMALLINT")}'"
                 catalogType == "int32" && trinoType == INTEGER ->
-                    "INTEGER '${DucklakeDuckdbNumericParser.parseSignedInteger(raw, Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong(), "INTEGER")}'"
+                    "INTEGER '${DucklakeNumericParser.parseSignedInteger(raw, Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong(), "INTEGER")}'"
                 catalogType == "int64" && trinoType == BIGINT ->
-                    "BIGINT '${DucklakeDuckdbNumericParser.parseSignedInteger(raw, Long.MIN_VALUE, Long.MAX_VALUE, "BIGINT")}'"
+                    "BIGINT '${DucklakeNumericParser.parseSignedInteger(raw, Long.MIN_VALUE, Long.MAX_VALUE, "BIGINT")}'"
                 catalogType == "uint8" && trinoType == SMALLINT ->
-                    DucklakeDuckdbNumericParser.tryParseUnsignedCanonical("uint8", raw)?.let { "SMALLINT '$it'" }
+                    DucklakeNumericParser.tryParseUnsignedCanonical("uint8", raw)?.let { "SMALLINT '$it'" }
                 catalogType == "uint16" && trinoType == INTEGER ->
-                    DucklakeDuckdbNumericParser.tryParseUnsignedCanonical("uint16", raw)?.let { "INTEGER '$it'" }
+                    DucklakeNumericParser.tryParseUnsignedCanonical("uint16", raw)?.let { "INTEGER '$it'" }
                 catalogType == "uint32" && trinoType == BIGINT ->
-                    DucklakeDuckdbNumericParser.tryParseUnsignedCanonical("uint32", raw)?.let { "BIGINT '$it'" }
+                    DucklakeNumericParser.tryParseUnsignedCanonical("uint32", raw)?.let { "BIGINT '$it'" }
                 catalogType == "uint64" && trinoType is DecimalType ->
-                    DucklakeDuckdbNumericParser.tryParseUnsignedCanonical("uint64", raw)?.let { "DECIMAL '$it'" }
+                    DucklakeNumericParser.tryParseUnsignedCanonical("uint64", raw)?.let { "DECIMAL '$it'" }
                 catalogType == "int128" && trinoType is DecimalType ->
-                    "DECIMAL '${Decimals.toString(DucklakeDuckdbNumericParser.parseInt128AsDecimal38(raw), 0)}'"
+                    "DECIMAL '${Decimals.toString(DucklakeNumericParser.parseInt128AsDecimal38(raw), 0)}'"
                 catalogType.startsWith("decimal(") && trinoType is DecimalType ->
                     formatDecimal(trinoType, raw)
                 catalogType == "float32" && trinoType == REAL -> {
@@ -400,12 +400,12 @@ internal object DucklakeCurrentDefaultTranslator {
      * operators, comments, or nested expressions.
      */
     internal fun extractCastStringLiteral(expression: String, allowedTargets: Set<String>): String? {
-        val trimmed = expression.trim { DucklakeDuckdbNumericParser.isAsciiSpace(it) }
+        val trimmed = expression.trim { DucklakeNumericParser.isAsciiSpace(it) }
         if (trimmed.length < 10 || !trimmed.startsWith("CAST(", ignoreCase = true) || !trimmed.endsWith(")")) {
             return null
         }
         val body = trimmed.substring(5, trimmed.length - 1)
-            .trim { DucklakeDuckdbNumericParser.isAsciiSpace(it) }
+            .trim { DucklakeNumericParser.isAsciiSpace(it) }
         if (body.isEmpty() || body[0] != '\'') {
             return null
         }
@@ -430,17 +430,17 @@ internal object DucklakeCurrentDefaultTranslator {
                 idx++
             }
         }
-        if (!closed || idx >= body.length || !DucklakeDuckdbNumericParser.isAsciiSpace(body[idx])) {
+        if (!closed || idx >= body.length || !DucklakeNumericParser.isAsciiSpace(body[idx])) {
             return null
         }
-        while (idx < body.length && DucklakeDuckdbNumericParser.isAsciiSpace(body[idx])) {
+        while (idx < body.length && DucklakeNumericParser.isAsciiSpace(body[idx])) {
             idx++
         }
         if (!body.regionMatches(idx, "AS", 0, 2, ignoreCase = true)) {
             return null
         }
         idx += 2
-        if (idx >= body.length || !DucklakeDuckdbNumericParser.isAsciiSpace(body[idx])) {
+        if (idx >= body.length || !DucklakeNumericParser.isAsciiSpace(body[idx])) {
             return null
         }
         val target = collapseAsciiSpaces(body.substring(idx)).uppercase(Locale.ROOT)
@@ -451,7 +451,7 @@ internal object DucklakeCurrentDefaultTranslator {
         val out = StringBuilder(text.length)
         var inSpace = true
         for (c in text) {
-            if (DucklakeDuckdbNumericParser.isAsciiSpace(c)) {
+            if (DucklakeNumericParser.isAsciiSpace(c)) {
                 if (!inSpace) {
                     out.append(' ')
                     inSpace = true

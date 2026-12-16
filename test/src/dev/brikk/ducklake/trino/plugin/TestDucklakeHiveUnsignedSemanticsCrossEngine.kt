@@ -28,16 +28,7 @@ import java.sql.DriverManager
 import java.sql.SQLException
 
 /**
- * Cross-engine regressions pinning DuckDB 2.0.1 unsigned `TrySimpleIntegerCast` semantics across
- * `UTINYINT` (`uint8`), `USMALLINT` (`uint16`), `UINTEGER` (`uint32`), and `UBIGINT` (`uint64`)
- * Hive partitions — while preserving explicitly strict `uint128` unchanged:
- *  - Accepts valid DuckDB forms (`p=1e2` -> `100`, `p=1.5` -> `2`, underscores, fractional/exponent
- *    rounding, `0x`/`0b`, `-0`/`-000`, `> Long.MAX_VALUE` `UBIGINT`) identically across Trino and
- *    DuckDB on the exact same files with split pruning and filters.
- *  - Rejects negative fractional/exponent/underscore/trailing-space zeros (`-0.0`, `-0.4`, `-0e0`,
- *    `-0_0`, `-0%20`), rounding overflows (`255.5`, `65535.5`, `4294967295.5`,
- *    `18446744073709551615.5`), hex/binary overflows/trailing spaces, and Unicode digits atomically
- *    in single and mixed valid+invalid batches (`INVALID_PROCEDURE_ARGUMENT`, 0 files, unchanged snapshot).
+ * Compare base-10 unsigned partitions with DuckDB, including values beyond Long.MAX_VALUE.
  */
 @Execution(ExecutionMode.SAME_THREAD)
 class TestDucklakeHiveUnsignedSemanticsCrossEngine : AbstractDucklakeCrossEngineTest() {
@@ -45,71 +36,22 @@ class TestDucklakeHiveUnsignedSemanticsCrossEngine : AbstractDucklakeCrossEngine
     override fun isolatedCatalogName(): String = "hive_unsigned_semantics"
 
     @Test
-    fun unsignedWidthsMatchDuckdbExponentsRoundingHexBinaryAndAtomicity() {
+    fun unsignedWidthsMatchDuckdbForBaseTenAndRejectNonstandardCastsAtomically() {
         val baseDir = getIsolatedCatalog().dataDir.parent.resolve("rv16_unsigned_duckdb_semantics")
 
-        val commonValid = listOf(
-            "1e2" to "100",
-            "1e0_2" to "100",
-            "1.5" to "2",
-            "1.4" to "1",
-            ".5" to "1",
-            "12." to "12",
-            "15e-1" to "2",
-            "15.9e-1" to "2",
-            "14.9e-1" to "1",
-            "1_2.5" to "13",
-            "%2042%20" to "42",
-            "0x1_0" to "16",
-            "%200x10" to "16",
-            "0b10_10" to "10",
-            "-0" to "0",
-            "-000" to "0",
-            "%20-0" to "0",
-        )
-        val commonInvalid = listOf(
-            "-0.0", "-0.4", "-0.5", "-0e0", "-0_0", "-0%20",
-            "-1", "-0x10", "+0x10", "0x10%20", "0b10%20",
-            "0e32768", "1e-32769", "４２", "٤٢",
-        )
-
-        verifyUnsignedWidth(
-            baseDir.resolve("u8"), "u8", "UTINYINT", isU64 = false,
-            validPairs = commonValid + listOf("255.4" to "255", "0xff" to "255"),
-            invalidRaws = commonInvalid + listOf("255.5", "256", "0x100", "1_000"),
-            extraFilter = "p = 255" to setOf(18, 19),
-            duckExtraFilter = "p = 255",
-        )
-        verifyUnsignedWidth(
-            baseDir.resolve("u16"), "u16", "USMALLINT", isU64 = false,
-            validPairs = commonValid + listOf("1_000" to "1000", "65535.4" to "65535", "0xffff" to "65535"),
-            invalidRaws = commonInvalid + listOf("65535.5", "65536", "0x10000"),
-            extraFilter = "p = 65535" to setOf(19, 20),
-            duckExtraFilter = "p = 65535",
-        )
-        verifyUnsignedWidth(
-            baseDir.resolve("u32"), "u32", "UINTEGER", isU64 = false,
-            validPairs = commonValid + listOf("4294967295.4" to "4294967295", "0xffffffff" to "4294967295"),
-            invalidRaws = commonInvalid + listOf("4294967295.5", "4294967296", "0x100000000"),
-            extraFilter = "p = 4294967295" to setOf(18, 19),
-            duckExtraFilter = "p = 4294967295",
-        )
-        verifyUnsignedWidth(
-            baseDir.resolve("u64"), "u64", "UBIGINT", isU64 = true,
-            validPairs = commonValid + listOf(
-                "1e19" to "10000000000000000000",
-                "18446744073709551615.4" to "18446744073709551615",
-                "1.8446744073709551615e19" to "18446744073709551615",
-                "1.84467440737095516155e19" to "18446744073709551615",
-                "0xffffffffffffffff" to "18446744073709551615",
-                "0.00000000000000000005e19" to "1",
-            ),
-            invalidRaws = commonInvalid + listOf(
-                "18446744073709551615.5", "18446744073709551616", "2e19", "0x10000000000000000",
-            ),
-            extraFilter = "p = DECIMAL '18446744073709551615'" to setOf(19, 20, 21, 22),
-            duckExtraFilter = "p = 18446744073709551615::UBIGINT",
-        )
+        val common = listOf("100" to "100", "+2" to "2", "0016" to "16", "-0" to "0", "-000" to "0", "%2042%20" to "42")
+        for ((tag, type, max) in listOf(
+            Triple("u8", "UTINYINT", "255"), Triple("u16", "USMALLINT", "65535"),
+            Triple("u32", "UINTEGER", "4294967295"), Triple("u64", "UBIGINT", "18446744073709551615"),
+        )) {
+            val isU64 = tag == "u64"
+            verifyUnsignedWidth(baseDir.resolve(tag), tag, type, isU64,
+                validPairs = common + (max to max),
+                invalidRaws = listOf("-1", "-0%20", "４２", "٤٢", (max.toBigInteger() + java.math.BigInteger.ONE).toString()),
+                extraFilter = (if (isU64) "p = DECIMAL '$max'" else "p = $max") to setOf(common.size + 1),
+                duckExtraFilter = "p = $max::$type",
+            )
+        }
     }
 
     @Test
@@ -214,7 +156,11 @@ class TestDucklakeHiveUnsignedSemanticsCrossEngine : AbstractDucklakeCrossEngine
                     .isInstanceOf(SQLException::class.java)
                 assertTrinoAtomicRefusal(rejTableName, validFiles.first(), badFile, duckdbType, bad)
             }
-            assertThat(computeScalar("SELECT count(*) FROM \"$rejTableName\$files\"")).isEqualTo(0L)
+            for ((idx, bad) in listOf("1.5", "1e2", "0x10", "0b11", "1_000").withIndex()) {
+                val badFile = writeParquet(dir.resolve("unsupported_$idx/p=$bad/bad.parquet"), "SELECT 101 AS id")
+                assertTrinoAtomicRefusal(rejTableName, validFiles.first(), badFile, duckdbType, bad)
+            }
+            assertThat(computeScalar("SELECT count(*) FROM \"$rejTableName\$files\" ")).isEqualTo(0L)
             assertThat(currentSnapshotId()).isEqualTo(snapshotBefore)
             assertThat(computeScalar("SELECT count(*) FROM $rejTable")).isEqualTo(0L)
         }

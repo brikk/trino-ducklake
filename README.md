@@ -10,7 +10,7 @@ backend for a Trino cluster or a lake shared with DuckDB.
 | --- | --- |
 | Trino | **483 or 484**, with a separate plugin archive for each version |
 | DuckLake catalog format | **1.0** read/write, subject to the limits below |
-| Catalog library | **0.20.0**; this library version is not the DuckLake format version |
+| Catalog library | **0.22.0**; this library version is not the DuckLake format version |
 | DuckDB interoperability | **DuckDB 2.0.1**, JDBC **2.0.1.0**; initialize DuckLake **1.0** explicitly |
 | Data and delete files | Parquet data; Parquet positional deletes and Puffin deletion vectors |
 
@@ -33,7 +33,7 @@ remote Quack catalogs are not part of the normal supported deployment described 
 
 ## Install
 
-Read the [0.6.0 release notes](dev-docs/archive/releases/RELEASE-0.6.0.md) and the
+Read the [0.7.0 release notes](dev-docs/archive/releases/RELEASE-0.7.0.md) and the
 [0.5.0 upgrade precautions](dev-docs/archive/releases/RELEASE-0.5.0.md) before updating a lake
 or JDBC driver. The 483 and 484 builds are separate, target-specific archives.
 

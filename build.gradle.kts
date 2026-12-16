@@ -24,7 +24,7 @@ require(r07CatalogCandidate == null || r07CatalogCandidate in setOf("", catalogV
 }
 kotlin.sourceSets.main { kotlin.srcDir("trino-$trinoVersion/src") }
 kotlin.sourceSets.test { kotlin.srcDir("trino-$trinoVersion/test") }
-val connectorVersion = "0.6.0"
+val connectorVersion = "0.7.0"
 // <trino-version>-<our-release>: never label a 484 build as compatible with 483.
 version = "$trinoVersion-$connectorVersion" + if (r07CatalogCandidate != null) "-r07" else ""
 

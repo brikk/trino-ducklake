@@ -19,7 +19,6 @@ import io.trino.filesystem.TrinoFileSystemFactory
 import io.trino.filesystem.cache.CacheFileSystemFactory
 import io.trino.filesystem.local.LocalFileSystem
 import io.trino.filesystem.local.LocalFileSystemFactory
-import io.trino.filesystem.s3.S3FileSystemFactory
 import io.trino.filesystem.switching.SwitchingFileSystemFactory
 import io.trino.filesystem.tracing.TracingFileSystemFactory
 import io.trino.filesystem.tracking.TrackingFileSystemFactory
@@ -55,21 +54,6 @@ class DefaultDucklakeFileSystemFactory @Inject constructor(
             return null
         }
         return exactLocalFileSystem(schemeFactory.create(identity))
-    }
-
-    /**
-     * The unmapped Trino S3 factory uses one client. The security-mapped factory
-     * selects a client per location, so it cannot certify an orphan sweep.
-     */
-    internal fun hasSingleNativeS3Route(): Boolean {
-        if (fileSystemFactory is S3FileSystemFactory) {
-            return true
-        }
-        if (!isBuiltInFileSystemModuleFactory(fileSystemFactory)) {
-            return false
-        }
-        val s3 = schemeFactories["s3"] as? S3FileSystemFactory ?: return false
-        return schemeFactories["s3a"] === s3 && schemeFactories["s3n"] === s3
     }
 
     private fun exactLocalFileSystem(fileSystem: TrinoFileSystem): LocalFileSystem? =

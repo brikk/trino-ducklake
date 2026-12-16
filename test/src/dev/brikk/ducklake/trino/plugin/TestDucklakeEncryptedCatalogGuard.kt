@@ -37,7 +37,6 @@ class TestDucklakeEncryptedCatalogGuard : AbstractDucklakeCrossEngineTest() {
                 .addConnectorProperty("fs.local.enabled", "true")
                 .addConnectorProperty("local.location", "/")
                 .addConnectorProperty("ducklake.maintenance.admin-users", "user")
-                .addConnectorProperty("ducklake.remove-orphan-files.storage-root-ownership", "dedicated")
                 .build()
 
     @Test
@@ -65,7 +64,6 @@ class TestDucklakeEncryptedCatalogGuard : AbstractDucklakeCrossEngineTest() {
         computeActual("CALL system.flush_inlined_data(schema_name => 'test_schema', table_name => 'enc_target')")
         computeActual("CALL system.expire_snapshots(retention_threshold => '7d', dry_run => true)")
         computeActual("CALL system.cleanup_old_files(retention_threshold => '7d', dry_run => true)")
-        computeActual("CALL system.remove_orphan_files(schema_name => 'test_schema', table_name => 'enc_target', retention_threshold => '7d', dry_run => true)")
 
         // Seed two small files so rewrite_data_files has compactable sources if it bypassed the guard.
         computeActual("INSERT INTO test_schema.enc_target VALUES (3)")
@@ -107,9 +105,6 @@ class TestDucklakeEncryptedCatalogGuard : AbstractDucklakeCrossEngineTest() {
             assertQueryFails("CALL system.expire_snapshots(retention_threshold => '7d', dry_run => true)", encryptedError)
             assertQueryFails("CALL system.expire_snapshots(snapshot_ids => ARRAY[$startSnap])", encryptedError)
             assertQueryFails("CALL system.cleanup_old_files(retention_threshold => '7d', dry_run => true)", encryptedError)
-            assertQueryFails(
-                    "CALL system.remove_orphan_files(schema_name => 'test_schema', table_name => 'enc_target', retention_threshold => '7d', dry_run => true)",
-                    encryptedError)
 
             // None of the refused CDC/procedure calls advanced the catalog or created/removed any file on disk.
             assertThat(latestSnapshotId(isolated)).isEqualTo(snapshotBeforeEncrypt)

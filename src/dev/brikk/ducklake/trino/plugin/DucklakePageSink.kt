@@ -92,7 +92,7 @@ class DucklakePageSink(
     // Active open writers: unpartitioned tables keep at most one writer in unpartitionedWriter;
     // partitioned tables keep at most maxOpenPartitionWriters open writers in LRU order.
     // Closed/finished rolled-over or evicted outputs are NOT deleted automatically on later
-    // failure (RV-24a finished-output cleanup remains OPEN; left for remove_orphan_files).
+    // failure (RV-24a finished-output cleanup remains OPEN; left for operator reconciliation).
     private var unpartitionedWriter: DucklakeFileWriter? = null
     private val activeWriters: LinkedHashMap<PartitionKey, DucklakeFileWriter> = LinkedHashMap(
             minOf(maxOpenPartitionWriters.coerceAtLeast(1), INITIAL_ACTIVE_WRITER_CAPACITY),

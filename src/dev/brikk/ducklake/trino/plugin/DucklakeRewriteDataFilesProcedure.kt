@@ -106,7 +106,6 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         private val splitManager: DucklakeSplitManager,
         private val pageSourceProviderFactory: DucklakePageSourceProviderFactory,
         nodeVersion: NodeVersion,
-        private val storageRootHandle: DucklakeCatalogStorageRootHandle? = null,
 ) : Provider<Procedure> {
     private val trinoVersion: String = nodeVersion.toString()
     private val writerOptions: ParquetWriterOptions = ParquetWriterOptions.builder().build()
@@ -276,18 +275,6 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
                     selection)
         } ?: return
 
-        withFileWrite(storageRootHandle) { activity ->
-            rewritePlannedFiles(session, plan, targetSize, reclaimSourcesImmediately, activity)
-        }
-    }
-
-    private fun rewritePlannedFiles(
-            session: ConnectorSession,
-            plan: RewritePlan,
-            targetSize: Long,
-            reclaimSourcesImmediately: Boolean,
-            activity: DucklakeWriteActivity?,
-    ) {
         val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
         val pageSourceProvider: DucklakePageSourceProvider = pageSourceProviderFactory.createPageSourceProvider()
         val outputs = mutableListOf<MergedOutput>()
@@ -295,7 +282,7 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         // Unfinished active writers are aborted via AbortableOutputStream (TrinoOutputStream.abort()
         // on Trino 484; stream close fail-closed on Trino 483). Already-closed/finished outputs
         // across prior rollovers/groups or on commit rejection are NOT deleted (RV-24a OPEN; left
-        // for remove_orphan_files).
+        // for operator reconciliation).
         for ((group, splits) in plan.selection.groups) {
             outputs += RewriteGroupWriter(
                     fileSystem,
@@ -320,11 +307,17 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
         val nonEmpty = outputs.filter { it.fragment.recordCount > 0L }
         if (nonEmpty.isEmpty()) {
             plan.selection.cursorSnapshot?.let { discoveryCursors.advanceIfUnchanged(plan.tableId, it, plan.selection.nextCursor) }
-            log.info("rewrite_data_files: %s.%s merged to 0 live rows — skipping (no file written)",
-                    plan.tableHandle.schemaName, plan.tableHandle.tableName)
+            log.info("rewrite_data_files: %s.%s merged to 0 live rows — skipping (no file written)", schemaArg, tableArg)
             return
         }
-        commitRewrite(plan, sourceIds, nonEmpty, reclaimSourcesImmediately, activity)
+        commitRewrite(
+                plan.tableId,
+                sourceIds,
+                nonEmpty,
+                plan.snapshotId,
+                reclaimSourcesImmediately,
+                schemaArg,
+                tableArg)
         discoveryCursors.updateAfterCompaction(plan.tableId, plan.selection.nextCursor)
     }
 
@@ -603,26 +596,24 @@ class DucklakeRewriteDataFilesProcedure @Inject constructor(
 
     @Suppress("LongParameterList")
     private fun commitRewrite(
-            plan: RewritePlan,
+            tableId: Long,
             sourceIds: Set<Long>,
             outputs: List<MergedOutput>,
+            snapshotId: Long,
             partial: Boolean,
-            activity: DucklakeWriteActivity?,
-    ) {
+            schemaArg: String,
+            tableArg: String) {
         translatingCatalogExceptions {
-            activity.publishFiles {
-                if (partial) {
-                    catalog.rewriteDataFilesPartial(plan.tableId, sourceIds,
-                            outputs.map { PartialMergedFile(it.fragment, it.beginSnapshot, it.partialMax) }, plan.snapshotId)
-                }
-                else {
-                    catalog.rewriteDataFiles(plan.tableId, sourceIds, outputs.map { it.fragment }, plan.snapshotId)
-                }
+            if (partial) {
+                catalog.rewriteDataFilesPartial(tableId, sourceIds,
+                        outputs.map { PartialMergedFile(it.fragment, it.beginSnapshot, it.partialMax) }, snapshotId)
+            }
+            else {
+                catalog.rewriteDataFiles(tableId, sourceIds, outputs.map { it.fragment }, snapshotId)
             }
         }
         log.info("rewrite_data_files: %s.%s compacted %d files into %d (%d rows, partial=%b)",
-                plan.tableHandle.schemaName, plan.tableHandle.tableName, sourceIds.size, outputs.size,
-                outputs.sumOf { it.fragment.recordCount }, partial)
+                schemaArg, tableArg, sourceIds.size, outputs.size, outputs.sumOf { it.fragment.recordCount }, partial)
     }
 
     /** Drain the table's splits and keep the ones whose file matches a compaction candidate. */
@@ -763,7 +754,7 @@ private class ActiveWriter(
  * Streams one partition group's source rows through the real read path into one or more Parquet
  * files, rolling over to a new file at [targetSize]. Aborts any unfinished active stream via
  * [AbortableOutputStream.abort] (`TrinoOutputStream.abort()` on Trino 484; stream close only on
- * Trino 483). Already-closed/finished outputs remain for `remove_orphan_files` (RV-24a OPEN).
+ * Trino 483). Already-closed/finished outputs remain for operator reconciliation (RV-24a OPEN).
  */
 @Suppress("LongParameterList")
 private class RewriteGroupWriter(

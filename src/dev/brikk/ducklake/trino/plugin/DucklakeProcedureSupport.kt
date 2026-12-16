@@ -203,7 +203,7 @@ internal object DucklakeProcedureSupport {
 
     /**
      * Catalog-wide maintenance authorization enforced before any catalog metadata/data access or
-     * filesystem work for `expire_snapshots`, `cleanup_old_files`, and `remove_orphan_files`.
+     * filesystem work for `expire_snapshots` and `cleanup_old_files`.
      *
      * Requires BOTH:
      * 1. Trino [ConnectorAccessControl.checkCanExecuteProcedure] on `system.<procedureName>`, and

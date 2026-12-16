@@ -78,7 +78,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * - Synchronous MERGE failures in `storeMergedRows()` and `finish()` internally abort BOTH child
  *   sinks without manual `abort()`, preserving primary/suppressed exceptions and committed files.
  * - Explicitly documents and tests OPEN RV-24a gaps: closed/finished outputs are NOT deleted by
- *   coordinator/sinks (left for `remove_orphan_files`), and MERGE upstream cancellation between
+ *   coordinator/sinks (left for operator reconciliation), and MERGE upstream cancellation between
  *   pages remains open because `MergeWriterOperator.close()` does not invoke `abort()`.
  */
 class TestDucklakeOutputLifecycle {

@@ -207,14 +207,12 @@ Procedures are called through the catalog's `system` schema:
 | `add_files` | Register existing Parquet files in a table |
 | `flush_inlined_data` | Move eligible inlined rows to Parquet |
 | `rewrite_data_files` | Compact data files through the read path |
-| `remove_orphan_files` | Remove old, unreferenced connector-managed residue |
 | `expire_snapshots` | Remove history and schedule newly unowned files for deletion |
 | `cleanup_old_files` | Process one bounded batch of scheduled deletions |
 
 ```sql
 CALL ducklake.system.flush_inlined_data(schema_name => 'sales', table_name => 'orders');
-CALL ducklake.system.remove_orphan_files(
-    schema_name => 'sales', table_name => 'orders', dry_run => true);
+CALL ducklake.system.cleanup_old_files(dry_run => true);
 ```
 
 Grant procedure execution only to trusted operators: procedure-level permission is

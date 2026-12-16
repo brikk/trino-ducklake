@@ -88,8 +88,7 @@ class TestDucklakeProcedurePolicyGateUnit {
                 failFs, FileFormatDataSourceStats(), ParquetReaderConfig(), failCatalog, config, typeConverter)
 
         val addProc = DucklakeAddFilesProcedure(
-                failCatalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig(),
-                DucklakeStorageRootRegistry())
+                failCatalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig())
         val rewriteProc = DucklakeRewriteDataFilesProcedure(
                 failCatalog, failFs, typeConverter, pathResolver, splitManager, pageSourceFactory, NodeVersion.UNKNOWN)
         val flushProc = DucklakeFlushInlinedDataProcedure(
@@ -173,8 +172,7 @@ class TestDucklakeProcedurePolicyGateUnit {
                 failFs, FileFormatDataSourceStats(), ParquetReaderConfig(), catalog, config, typeConverter)
 
         val addProc = DucklakeAddFilesProcedure(
-                catalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig(),
-                DucklakeStorageRootRegistry())
+                catalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig())
         val rewriteProc = DucklakeRewriteDataFilesProcedure(
                 catalog, failFs, typeConverter, pathResolver, splitManager, pageSourceFactory, NodeVersion.UNKNOWN)
 
@@ -238,8 +236,7 @@ class TestDucklakeProcedurePolicyGateUnit {
                 failFs, FileFormatDataSourceStats(), ParquetReaderConfig(), catalog, config, typeConverter)
 
         val addProc = DucklakeAddFilesProcedure(
-                catalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig(),
-                DucklakeStorageRootRegistry())
+                catalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig())
         val rewriteProc = DucklakeRewriteDataFilesProcedure(
                 catalog, failFs, typeConverter, pathResolver, splitManager, pageSourceFactory, NodeVersion.UNKNOWN)
         val flushProc = DucklakeFlushInlinedDataProcedure(
@@ -331,8 +328,7 @@ class TestDucklakeProcedurePolicyGateUnit {
                     failFs, FileFormatDataSourceStats(), ParquetReaderConfig(), catalog, config, typeConverter)
 
             val addProc = DucklakeAddFilesProcedure(
-                    catalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig(),
-                    DucklakeStorageRootRegistry())
+                    catalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig())
             val rewriteProc = DucklakeRewriteDataFilesProcedure(
                     catalog, failFs, typeConverter, pathResolver, splitManager, pageSourceFactory, NodeVersion.UNKNOWN)
             val flushProc = DucklakeFlushInlinedDataProcedure(

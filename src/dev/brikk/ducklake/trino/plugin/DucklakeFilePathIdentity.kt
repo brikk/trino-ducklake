@@ -14,25 +14,14 @@
 package dev.brikk.ducklake.trino.plugin
 
 import com.google.inject.Inject
-import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Existing
-import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Missing
-import dev.brikk.ducklake.trino.plugin.DucklakeLocalPathIdentity.Resolved
 import io.trino.filesystem.Location
 import io.trino.filesystem.manager.FileSystemConfig
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.TrinoException
-import java.io.IOException
-import java.nio.file.Path
 import java.util.Locale
 
 /** Comparison keys only: never rewrite a catalog path or a filesystem deletion target. */
-class DucklakeFilePathIdentity internal constructor(
-        private val config: FileSystemConfig,
-        private val localIdentity: DucklakeLocalPathIdentity,
-) {
-    @Inject
-    constructor(config: FileSystemConfig) : this(config, DucklakeLocalPathIdentity.NATIVE)
-
+class DucklakeFilePathIdentity @Inject constructor(private val config: FileSystemConfig) {
     data class Key(val namespace: String, val path: String) {
         fun directoryPrefix(): Key = copy(path = if (path.isEmpty() || path.endsWith('/')) path else "$path/")
 
@@ -69,38 +58,6 @@ class DucklakeFilePathIdentity internal constructor(
         return Key("opaque:$scheme://$container$host$port", relativePath)
     }
 
-    internal data class OrphanKey(val path: Key, val local: Resolved? = null)
-
-    internal fun orphanKey(path: String, localRoot: Lazy<Path?>): OrphanKey {
-        val key = key(path)
-        if (key.namespace != "local") return OrphanKey(key)
-        val root = localRoot.value ?: unsupported("native local paths without a verified filesystem root")
-        val canonical = verifyLocalIdentity(path) { localIdentity.resolve(root, key.path) }
-        return OrphanKey(key.copy(path = canonical.path), canonical)
-    }
-
-    internal fun hasOwnedLocalAncestor(local: Resolved, directories: Set<Existing>, missing: Set<Missing>): Boolean =
-        verifyLocalIdentity(local.path) { localIdentity.hasOwnedAncestor(local.realPath, directories, missing) }
-
-    internal fun candidateDirectoryKeys(parents: Set<Path>, beforeRead: (Path) -> Unit): Set<Existing> =
-        verifyLocalIdentity("candidate ancestor directories") { localIdentity.candidateDirectoryKeys(parents, beforeRead) }
-
-    private inline fun <T> verifyLocalIdentity(path: String, resolve: () -> T): T =
-        try {
-            resolve()
-        }
-        catch (e: IOException) {
-            unverifiedLocalPath(path, e)
-        }
-        catch (e: IllegalArgumentException) {
-            unverifiedLocalPath(path, e)
-        }
-        catch (e: SecurityException) {
-            unverifiedLocalPath(path, e)
-        }
-    private fun unverifiedLocalPath(path: String, cause: Exception): Nothing =
-        throw TrinoException(NOT_SUPPORTED, "Cannot verify native local path identity for '$path'; no files were deleted", cause)
-
     private fun validateAuthority(location: Location, scheme: String) {
         // Azure uses URI user-info for the container, not a credential.
         val azure = scheme in setOf("abfs", "abfss", "wasb", "wasbs")
@@ -126,15 +83,6 @@ class DucklakeFilePathIdentity internal constructor(
         if (namespaces.size > 1 && namespaces.any { it.startsWith("opaque:") }) {
             unsupported("mixed Hadoop/unqualified or unsupported filesystem namespaces; " +
                     "use consistent path spellings because the active Hadoop filesystem identity is unavailable")
-        }
-    }
-
-    fun validateListing(root: Key, entry: Key) {
-        if (root.namespace != entry.namespace) {
-            unsupported("a filesystem listing that changes the scan root's namespace")
-        }
-        if (root.namespace == "local" && !entry.isUnder(root.directoryPrefix())) {
-            unsupported("a native local filesystem listing outside the scan root")
         }
     }
 

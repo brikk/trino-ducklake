@@ -100,7 +100,6 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
         private val fileFormatDataSourceStats: FileFormatDataSourceStats,
         nodeVersion: NodeVersion,
         config: DucklakeConfig,
-        private val storageRootHandle: DucklakeCatalogStorageRootHandle? = null,
 ) : Provider<Procedure> {
     private val maxLiveRows: Long = config.getReadMaxRows()
     private val registrationPageSize: Int = config.getCleanupBatchSize().coerceIn(1, DucklakeCleanupLimits.MAX_BATCH_SIZE)
@@ -303,26 +302,24 @@ class DucklakeFlushInlinedDataProcedure @Inject constructor(
             LoadedTableFlush(tableDataPath, versions, existingDeletePlans)
         } ?: return false
 
-        withFileWrite(storageRootHandle) { activity ->
-            val preparedVersions = loaded.versions.map { prepareVersion(it) }
-            val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
-            val deleteWriter = DucklakeFlushDeleteFileWriter(
-                    fileSystem,
-                    writerOptions,
-                    trinoVersion,
-                    deleteParquetWriterFactory)
-            // Unfinished streams are aborted where supported. Finished unpublished outputs are
-            // left for remove_orphan_files (RV-24a).
-            val files = preparedVersions.map { version ->
-                materializeVersion(fileSystem, deleteWriter, loaded.tableDataPath, version)
-            }
-            val existingFileDeletes = materializeExistingFileDeletes(
-                    fileSystem, deleteWriter, loaded.tableDataPath, loaded.existingFileDeletes)
-
-            translatingCatalogExceptions {
-                activity.publishFiles { catalog.flushInlinedDataWithSnapshots(tableId, files, existingFileDeletes, snapshotId) }
-            }
+        val preparedVersions = loaded.versions.map { prepareVersion(it) }
+        val fileSystem: TrinoFileSystem = fileSystemFactory.create(session)
+        val deleteWriter = DucklakeFlushDeleteFileWriter(
+                fileSystem,
+                writerOptions,
+                trinoVersion,
+                deleteParquetWriterFactory)
+        // Unfinished active streams are aborted via AbortableOutputStream (TrinoOutputStream.abort()
+        // on Trino 484; stream close fail-closed on Trino 483). Already-closed/finished outputs
+        // across versions/deletes or on commit rejection are NOT deleted (RV-24a OPEN; left for
+        // operator reconciliation).
+        val files = preparedVersions.map { version ->
+            materializeVersion(fileSystem, deleteWriter, loaded.tableDataPath, version)
         }
+        val existingFileDeletes = materializeExistingFileDeletes(
+                fileSystem, deleteWriter, loaded.tableDataPath, loaded.existingFileDeletes)
+
+        translatingCatalogExceptions { catalog.flushInlinedDataWithSnapshots(tableId, files, existingFileDeletes, snapshotId) }
         return true
     }
 

@@ -81,15 +81,14 @@ internal fun activePartitionSpecOf(specs: List<DucklakePartitionSpec>): Optional
  * Metadata implementation for Ducklake connector: tables, columns and DDL here; views,
  * statistics, filter pushdown and the write paths in their own classes.
  */
-class DucklakeMetadata internal constructor(
+class DucklakeMetadata(
         private val catalog: DucklakeCatalog,
         private val typeConverter: DucklakeTypeConverter,
         private val snapshotResolver: DucklakeSnapshotResolver,
         fragmentCodec: JsonCodec<DucklakeWriteFragment>,
         deleteFragmentCodec: JsonCodec<DucklakeDeleteFragment>,
         pathResolver: DucklakePathResolver,
-        temporalPartitionEncoding: DucklakeTemporalPartitionEncoding,
-        private val writeActivity: DucklakeWriteActivity? = null)
+        temporalPartitionEncoding: DucklakeTemporalPartitionEncoding)
         : DucklakeMetadataSpi()
 {
     private val views = DucklakeViewMetadata(catalog, snapshotResolver)
@@ -101,10 +100,7 @@ class DucklakeMetadata internal constructor(
             fragmentCodec,
             deleteFragmentCodec,
             pathResolver,
-            temporalPartitionEncoding,
-            writeActivity)
-
-    internal fun closeWriteActivity() = writeActivity?.close()
+            temporalPartitionEncoding)
 
     internal fun resolveSnapshotId(session: ConnectorSession): Long = snapshotResolver.resolveSnapshotId(session)
 
@@ -610,7 +606,6 @@ class DucklakeMetadata internal constructor(
 
         rejectVirtualColumnWrites(columns)
 
-        writeActivity?.begin()
         return writes.beginInsert(handle, columns.map { it as DucklakeColumnHandle }, session.queryId)
     }
 
@@ -640,7 +635,6 @@ class DucklakeMetadata internal constructor(
         if (replace) {
             throw TrinoException(NOT_SUPPORTED, "This connector does not support replacing tables")
         }
-        writeActivity?.begin()
         return writes.beginCreateTable(tableMetadata, session.queryId)
     }
 
@@ -714,7 +708,6 @@ class DucklakeMetadata internal constructor(
 
         updateCaseColumns.values.forEach { rejectVirtualColumnWrites(it) }
 
-        writeActivity?.begin()
         return writes.beginMerge(handle, session.queryId)
     }
 

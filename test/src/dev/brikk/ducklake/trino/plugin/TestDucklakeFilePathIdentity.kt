@@ -95,19 +95,12 @@ class TestDucklakeFilePathIdentity {
     fun noncanonicalAndInvalidLocationsFailClosed() {
         for (path in listOf("//warehouse/x", "/warehouse/../x", "file:///warehouse/./x",
                 "file:////warehouse/x", "local:///warehouse//x", "file://localhost/warehouse/x",
-                "file:///warehouse\\x", "s3://bucket:443/x", "s3://user@bucket/x")) {
+                "file:///warehouse\\x", "s3://bucket:443/x", "s3://user@bucket/x",
+                "s3://bucket-s3alias/x", "s3://bucket.mrap/x", "s3://bucket.amazonaws.com/x")) {
             assertThatThrownBy { native.key(path) }
                     .isInstanceOf(TrinoException::class.java)
                     .hasMessageContaining("cannot safely compare")
         }
-    }
-
-    @Test
-    fun unexpectedListingNamespaceFailsClosed() {
-        native.validateListing(native.key("file:///warehouse"), native.key("local:///warehouse/x"))
-        assertThatThrownBy { native.validateListing(native.key("s3://bucket/"), native.key("s3://other/x")) }
-                .isInstanceOf(TrinoException::class.java)
-                .hasMessageContaining("listing that changes")
     }
 
     @Test

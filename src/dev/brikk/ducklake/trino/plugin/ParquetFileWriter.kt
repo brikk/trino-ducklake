@@ -62,7 +62,7 @@ internal fun parquetFooterSize(fileMetaData: FileMetaData, what: String): Long =
  *
  * On Trino 483 (`TrinoOutputStream.abort()` unavailable), `outputStream.abort()` closes the stream
  * to release descriptors/memory and fails closed without deleting storage objects (left for
- * `remove_orphan_files`).
+ * operator reconciliation).
  */
 internal fun abortUnfinishedParquetOutput(
         parquetWriter: ParquetWriter?,

@@ -84,7 +84,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  *   `DeleteObject` calls while preserving preexisting objects.
  * - On Trino 483 (`DucklakeTrinoApi.supportsOutputStreamAbort == false`): explicit fail-closed
  *   behavior closes streams without calling `deleteFile`, leaving partial objects to
- *   `remove_orphan_files`.
+ *   operator reconciliation.
  *
  * Closed/finished output cleanup and MERGE upstream cancellation between pages remain OPEN.
  */

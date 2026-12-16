@@ -54,8 +54,7 @@ class DucklakeConnector @Inject constructor(
     private val functionProvider: DucklakeFunctionProvider,
     private val catalog: DucklakeCatalog,
     private val config: DucklakeConfig,
-    snapshotResolver: DucklakeSnapshotResolver,
-    private val storageRootHandle: DucklakeCatalogStorageRootHandle) : Connector {
+    snapshotResolver: DucklakeSnapshotResolver) : Connector {
     private val sessionProperties: List<PropertyMetadata<*>> = ImmutableList.copyOf(ducklakeSessionProperties.getSessionProperties())
     private val tableProperties: List<PropertyMetadata<*>> = ImmutableList.copyOf(ducklakeTableProperties.tableProperties)
     private val procedures: Set<Procedure> = procedures
@@ -64,10 +63,6 @@ class DucklakeConnector @Inject constructor(
     private val tableFunctions: Set<ConnectorTableFunction> = tableFunctions
             .map { ClassLoaderSafeConnectorTableFunction(it, javaClass.classLoader) }
             .toSet()
-
-    internal fun registerStorageRoot() {
-        storageRootHandle.register()
-    }
 
     override fun getProcedures(): Set<Procedure> {
         return if (config.isEnableFinal11Reads()) emptySet() else procedures
@@ -130,16 +125,7 @@ class DucklakeConnector @Inject constructor(
     }
 
     override fun shutdown() {
-        try {
-            lifeCycleManager.stop()
-        }
-        finally {
-            try {
-                catalog.close()
-            }
-            finally {
-                storageRootHandle.unregister()
-            }
-        }
+        try { lifeCycleManager.stop() }
+        finally { catalog.close() }
     }
 }

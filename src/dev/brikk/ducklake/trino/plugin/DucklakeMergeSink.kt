@@ -64,7 +64,7 @@ import java.util.concurrent.ExecutionException
  * - Upstream cancellation between [storeMergedRows] pages remains OPEN because Trino's
  *   `MergeWriterOperator.close()` does not invoke `ConnectorMergeSink.abort()`.
  * - Cleanup of already-closed/finished data, Parquet delete, and Puffin delete files remains OPEN
- *   (left for `remove_orphan_files`).
+ *   (left for operator reconciliation).
  */
 open class DucklakeMergeSink(
         private val mergeHandle: DucklakeMergeTableHandle,

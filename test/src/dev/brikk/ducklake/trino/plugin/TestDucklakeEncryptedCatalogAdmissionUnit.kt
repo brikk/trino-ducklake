@@ -38,8 +38,6 @@ import dev.brikk.ducklake.catalog.FlushedInlinedFile
 import io.airlift.json.JsonCodec
 import io.airlift.slice.Slices.utf8Slice
 import io.airlift.units.Duration
-import io.trino.filesystem.FileEntry
-import io.trino.filesystem.FileIterator
 import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.cache.NoopSplitAffinityProvider
@@ -85,7 +83,7 @@ import java.util.function.Supplier
 
 /**
  * Focused SPI/unit regressions for RV-X09 (procedures) and RV-14e (change-feed functions):
- * - All six procedures and all three CDC table functions apply the exact same encrypted-catalog
+ * - All five procedures and all three CDC table functions apply the exact same encrypted-catalog
  *   refusal as normal table reads (`NOT_SUPPORTED` + read-side message) before any catalog data
  *   read, catalog write, or filesystem call.
  * - Defense-in-depth at change-feed split and page-source dispatch refuses encrypted catalogs
@@ -99,7 +97,7 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
     private val session = testingDucklakeSession()
 
     @Test
-    fun allSixProceduresRefuseEncryptedCatalogBeforeDataReadsCatalogWritesOrFilesystemCalls() {
+    fun allFiveProceduresRefuseEncryptedCatalogBeforeDataReadsCatalogWritesOrFilesystemCalls() {
         val harness = EncryptedAdmissionHarness(encrypted = true)
         val expectedReadError = captureTableReadEncryptedError(harness)
         harness.resetObservations()
@@ -110,7 +108,6 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
         val addFilesProc = harness.addFilesProcedure()
         val expireProc = harness.expireProcedure()
         val cleanupProc = harness.cleanupProcedure()
-        val orphanProc = harness.orphanProcedure()
 
         val allowAll = allowAllAccessControl()
         val cases: List<Pair<String, () -> Unit>> = listOf(
@@ -168,19 +165,6 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
                 "cleanup_old_files (guarded handle)" to {
                     DucklakeProcedureSupport.guardWritable(cleanupProc.get(), resolver).methodHandle
                             .invoke("7d", false, session, allowAll)
-                },
-                "remove_orphan_files (table scope, live)" to {
-                    orphanProc.removeOrphanFiles(session, allowAll, "main", "t", "7d", false)
-                },
-                "remove_orphan_files (schema scope, dry_run)" to {
-                    orphanProc.removeOrphanFiles(session, allowAll, "main", null, "7d", true)
-                },
-                "remove_orphan_files (catalog scope, live)" to {
-                    orphanProc.removeOrphanFiles(session, allowAll, null, null, "7d", false)
-                },
-                "remove_orphan_files (guarded handle)" to {
-                    DucklakeProcedureSupport.guardWritable(orphanProc.get(), resolver).methodHandle
-                            .invoke("main", "t", "7d", false, session, allowAll)
                 })
 
         for ((label, action) in cases) {
@@ -391,7 +375,7 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
     }
 
     @Test
-    fun plaintextControlAllowsAllSixProceduresAndAllThreeChangeFeedFunctions() {
+    fun plaintextControlAllowsAllFiveProceduresAndAllThreeChangeFeedFunctions() {
         val harness = EncryptedAdmissionHarness(encrypted = false)
         harness.seedPlaintextFiles()
         val allowAll = allowAllAccessControl()
@@ -419,11 +403,7 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
         assertThat(harness.removedScheduledEntries).hasSize(1)
         assertThat(harness.memoryFs.newInputFile(Location.of(harness.scheduledFilePath)).exists()).isFalse()
 
-        // 6. remove_orphan_files
-        harness.orphanProcedure().removeOrphanFiles(session, allowAll, "main", "t", "0s", false)
-        assertThat(harness.deletedOrphanLocations).containsExactly(Location.of(harness.orphanFilePath))
-
-        // 7. All three CDC table functions analyze, split, and open a page source cleanly.
+        // 6. All three CDC table functions analyze, split, and open a page source cleanly.
         val transactions = harness.transactionManager()
         val tx = DucklakeTransactionHandle()
         transactions.begin(tx)
@@ -504,14 +484,11 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
                 .setDataPath("memory:///")
                 .setMaintenanceMinRetention(Duration(0.0, TimeUnit.SECONDS))
                 .setMaintenanceAdminUsers("user")
-                .setRemoveOrphanFilesMinRetention(Duration(0.0, TimeUnit.SECONDS))
-                .setRemoveOrphanFilesStorageRootOwnership("dedicated")
         val memoryFs = MemoryFileSystem()
         val file1Path = "memory:///main/t/f1.parquet"
         val file2Path = "memory:///main/t/f2.parquet"
         val importFilePath = "memory:///main/t/import.parquet"
         val scheduledFilePath = "memory:///main/t/ducklake-scheduled.parquet"
-        val orphanFilePath = "memory:///main/t/ducklake-orphan.parquet"
 
         private var sessionDepth = 0
         var isEncryptedCalls = 0
@@ -525,7 +502,6 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
         val committedAddFiles = mutableListOf<DucklakeWriteFragment>()
         val expiredSnapshotSets = mutableListOf<Set<Long>>()
         val removedScheduledEntries = mutableListOf<DucklakeScheduledFileEntry>()
-        val deletedOrphanLocations = mutableListOf<Location>()
 
         private val schema = DucklakeSchema(1L, UUID(0, 1), 1L, null, "main", "main/", true)
         private val table = DucklakeTable(1L, UUID(0, 2), 1L, null, 1L, "t", "t/", true)
@@ -545,7 +521,6 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
             writeSingleBigintParquet(memoryFs, file2Path, 20L)
             writeSingleBigintParquet(memoryFs, importFilePath, 30L)
             writeSingleBigintParquet(memoryFs, scheduledFilePath, 40L)
-            writeSingleBigintParquet(memoryFs, orphanFilePath, 50L)
             seededDataFiles = listOf(
                     DucklakeDataFile(
                             101L, 1L, 2L, null, 0L, file1Path, false, "parquet", 1L,
@@ -563,24 +538,7 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
         private val fileSystemFactory: DucklakeFileSystemFactory = object : DucklakeFileSystemFactory {
             override fun create(identity: ConnectorIdentity): TrinoFileSystem {
                 filesystemCreateCalls++
-                return object : TrinoFileSystem by memoryFs {
-                    override fun listFiles(location: Location): FileIterator {
-                        val entries = listOf(
-                                FileEntry(Location.of(file1Path), 10L, Instant.EPOCH, Optional.empty()),
-                                FileEntry(Location.of(file2Path), 10L, Instant.EPOCH, Optional.empty()),
-                                FileEntry(Location.of(orphanFilePath), 10L, Instant.EPOCH, Optional.empty()))
-                        val iter = entries.iterator()
-                        return object : FileIterator {
-                            override fun hasNext(): Boolean = iter.hasNext()
-                            override fun next(): FileEntry = iter.next()
-                        }
-                    }
-
-                    override fun deleteFiles(locations: Collection<Location>) {
-                        deletedOrphanLocations.addAll(locations)
-                        memoryFs.deleteFiles(locations)
-                    }
-                }
+                return memoryFs
             }
         }
 
@@ -752,8 +710,7 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
                         typeConverter,
                         DucklakePathResolver(catalog, config),
                         FileFormatDataSourceStats(),
-                        ParquetReaderConfig(),
-                        DucklakeStorageRootRegistry())
+                        ParquetReaderConfig())
 
         fun expireProcedure(): DucklakeExpireSnapshotsProcedure =
                 DucklakeExpireSnapshotsProcedure(catalog, config)
@@ -764,16 +721,6 @@ class TestDucklakeEncryptedCatalogAdmissionUnit {
                         fileSystemFactory,
                         config,
                         DucklakeFilePathIdentity(FileSystemConfig()))
-
-        fun orphanProcedure(): DucklakeRemoveOrphanFilesProcedure =
-                DucklakeRemoveOrphanFilesProcedure(
-                        catalog,
-                        fileSystemFactory,
-                        config,
-                        DucklakeFilePathIdentity(FileSystemConfig()),
-                        FileSystemConfig(),
-                        DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(allowCustomLocalIterator = true),
-                        ownerHistoryCheckOverride = { _, _, _ -> })
     }
 
     private fun writeSingleBigintParquet(fs: MemoryFileSystem, filePath: String, value: Long) {

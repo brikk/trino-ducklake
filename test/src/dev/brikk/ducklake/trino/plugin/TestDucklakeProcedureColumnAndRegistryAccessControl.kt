@@ -40,7 +40,6 @@ import io.trino.spi.NodeVersion
 import io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR
 import io.trino.spi.StandardErrorCode.NOT_SUPPORTED
 import io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT
-import io.trino.spi.TrinoException
 import io.trino.spi.connector.CatalogSchemaTableName
 import io.trino.spi.connector.ConnectorAccessControl
 import io.trino.spi.connector.ConnectorSecurityContext
@@ -677,8 +676,7 @@ class TestDucklakeProcedureColumnAndRegistryAccessControl : AbstractDucklakeCros
                 failFs, FileFormatDataSourceStats(), ParquetReaderConfig(), failCatalog, config, typeConverter)
 
         val addProc = DucklakeAddFilesProcedure(
-                failCatalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig(),
-                DucklakeStorageRootRegistry())
+                failCatalog, failFs, typeConverter, pathResolver, FileFormatDataSourceStats(), ParquetReaderConfig())
         val rewriteProc = DucklakeRewriteDataFilesProcedure(
                 failCatalog, failFs, typeConverter, pathResolver, splitManager, pageSourceFactory, NodeVersion.UNKNOWN)
         val flushProc = DucklakeFlushInlinedDataProcedure(

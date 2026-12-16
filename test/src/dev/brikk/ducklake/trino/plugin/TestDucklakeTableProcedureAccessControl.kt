@@ -36,7 +36,7 @@ import java.sql.DriverManager
  *
  * Every restricted principal holds `EXECUTE` on `system.*` procedures so tests verify that each
  * table-scoped procedure enforces its appropriate normalized target-table write privileges before
- * catalog reads/mutations or filesystem work — while catalog-wide/orphan maintenance procedures
+ * catalog reads/mutations or filesystem work — while catalog-wide maintenance procedures
  * remain out of scope pending the catalog-wide maintenance authorization decision.
  */
 @Execution(ExecutionMode.SAME_THREAD)

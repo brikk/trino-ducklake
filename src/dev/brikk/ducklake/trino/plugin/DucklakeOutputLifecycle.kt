@@ -29,7 +29,7 @@ import java.io.OutputStream
  *
  * On Trino 483 (`TrinoOutputStream.abort()` unavailable), [abort] closes the underlying stream to
  * release resources without deleting storage objects (explicit fail-closed behavior; partial 483
- * outputs are left for `remove_orphan_files`).
+ * outputs are left for operator reconciliation).
  */
 @Suppress("TooGenericExceptionCaught") // Observes and immediately rethrows any Throwable from write/flush so subsequent close() aborts instead of publishing.
 internal class AbortableOutputStream(
@@ -119,7 +119,7 @@ internal class AbortableOutputStream(
  * - Closed/finished outputs (coordinator commit rejection, prior completed rollovers/groups/
  *   versions/delete files) are NOT deleted automatically because fragments do not carry verified
  *   worker-side ownership evidence matched to the same route; they remain OPEN for
- *   `remove_orphan_files`.
+ *   operator reconciliation.
  * - MERGE upstream cancellation between `storeMergedRows()` pages remains OPEN because Trino's
  *   `MergeWriterOperator.close()` does not invoke `ConnectorMergeSink.abort()`.
  */

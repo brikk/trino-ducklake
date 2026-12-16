@@ -37,7 +37,7 @@ import java.time.ZonedDateTime
  * any session (`read_snapshot_id` / `read_snapshot_timestamp`) or catalog
  * (`ducklake.default-snapshot-id` / `ducklake.default-snapshot-timestamp`) pin
  * refuses all connector mutations (DML, table/schema/view DDL, ANALYZE, and all
- * 6 `system.*` procedures), even when the pin equals the current snapshot.
+ * 5 `system.*` procedures), even when the pin equals the current snapshot.
  *
  * Valid controls verify that resetting the session pin or targeting an unpinned
  * catalog restores writes, pinned reads and `FOR VERSION AS OF` overrides keep
@@ -399,7 +399,7 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
     }
 
     @Test
-    fun testSessionAndCatalogPinsRefuseAllSixProcedures() {
+    fun testSessionAndCatalogPinsRefuseAllFiveProcedures() {
         val table = "pin_proc_table"
         val tempParquet: Path = Files.createTempFile("ducklake-pin-add-files-", ".parquet")
         try {
@@ -420,7 +420,6 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
             val unpinnedProcs = listOf(
                     "CALL $UNPINNED_CATALOG.system.add_files(schema_name => '$SCHEMA', table_name => '$table', files => ARRAY['$fileUri'])",
                     "CALL $UNPINNED_CATALOG.system.flush_inlined_data(schema_name => '$SCHEMA', table_name => '$table')",
-                    "CALL $UNPINNED_CATALOG.system.remove_orphan_files(schema_name => '$SCHEMA', table_name => '$table', retention_threshold => '7d', dry_run => true)",
                     "CALL $UNPINNED_CATALOG.system.expire_snapshots(snapshot_ids => ARRAY[], dry_run => true)",
                     "CALL $UNPINNED_CATALOG.system.cleanup_old_files(retention_threshold => '7d', dry_run => true)",
                     "CALL $UNPINNED_CATALOG.system.rewrite_data_files(schema_name => '$SCHEMA', table_name => '$table')")
@@ -430,14 +429,13 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
                 assertPinRefused(tsSession, sql, READ_SNAPSHOT_TIMESTAMP)
             }
 
-            // All 6 procedures under catalog-level ID and timestamp pins.
+            // All 5 procedures under catalog-level ID and timestamp pins.
             for ((catalog, expectedToken) in listOf(
                     ID_PINNED_CATALOG to "default-snapshot-id",
                     TS_PINNED_CATALOG to "default-snapshot-timestamp")) {
                 val catProcs = listOf(
                         "CALL $catalog.system.add_files(schema_name => '$SCHEMA', table_name => '$CAT_ID_TABLE', files => ARRAY['$fileUri'])",
                         "CALL $catalog.system.flush_inlined_data(schema_name => '$SCHEMA', table_name => '$CAT_ID_TABLE')",
-                        "CALL $catalog.system.remove_orphan_files(schema_name => '$SCHEMA', table_name => '$CAT_ID_TABLE', retention_threshold => '7d', dry_run => true)",
                         "CALL $catalog.system.expire_snapshots(snapshot_ids => ARRAY[], dry_run => true)",
                         "CALL $catalog.system.cleanup_old_files(retention_threshold => '7d', dry_run => true)",
                         "CALL $catalog.system.rewrite_data_files(schema_name => '$SCHEMA', table_name => '$CAT_ID_TABLE')")
@@ -456,20 +454,6 @@ class TestDucklakeHistoricalPinMutations : AbstractTestQueryFramework() {
             computeActual("CALL $UNPINNED_CATALOG.system.rewrite_data_files(schema_name => '$SCHEMA', table_name => '$table')")
             computeActual("CALL $UNPINNED_CATALOG.system.add_files(schema_name => '$SCHEMA', table_name => '$table', files => ARRAY['$fileUri'])")
             assertQuery("SELECT id, label FROM $table ORDER BY id", "VALUES (1, 'a'), (2, 'b'), (3, 'c')")
-
-            // Dedicated non-overlapping catalog control for remove_orphan_files.
-            val dedicatedProps = DucklakeTestCatalogEnvironment.connectorProperties(createIsolatedCatalogConfig("historical-pin-dedicated-orphan")) +
-                    mapOf("fs.hadoop.enabled" to "true", "fs.local.enabled" to "true", "local.location" to "/",
-                            "ducklake.maintenance.admin-users" to "user",
-                            "ducklake.remove-orphan-files.storage-root-ownership" to "dedicated")
-            val dedicated = "ducklake_unpinned_orphan_ctrl"
-            queryRunner.createCatalog(dedicated, "ducklake", dedicatedProps)
-            computeActual("CREATE TABLE $dedicated.$SCHEMA.$table (id INTEGER)")
-            assertPinRefused(testSessionBuilder().setCatalog(dedicated).setSchema(SCHEMA)
-                    .setCatalogSessionProperty(dedicated, READ_SNAPSHOT_ID, "1").build(),
-                    "CALL $dedicated.system.remove_orphan_files(schema_name => '$SCHEMA', table_name => '$table', retention_threshold => '7d', dry_run => true)",
-                    READ_SNAPSHOT_ID)
-            computeActual("CALL $dedicated.system.remove_orphan_files(schema_name => '$SCHEMA', table_name => '$table', retention_threshold => '7d', dry_run => true)")
         }
         finally {
             tryDropTable(table)

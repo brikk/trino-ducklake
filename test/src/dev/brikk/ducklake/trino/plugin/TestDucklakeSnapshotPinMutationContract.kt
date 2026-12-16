@@ -54,7 +54,6 @@ import io.trino.spi.connector.SaveMode
 import io.trino.spi.connector.SchemaTableName
 import io.trino.spi.predicate.Domain
 import io.trino.spi.predicate.TupleDomain
-import io.trino.spi.procedure.Procedure
 import io.trino.spi.security.PrincipalType
 import io.trino.spi.security.TrinoPrincipal
 import io.trino.spi.type.BigintType.BIGINT
@@ -336,14 +335,13 @@ class TestDucklakeSnapshotPinMutationContract {
     }
 
     @Test
-    fun guardWritableRefusesAllSixProcedureInvocationsUnderPinsAndAllowsUnpinnedOrInternal11Pin() {
+    fun guardWritableRefusesAllFiveProcedureInvocationsUnderPinsAndAllowsUnpinnedOrInternal11Pin() {
         val catalog = failOnAnyCatalogCall(AtomicInteger(0))
         val invoked = AtomicInteger(0)
         val target = DummyProcedureTarget(invoked)
         val procedures = listOf(
                 DucklakeProcedureSupport.systemProcedure("add_files", emptyList(), target, "run"),
                 DucklakeProcedureSupport.systemProcedure("flush_inlined_data", emptyList(), target, "run"),
-                DucklakeProcedureSupport.systemProcedure("remove_orphan_files", emptyList(), target, "run"),
                 DucklakeProcedureSupport.systemProcedure("expire_snapshots", emptyList(), target, "run"),
                 DucklakeProcedureSupport.systemProcedure("cleanup_old_files", emptyList(), target, "run"),
                 DucklakeProcedureSupport.systemProcedure("rewrite_data_files", emptyList(), target, "run"))

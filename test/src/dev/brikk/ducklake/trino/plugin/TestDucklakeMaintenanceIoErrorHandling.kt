@@ -20,8 +20,6 @@ import dev.brikk.ducklake.catalog.JdbcDucklakeCatalog
 import dev.brikk.ducklake.catalog.TableColumnSpec
 import dev.brikk.ducklake.catalog.TableLocationSpec
 import io.airlift.units.Duration
-import io.trino.filesystem.FileEntry
-import io.trino.filesystem.FileIterator
 import io.trino.filesystem.Location
 import io.trino.filesystem.TrinoFileSystem
 import io.trino.filesystem.local.LocalFileSystemFactory
@@ -47,12 +45,10 @@ import java.nio.file.attribute.FileTime
 import java.sql.DriverManager
 import java.time.Instant
 import java.time.OffsetDateTime
-import java.time.temporal.ChronoUnit
 import java.util.Optional
 
 /**
- * Fault-injection tests for RV-26a (`cleanup_old_files` delete I/O errors) and RV-26b
- * (`remove_orphan_files` listing and delete I/O errors) against real metadata and native-local storage.
+ * Fault-injection tests for scheduled deletion against real metadata and native-local storage.
  */
 class TestDucklakeMaintenanceIoErrorHandling {
     @TempDir
@@ -71,7 +67,6 @@ class TestDucklakeMaintenanceIoErrorHandling {
         config = DucklakeTestCatalogEnvironment.createLocalCatalog(root.resolve("catalog.db"), warehouse)
                 .setMaintenanceMinRetention(Duration.valueOf("0s"))
                 .setMaintenanceAdminUsers("user")
-                .setRemoveOrphanFilesStorageRootOwnership("dedicated")
                 .setCleanupBatchSize(8)
                 .setCleanupMaxReferenceFiles(64)
         sql("UPDATE ducklake_metadata SET value = 'local:///warehouse/' WHERE key = 'data_path'")
@@ -327,224 +322,6 @@ class TestDucklakeMaintenanceIoErrorHandling {
         assertThat(queued()).containsExactlyElementsOf(before)
     }
 
-    // ---- RV-26b: remove_orphan_files ----
-
-    @Test
-    fun removeOrphanFilesSucceedsWhenRootIsProvenMissing() {
-        val tableDir = warehouse.resolve("test_schema/t")
-        assertThat(tableDir).doesNotExist()
-
-        // 1. Real LocalFileSystem returns an empty iterator for a missing root.
-        val nativeTracking = FaultInjectingFileSystem(nativeFileSystem)
-        runRemoveOrphans(nativeTracking)
-        assertThat(nativeTracking.deleteFilesCalls).isEmpty()
-
-        // 2. listFiles throwing FileNotFoundException or NoSuchFileException on a proven missing root succeeds.
-        for (error in listOf(FileNotFoundException("missing root"), NoSuchFileException("missing root"))) {
-            val faultFs = FaultInjectingFileSystem(nativeFileSystem).apply {
-                onListFiles = { throw error }
-            }
-            runRemoveOrphans(faultFs)
-            assertThat(faultFs.deleteFilesCalls).isEmpty()
-        }
-
-        // 3. First hasNext() throwing FileNotFoundException before any entry on a proven missing root succeeds.
-        val lazyNotFoundFs = FaultInjectingFileSystem(nativeFileSystem).apply {
-            onListFiles = {
-                object : FileIterator {
-                    override fun hasNext(): Boolean = throw FileNotFoundException("missing root")
-                    override fun next(): FileEntry = throw NoSuchElementException()
-                }
-            }
-        }
-        runRemoveOrphans(lazyNotFoundFs)
-        assertThat(lazyNotFoundFs.deleteFilesCalls).isEmpty()
-    }
-
-    @Test
-    fun removeOrphanFilesFailsOnArbitraryRootListingIoExceptionWithoutDeleting() {
-        val tableDir = Files.createDirectories(warehouse.resolve("test_schema/t"))
-        val live = ownParquet("test_schema/t/ducklake-live.parquet", storedPath = "local:///warehouse/test_schema/t/ducklake-live.parquet")
-        val orphan = plantAgedOrphan("test_schema/t/ducklake-orphan.parquet")
-
-        for (error in listOf(AccessDeniedException("list denied"), IOException("storage outage"))) {
-            for (dryRun in listOf(false, true)) {
-                val faultFs = FaultInjectingFileSystem(nativeFileSystem).apply {
-                    onListFiles = { throw error }
-                }
-                assertThatThrownBy { runRemoveOrphans(faultFs, dryRun = dryRun) }
-                        .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
-                            assertThat(failure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
-                            assertThat(failure.message).contains("no files were deleted")
-                            assertThat(failure.cause).isSameAs(error)
-                        }
-                assertThat(faultFs.deleteFilesCalls).isEmpty()
-                assertThat(orphan).isRegularFile()
-                assertThat(live).isRegularFile()
-            }
-        }
-
-        // Even when the root directory does not exist, a non-not-found IOException must still fail.
-        nativeFileSystem.deleteDirectory(tableLocation)
-        assertThat(tableDir).doesNotExist()
-        val denied = AccessDeniedException("cannot stat missing root")
-        val faultFs = FaultInjectingFileSystem(nativeFileSystem).apply {
-            onListFiles = { throw denied }
-        }
-        assertThatThrownBy { runRemoveOrphans(faultFs) }.isInstanceOfSatisfying(TrinoException::class.java) { failure ->
-            assertThat(failure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
-            assertThat(failure.cause).isSameAs(denied)
-        }
-        assertThat(faultFs.deleteFilesCalls).isEmpty()
-    }
-
-    @Test
-    fun removeOrphanFilesFailsWhenFileNotFoundOccursOnExistingRoot() {
-        val orphan = plantAgedOrphan("test_schema/t/ducklake-orphan.parquet")
-
-        for (error in listOf(FileNotFoundException("nested entry vanished"), NoSuchFileException("nested entry vanished"))) {
-            val faultFs = FaultInjectingFileSystem(nativeFileSystem).apply {
-                onListFiles = { throw error }
-            }
-            assertThatThrownBy { runRemoveOrphans(faultFs) }.isInstanceOfSatisfying(TrinoException::class.java) { failure ->
-                assertThat(failure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
-                assertThat(failure.message).contains("no files were deleted")
-                assertThat(failure.cause).isSameAs(error)
-            }
-            assertThat(faultFs.deleteFilesCalls).isEmpty()
-            assertThat(orphan).isRegularFile()
-        }
-    }
-
-    @Test
-    fun removeOrphanFilesFailsWhenMissingRootIsUnproven() {
-        val orphan = plantAgedOrphan("test_schema/t/ducklake-orphan.parquet")
-        val unprovenError = FileNotFoundException("listing failed")
-        val unprovenFs = FaultInjectingFileSystem(nativeFileSystem).apply {
-            onListFiles = { throw unprovenError }
-            onDirectoryExists = { Optional.empty() }
-        }
-        assertThatThrownBy { runRemoveOrphans(unprovenFs) }.isInstanceOfSatisfying(TrinoException::class.java) { failure ->
-            assertThat(failure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
-            assertThat(failure.cause).isSameAs(unprovenError)
-        }
-        assertThat(unprovenFs.deleteFilesCalls).isEmpty()
-        assertThat(orphan).isRegularFile()
-    }
-
-    @Test
-    fun removeOrphanFilesFailsWhenMissingRootProbeThrowsIoException() {
-        val orphan = plantAgedOrphan("test_schema/t/ducklake-orphan.parquet")
-        val listingError = FileNotFoundException("listing failed")
-        val probeError = IOException("stat failed")
-        val probeFailingFs = FaultInjectingFileSystem(nativeFileSystem).apply {
-            onListFiles = { throw listingError }
-            onDirectoryExists = { throw probeError }
-        }
-        assertThatThrownBy { runRemoveOrphans(probeFailingFs) }.isInstanceOfSatisfying(TrinoException::class.java) { failure ->
-            assertThat(failure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
-            assertThat(failure.cause).isSameAs(listingError)
-            assertThat(listingError.suppressed).contains(probeError)
-        }
-        assertThat(probeFailingFs.deleteFilesCalls).isEmpty()
-        assertThat(orphan).isRegularFile()
-    }
-
-    @Test
-    fun removeOrphanFilesNeverDeletesPartialListAfterMidListingIoException() {
-        val live = ownParquet("test_schema/t/ducklake-live.parquet", storedPath = "local:///warehouse/test_schema/t/ducklake-live.parquet")
-        val orphan1 = plantAgedOrphan("test_schema/t/ducklake-orphan-1.parquet")
-        val orphan2 = plantAgedOrphan("test_schema/t/ducklake-orphan-2.parquet")
-        val agedEntry = FileEntry(
-                Location.of("local:///warehouse/test_schema/t/ducklake-orphan-1.parquet"),
-                Files.size(orphan1),
-                Files.getLastModifiedTime(orphan1).toInstant(),
-                Optional.empty())
-
-        // 1. Failure in hasNext() after yielding one aged orphan (both generic IOException and FileNotFoundException).
-        for (error in listOf(IOException("second listing page failed"), FileNotFoundException("subdir vanished"))) {
-            for (dryRun in listOf(false, true)) {
-                val faultFs = FaultInjectingFileSystem(nativeFileSystem).apply {
-                    onListFiles = {
-                        var emitted = 0
-                        object : FileIterator {
-                            override fun hasNext(): Boolean = if (emitted == 0) true else throw error
-                            override fun next(): FileEntry {
-                                emitted++
-                                return agedEntry
-                            }
-                        }
-                    }
-                }
-                assertThatThrownBy { runRemoveOrphans(faultFs, dryRun = dryRun) }
-                        .isInstanceOfSatisfying(TrinoException::class.java) { failure ->
-                            assertThat(failure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
-                            assertThat(failure.message).contains("no files were deleted")
-                            assertThat(failure.cause).isSameAs(error)
-                        }
-                assertThat(faultFs.deleteFilesCalls).isEmpty()
-                assertThat(orphan1).isRegularFile()
-                assertThat(orphan2).isRegularFile()
-                assertThat(live).isRegularFile()
-            }
-        }
-
-        // 2. Failure in next() after hasNext() returned true (even on the first entry with directoryExists=false).
-        val nextError = FileNotFoundException("entry disappeared before next()")
-        val nextFailingFs = FaultInjectingFileSystem(nativeFileSystem).apply {
-            onDirectoryExists = { Optional.of(false) }
-            onListFiles = {
-                object : FileIterator {
-                    override fun hasNext(): Boolean = true
-                    override fun next(): FileEntry = throw nextError
-                }
-            }
-        }
-        assertThatThrownBy { runRemoveOrphans(nextFailingFs) }.isInstanceOfSatisfying(TrinoException::class.java) { failure ->
-            assertThat(failure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
-            assertThat(failure.cause).isSameAs(nextError)
-        }
-        assertThat(nextFailingFs.deleteFilesCalls).isEmpty()
-        assertThat(orphan1).isRegularFile()
-        assertThat(orphan2).isRegularFile()
-        assertThat(live).isRegularFile()
-    }
-
-    @Test
-    fun removeOrphanFilesReportsPartialDeleteFailureAndNeverTouchesLiveOrForeignFiles() {
-        val live = ownParquet("test_schema/t/ducklake-live.parquet", storedPath = "local:///warehouse/test_schema/t/ducklake-live.parquet")
-        val foreign = plantAgedOrphan("test_schema/t/notes.txt")
-        val orphanA = plantAgedOrphan("test_schema/t/ducklake-orphan-a.parquet")
-        val orphanB = plantAgedOrphan("test_schema/t/ducklake-orphan-b.parquet")
-        val failAt = Location.of("local:///warehouse/test_schema/t/ducklake-orphan-b.parquet")
-        val deleteError = IOException("delete throttled")
-
-        val faultFs = FaultInjectingFileSystem(nativeFileSystem).apply {
-            onDeleteFiles = { locations ->
-                for (location in locations) {
-                    if (location == failAt) throw deleteError
-                    nativeFileSystem.deleteFile(location)
-                }
-            }
-        }
-
-        assertThatThrownBy { runRemoveOrphans(faultFs) }.isInstanceOfSatisfying(TrinoException::class.java) { failure ->
-            assertThat(failure.errorCode).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode())
-            assertThat(failure.message).contains("Failed to delete orphan files")
-            assertThat(failure.cause).isSameAs(deleteError)
-        }
-
-        assertThat(faultFs.deleteFilesCalls).singleElement().satisfies({ batch ->
-            assertThat(batch).containsExactlyInAnyOrder(
-                    Location.of("local:///warehouse/test_schema/t/ducklake-orphan-a.parquet"),
-                    failAt)
-        })
-        assertThat(orphanA).doesNotExist()
-        assertThat(orphanB).isRegularFile()
-        assertThat(live).isRegularFile()
-        assertThat(foreign).isRegularFile()
-    }
-
     private fun runCleanup(fileSystem: TrinoFileSystem, dryRun: Boolean = false) {
         val factory = fixedFsFactory(fileSystem)
         DucklakeCleanupOldFilesProcedure(
@@ -553,19 +330,6 @@ class TestDucklakeMaintenanceIoErrorHandling {
                 config,
                 DucklakeFilePathIdentity(FileSystemConfig().setLocalEnabled(true)))
                 .cleanupOldFiles(SESSION, AllowAllAccessControl(), "0s", dryRun)
-    }
-
-    private fun runRemoveOrphans(fileSystem: TrinoFileSystem, dryRun: Boolean = false) {
-        val factory = fixedFsFactory(fileSystem)
-        DucklakeRemoveOrphanFilesProcedure(
-                catalog,
-                factory,
-                config,
-                DucklakeFilePathIdentity(FileSystemConfig().setLocalEnabled(true)),
-                FileSystemConfig().setLocalEnabled(true),
-                DucklakeRemoveOrphanFilesProcedure.EnumerationOptions(allowCustomLocalIterator = true),
-                localRootOverride = root)
-                .removeOrphanFiles(SESSION, AllowAllAccessControl(), "test_schema", "t", "7d", dryRun)
     }
 
     private fun fixedFsFactory(fileSystem: TrinoFileSystem): DucklakeFileSystemFactory =
@@ -579,7 +343,7 @@ class TestDucklakeMaintenanceIoErrorHandling {
         DucklakeTestCatalogEnvironment.createDuckdbConnection().use { connection ->
             connection.createStatement().use { it.execute("COPY (SELECT 42 AS id) TO '$file' (FORMAT PARQUET)") }
         }
-        age(file)
+        Files.setLastModifiedTime(file, FileTime.from(Instant.EPOCH))
         catalog.commitInsert(
                 tableId,
                 listOf(DucklakeWriteFragment(storedPath, false, "parquet", Files.size(file), 0L, 1L, emptyList(), emptyMap(), null, null)))
@@ -590,12 +354,6 @@ class TestDucklakeMaintenanceIoErrorHandling {
         val file = warehouse.resolve(relative)
         Files.createDirectories(file.parent)
         return Files.write(file, byteArrayOf(1, 2, 3))
-    }
-
-    private fun plantAgedOrphan(relative: String): Path = plant(relative).also(::age)
-
-    private fun age(file: Path) {
-        Files.setLastModifiedTime(file, FileTime.from(Instant.now().minus(8, ChronoUnit.DAYS)))
     }
 
     private fun schedule(id: Long, path: String, relative: Boolean = true) {
@@ -622,11 +380,8 @@ class TestDucklakeMaintenanceIoErrorHandling {
 
     private class FaultInjectingFileSystem(private val delegate: TrinoFileSystem) : TrinoFileSystem by delegate {
         val deletedFiles = mutableListOf<Location>()
-        val deleteFilesCalls = mutableListOf<List<Location>>()
         var onDeleteFile: ((Location) -> Unit)? = null
         var onDeleteDirectory: ((Location) -> Unit)? = null
-        var onDeleteFiles: ((Collection<Location>) -> Unit)? = null
-        var onListFiles: ((Location) -> FileIterator)? = null
         var onDirectoryExists: ((Location) -> Optional<Boolean>)? = null
 
         override fun deleteFile(location: Location) {
@@ -637,14 +392,6 @@ class TestDucklakeMaintenanceIoErrorHandling {
         override fun deleteDirectory(location: Location) {
             onDeleteDirectory?.invoke(location) ?: delegate.deleteDirectory(location)
         }
-
-        override fun deleteFiles(locations: Collection<Location>) {
-            deleteFilesCalls += locations.toList()
-            onDeleteFiles?.invoke(locations) ?: delegate.deleteFiles(locations)
-        }
-
-        override fun listFiles(location: Location): FileIterator =
-                onListFiles?.invoke(location) ?: delegate.listFiles(location)
 
         override fun directoryExists(location: Location): Optional<Boolean> =
                 onDirectoryExists?.invoke(location) ?: delegate.directoryExists(location)

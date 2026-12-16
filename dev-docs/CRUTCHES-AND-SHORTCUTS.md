@@ -5,7 +5,7 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
 
 ## Path comparison fails closed
 
-- **Shortcut:** orphan and scheduled-file cleanup compare paths only within verified
+- **Shortcut:** scheduled-file cleanup compares paths only within verified
   namespaces: native-local `file:/`, `file:///`, `local:///` under the configured root
   (`fs.local.enabled`, legacy `fs.native-local.enabled`), and native S3 `s3`/`s3a`/`s3n` by exact
   bucket/key text (`fs.s3.enabled`, legacy `fs.native-s3.enabled`). Other schemes compare
@@ -38,84 +38,7 @@ can go, and where it lives. Open work without an accepted shortcut is in [TODO.m
 - **Owner:** `DucklakeCleanupOldFilesProcedure.kt`; limits in `DucklakeConfig.kt`; design in
   [DESIGN-shared-file-ownership.md](DESIGN-shared-file-ownership.md).
 
-## External storage-root exclusivity for `remove_orphan_files`
-
-- **Shortcut:** `remove_orphan_files` is disabled by default and requires both a configured
-  maintenance admin (`ducklake.maintenance.admin-users` / `admin-groups`) and explicit
-  `ducklake.remove-orphan-files.storage-root-ownership=dedicated`. Before scanning or deleting,
-  `DucklakeStorageRootRegistry` canonicalizes qualified local/file/S3/GCS/Azure roots
-  and refuses overlap with each sibling connector instance's warehouse, schema/table history,
-  retained data/delete files, and scheduled-deletion paths. It refuses unverifiable locations
-  (including S3 access-point aliases and ARNs)
-  or a scan root outside the dedicated root. The
-  final check and deletion take exclusive access against connector registration and `add_files`.
-  S3 orphan sweeps require the unmapped native S3 factory. Security mapping can choose different
-  endpoints for the scan prefix and a candidate object, so it is refused before listing.
-  S3 routes default to `unverified`; `ducklake.remove-orphan-files.s3-route-verification=isolated`
-  attests an explicit `s3.endpoint` and process isolation from inherited endpoint/proxy overrides.
-  Known environment/JVM routing settings and AWS profile files cause refusal, as does inability
-  to inspect them. The endpoint must serve a single backing store for both operations; keep
-  routing isolation in place from catalog startup until shutdown.
-  `add_files` takes shared access before testing file existence and holds it through commit.
-  Coordinator-local write leases cover INSERT, CTAS, and MERGE through transaction completion and
-  cover rewrite/flush through publication. Orphan sweeps refuse active leases at admission and
-  before deletion; a write cannot start while deletion owns exclusive access. An unknown commit
-  outcome latches refusal for that coordinator without retaining completed transaction leases.
-  Reconcile the outcome before restarting it. External writers and other coordinators are not
-  tracked and must be quiescent throughout a sweep.
-  Native local ownership and listing checks use filesystem file keys in addition to real paths.
-  Missing references use the nearest existing parent's file key and the unresolved suffix.
-  Final sibling isolation checks a bounded set of candidate file keys and ancestor directory
-  keys so a directory alias cannot hide a retained dataset's ownership.
-  Native local sweeps require Linux mount information and refuse mount destinations at or below
-  the sweep root. Because mount-table source roots are relative to their filesystem, mounted
-  subtrees elsewhere also block sweeps rather than assuming their aliases are unrelated.
-  Native ownership and scan locations require verified local backing (ext2/3/4, XFS, or tmpfs).
-  Network and other unverified filesystems can expose aliases with different file keys.
-  Before deletion, native sweeps revalidate the effective mounts of checked storage paths and
-  look for new nested or subtree aliases. Unrelated mount changes do not invalidate those proofs.
-  Keep relevant storage mounts stable during the sweep; the two reads cannot see transient changes.
-  An unpublished connector remains tracked
-  until shutdown. The procedure refuses unqualified paths because Trino routes them through
-  Hadoop's default filesystem, which can come from classpath resources. `local:///` and `file:///`
-  require a verified native local route: Hadoop's recursive `file:///` listing can follow symlinks.
-  The procedure also refuses all HDFS roots: endpoint and path comparisons cannot
-  establish namespace and inode identity across aliases and reserved paths. Supporting HDFS
-  requires an API that verifies those identities. Trino's connector SPI does not expose
-  non-DuckLake Trino catalogs, other Trino clusters, or external engines (DuckDB, Spark, DataFusion, etc.).
-- **Cost:** enabling `dedicated` mode on a storage root shared with a non-DuckLake Trino catalog
-  or an external engine cannot be detected automatically by the connector; operators must
-  maintain external storage-root exclusivity by deployment contract.
-- **Real fix:** a storage-layer or cross-engine root ownership/lease marker checked jointly by
-  all writers and cleaners sharing a lakehouse storage prefix.
-- **Removal criterion:** such a cross-engine ownership/lease protocol exists and is enforced by
-  all participating engines.
-- **Owner:** `DucklakeStorageRootRegistry.kt`, `DucklakeRemoveOrphanFilesProcedure.kt`,
-  `DucklakeConfig.kt`.
-
-The pinned catalog library exposes bounded schema/table location pages only for its opt-in
-format 1.1 reader. `DucklakeStorageLocations.kt` pages format 1.0 owner history in a
-consistent JDBC transaction and checks that its warehouse and head match the catalog read
-session used for retained data/delete references and scheduled-deletion paths. PostgreSQL
-uses transaction-local repeatable-read isolation so transaction pooling preserves that view.
-It refuses changed resolved owner locations across history because the library resolves relative
-references using the latest owner row. This also applies to the sweeping catalog, which
-checks owner history both before building its retained file set and before deletion.
-Renames that preserve the resolved directories are allowed. Sibling SQL pages and reference
-pages share page, item, and path-size budgets; the sweeping catalog has a separate bounded
-owner-history budget shared by its two checks. Replace the SQL when the shared catalog publishes bounded
-owner history and version-specific path resolution for format 1.0.
-
 ## Unbounded maintenance catalog reads
-
-`remove_orphan_files` now pages retained data/delete references and scheduled-deletion queue
-references inside a single pinned `readSession` under `ducklake.cleanup.batch-size` and
-`ducklake.cleanup.max-reference-files` (bounding aggregate catalog references plus filesystem
-entries and resolved path sizes before any deletion, streaming standard native-local roots lazily
-rather than calling Trino 483/484's eager `LocalFileIterator`, rechecking catalog head before live
-deletion, and checking thread interruption/shutdown), leaving only `flush_inlined_data` without
-paged streaming. Residual limits: no cross-engine physical lease across the post-recheck deletion
-window, and Trino 483/484 `CallTask` does not propagate `KILL QUERY` into running procedures.
 
 - **Shortcut:** `flush_inlined_data` loads each inlined schema version with
   `getInlinedChangesBetween`, after refusing (`GENERIC_USER_ERROR`, nothing written) a table whose
@@ -145,10 +68,7 @@ window, and Trino 483/484 `CallTask` does not propagate `KILL QUERY` into runnin
   asynchronous rollback runs; if the coordinator dies first, the table stays. The checks and
   `dropTable(schema, name)` are separate calls, so a concurrent drop/re-create or insert between
   them is not detected. With an unknown commit outcome the table and output are kept for the
-  operator. Files from sinks that finished before the failure are unreferenced:
-  `remove_orphan_files` reclaims them under the data root, but not under an absolute table
-  `location` outside it (the table-scoped form cannot resolve a dropped table); delete those by
-  hand.
+  operator. Finished files from failed writes require manual reconciliation.
 - **Real fix:** a create-table-with-data call or a public multi-call write transaction.
 - **Removal criterion:** either API ships. A conditional `dropTable(tableId,
   expectedSnapshotId)` alone closes the check-then-drop race.
@@ -160,7 +80,7 @@ window, and Trino 483/484 `CallTask` does not propagate `KILL QUERY` into runnin
   catalog cause and map to a non-conflict Trino error. Nothing retries or deletes output.
 - **Cost:** operators must reconcile registrations on a fresh connection before retrying or
   cleaning up; the attempted snapshot id alone is not proof. Output of failed attempts is left
-  for `remove_orphan_files`.
+  for operator reconciliation.
 - **Real fix:** a catalog call that reports whether the attempt published (TODO "Catalog-library
   asks"), then RV-24a output tracking.
 - **Removal criterion:** that call exists and failure-injection tests cover INSERT, CTAS,
@@ -206,7 +126,7 @@ window, and Trino 483/484 `CallTask` does not propagate `KILL QUERY` into runnin
   closes them without deleting storage. Closed or finished files are not deleted automatically
   after commit rejection, MERGE upstream cancellation, or distributed sibling-worker failure.
   S3/Azure/GCS, Hadoop, wrappers and other routes without proven exclusive creation are preserved.
-- **Cost:** partial and unpublished files can remain for operator or `remove_orphan_files`
+- **Cost:** partial and unpublished files can remain for operator
   reconciliation. Synchronous MERGE failures abort only child sinks already created.
 - **Real fix:** carry worker-side exclusive-ownership evidence with fragments, matched to the same
   resolved storage route, and add cancellation/closed-output cleanup without deleting acknowledged

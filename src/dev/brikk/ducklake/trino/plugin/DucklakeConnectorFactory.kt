@@ -31,8 +31,6 @@ import io.trino.plugin.base.Versions.checkStrictSpiVersionMatch
 open class DucklakeConnectorFactory
         : ConnectorFactory
 {
-    private val storageRootRegistry = DucklakeStorageRootRegistry()
-
     override fun getName(): String
     {
         return "ducklake"
@@ -49,7 +47,7 @@ open class DucklakeConnectorFactory
                     MBeanModule(),
                     ConnectorObjectNameGeneratorModule("io.trino.plugin.ducklake", "trino.plugin.ducklake"),
                     JsonModule(),
-                    DucklakeModule(catalogName, context.currentNode.nodeIdentifier, config, storageRootRegistry),
+                    DucklakeModule(config),
                     MBeanServerModule(),
                     FileSystemModule(catalogName, context, false),
                     ConnectorContextModule(catalogName, context),
@@ -61,7 +59,7 @@ open class DucklakeConnectorFactory
                     .setRequiredConfigurationProperties(config)
                     .initialize()
 
-            return injector.getInstance(DucklakeConnector::class.java).also { it.registerStorageRoot() }
+            return injector.getInstance(DucklakeConnector::class.java)
         }
     }
 }

@@ -81,7 +81,7 @@ internal object DucklakeTrinoApi {
     /**
      * Trino 483 returns plain [OutputStream] with no `abort()` API. Unfinished output aborts close
      * the stream to release descriptors/memory and fail closed without deleting storage objects
-     * (leaving partial 483 outputs to `remove_orphan_files`).
+     * (leaving partial 483 outputs to operator reconciliation).
      */
     const val supportsOutputStreamAbort: Boolean = false
 

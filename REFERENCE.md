@@ -23,13 +23,11 @@ Set these in `etc/catalog/<catalog>.properties` on the Trino nodes.
 | `ducklake.catalog.format-version` | `1.0` | Required stored DuckLake format family: `1.0` (also admits the older 0.4 layout), or separately qualified read-only `1.1`; mismatch refuses reads and writes, never migrates metadata |
 | `ducklake.default-snapshot-id` | Unset | Catalog-wide read snapshot pin |
 | `ducklake.default-snapshot-timestamp` | Unset | Read pin as an ISO-8601 instant |
-| `ducklake.remove-orphan-files.min-retention` | `7d` | Minimum orphan-file age |
-| `ducklake.remove-orphan-files.storage-root-ownership` | `disabled` | Ownership mode for `remove_orphan_files`: `disabled` (default, refuses live and dry-run calls) or `dedicated` (operator attests exclusive non-overlapping storage-root ownership; validated against discoverable DuckLake catalogs in the same Trino server) |
 | `ducklake.maintenance.min-retention` | `7d` | Retention floor for age-based expiration/cleanup |
-| `ducklake.maintenance.admin-users` | Unset (empty) | Comma-separated Trino usernames authorized for catalog-wide maintenance (`expire_snapshots`, `cleanup_old_files`, `remove_orphan_files`) in addition to Trino `EXECUTE`; empty fails closed; wildcards (`*`) are rejected |
-| `ducklake.maintenance.admin-groups` | Unset (empty) | Comma-separated Trino groups authorized for catalog-wide maintenance (`expire_snapshots`, `cleanup_old_files`, `remove_orphan_files`) in addition to Trino `EXECUTE`; empty fails closed; wildcards (`*`) are rejected |
-| `ducklake.cleanup.batch-size` | `256` | Selected requests per `cleanup_old_files` call and reference page size for `cleanup_old_files` and `remove_orphan_files`; range 1–1024 |
-| `ducklake.cleanup.max-reference-files` | `1000000` | Retained-reference work budget per `cleanup_old_files` call and aggregate reference/filesystem traversal budget per `remove_orphan_files` call; range 1–10000000 |
+| `ducklake.maintenance.admin-users` | Unset (empty) | Comma-separated Trino usernames authorized for catalog-wide maintenance (`expire_snapshots`, `cleanup_old_files`) in addition to Trino `EXECUTE`; empty fails closed; wildcards (`*`) are rejected |
+| `ducklake.maintenance.admin-groups` | Unset (empty) | Comma-separated Trino groups authorized for catalog-wide maintenance (`expire_snapshots`, `cleanup_old_files`) in addition to Trino `EXECUTE`; empty fails closed; wildcards (`*`) are rejected |
+| `ducklake.cleanup.batch-size` | `256` | Selected requests per `cleanup_old_files` call and reference page size for `cleanup_old_files`; range 1–1024 |
+| `ducklake.cleanup.max-reference-files` | `1000000` | Retained-reference work budget per `cleanup_old_files` call; range 1–10000000 |
 | `ducklake.read.max-physical-rows` | `1000000` | Most live inlined rows `flush_inlined_data` loads for one table; range 1–10000000 |
 | `ducklake.write.max-open-partition-writers` | `64` | Maximum active partition writers per page sink; range 1–1024. Evicted partitions roll into new files; completed fragment metadata remains until finish |
 | `ducklake.temporal-partition-encoding` | `calendar` | Deprecated compatibility setting; `epoch` is for legacy catalogs |
@@ -272,7 +270,6 @@ Call `CALL <catalog>.system.<procedure>(...)`. Named arguments make scope explic
 | `add_files` | `schema_name`, `table_name`, `files`, optional `allow_missing=false`, `ignore_extra_columns=false`, `hive_partitioning=false`, `file_format='parquet'` |
 | `flush_inlined_data` | Optional `schema_name`, `table_name`; both selects one table, schema alone selects that schema, neither selects the catalog |
 | `rewrite_data_files` | `schema_name`, `table_name`, optional `file_size_threshold='100MB'` (files below it are compacted), `target_file_size='512MB'`, `reclaim_sources_immediately=false`, `max_compacted_files=0` (source files per call; 0 is unlimited) |
-| `remove_orphan_files` | Optional schema/table scope, `retention_threshold='7d'`, `dry_run=false`; at most 10,000 files per call, repeat to continue |
 | `expire_snapshots` | Catalog-wide; age-based `retention_threshold='7d'` or explicit `snapshot_ids`, plus `dry_run=false` |
 | `cleanup_old_files` | Catalog-wide; `retention_threshold='7d'`, `dry_run=false`; one bounded batch per call |
 
@@ -285,62 +282,12 @@ outcomes rather than returning structured result tables.
   enforce Trino `EXECUTE` plus normalized target table/column write privileges and fail
   closed on active row filters or column masks. Still treat `add_files` as a trusted
   privilege over supplied file paths.
-- Catalog-wide maintenance procedures (`expire_snapshots`, `cleanup_old_files`,
-  `remove_orphan_files`) require **both** Trino `EXECUTE` permission on the procedure
+- Catalog-wide maintenance procedures (`expire_snapshots`, `cleanup_old_files`) require
+  **both** Trino `EXECUTE` permission on the procedure
   **and** membership in this catalog's configured maintenance-admin allowlist
   (`ducklake.maintenance.admin-users` or `ducklake.maintenance.admin-groups`). The
   allowlist is empty by default (fail closed), rejects wildcards, matches exact
   Trino user/group names per catalog, and is never satisfied by per-table grants.
-- `remove_orphan_files` is disabled by default (`ducklake.remove-orphan-files.storage-root-ownership=disabled`)
-  and requires both maintenance-admin authorization and explicit `dedicated` ownership mode.
-  Before listing or deleting (including `dry_run => true`), it validates canonical storage-root
-  non-overlap against each registered DuckLake connector's warehouse, stored schema/table
-  versions, retained data and delete files, and scheduled-deletion paths on the same Trino server.
-  Dropping a table does not release its retained files. Bounded owner-history checks refuse
-  storage location changes across retained versions, including in the sweeping catalog.
-  The check rejects a scan root outside the
-  catalog's dedicated root and fails closed if bounded verification cannot prove isolation.
-  S3 and GCS locations sharing a bucket and overlapping key prefixes are treated as
-  potentially aliased because an S3 interoperability endpoint can address GCS objects.
-  S3 maintenance requires ordinary bucket authorities. Access-point aliases, ARNs, endpoint
-  hostnames, and other unverifiable authorities are refused in roots and retained or scheduled paths.
-  S3 orphan sweeps default to `ducklake.remove-orphan-files.s3-route-verification=unverified`
-  and refuse to list or delete. Set `isolated` only with an explicit, fixed `s3.endpoint` and
-  after isolating the Trino process from inherited endpoint, proxy, and AWS profile overrides.
-  Known environment and JVM overrides, default AWS profile files, and inaccessible routing
-  settings cause refusal. Security mapping, cross-region routing, configured proxies, and
-  endpoint path overrides are also refused. Keep the route stable for the catalog lifetime:
-  the endpoint must consistently serve one backing store for listing and deletion.
-  Sibling metadata checks support direct PostgreSQL, MySQL, and file-backed DuckDB catalogs.
-  Use qualified storage URIs for orphan sweeping. Unqualified paths, including absolute paths,
-  are refused because Hadoop's effective default filesystem can come from the classpath.
-  Local orphan sweeps accept `local:///` and `file:///` only through Trino's verified native
-  local filesystem, which the sweep traverses without following symlinks. Hadoop-backed
-  `file:///` paths are refused before listing. Native local ownership and listing checks use
-  filesystem file keys as well as real paths. A missing reference uses the identity of its
-  nearest existing parent directory and the remaining relative path. The final sibling check
-  compares the bounded set of candidate file and ancestor directory keys, including the scan
-  root, with sibling ownership. The sweep refuses native paths whose identity cannot be verified.
-  Native local sweeps require readable Linux `/proc/self/mountinfo`. They refuse mounts at
-  or below the sweep root and any mount of a filesystem subtree in the namespace, even when
-  its destination is elsewhere. Native catalog roots, retained paths, and sibling locations must
-  have verifiable backing on ext2, ext3, ext4, XFS, or tmpfs. Network filesystems, FUSE, overlay,
-  unknown filesystem types, and ambiguous stacked mounts are refused for those paths.
-  The mount table is checked again before deletion. Changes to unrelated mounts with
-  verifiably separate coverage do not block the sweep.
-  On the same Trino server, `add_files` holds shared storage access from file validation
-  through commit; orphan deletion holds exclusive access across the final isolation check.
-  Orphan sweeps refuse active DuckLake writes on the coordinator before listing and again
-  before deletion. INSERT, CTAS, and MERGE hold a lease through commit or rollback;
-  rewrite and flush hold one from output creation through publication. An unknown write
-  outcome blocks sweeps on that coordinator until it is reconciled and the coordinator restarted.
-  `remove_orphan_files` refuses any HDFS location found during isolation checks, including
-  configured warehouse roots and sibling locations. Supporting HDFS requires an API that
-  verifies namespace and inode identity across endpoint aliases and reserved paths.
-  Because Trino's connector SPI cannot inspect
-  non-DuckLake catalogs or external engines (DuckDB, Spark, other Trino clusters), operators
-  must still guarantee exclusive storage ownership before enabling `dedicated` mode.
-  Keep external writers and writers on other coordinators quiescent throughout the sweep.
 - Flush inlined rows before DELETE/UPDATE/MERGE. Explicit flush of an unsupported
   partitioned table errors; wider flush scopes skip partitioned tables. A table whose
   live inlined rows exceed `ducklake.read.max-physical-rows` is refused before anything
@@ -359,24 +306,8 @@ outcomes rather than returning structured result tables.
   queue entries under the same cutoff) share the per-call reference budget; exceeding a
   bound fails before deletion/cancellation, and eligible entries matching or overlapping
   a protected scheduled entry are deferred without acknowledging ineligible rows.
-- Orphan removal targets old, unreferenced DuckLake-managed residue, not arbitrary
-  foreign files (`.lance` dataset detection checks path ancestor segments only, never
-  URI bucket/authority). Within one pinned read session it captures the head snapshot
-  and pages retained data/delete references plus all scheduled-deletion queue entries
-  (including young and undated rows) under `ducklake.cleanup.batch-size`, then bounds
-  aggregate catalog-reference and filesystem traversal (`ducklake.cleanup.max-reference-files`)
-  plus resolved path sizes before any deletion. Positively identified native-local roots
-  stream lazily from `LocalFileSystem.toFilePath` (failing closed on symlinks under root
-  and literal backslashes) instead of using Trino's eager `LocalFileIterator`; unknown
-  local wrappers fail closed. Enumeration
-  continues through bounds past the 10,000-file deletion cap so budget exhaustion or
-  late invalid entries abort with zero deletions. Before live deletion, a fresh head
-  snapshot check aborts on concurrent catalog commits (`TRANSACTION_CONFLICT`); this
-  is not a cross-engine physical lease, so concurrent aged-file imports (`add_files`)
-  must still be excluded operationally. Cancellation checks honor thread interruption
-  and connector shutdown before effects, though Trino 483/484 `CallTask` does not
-  deliver `KILL QUERY` to a running procedure. Empty directories remain. Do not use it
-  as a generic directory cleaner.
+- Cleanup processes only the catalog deletion queue. It does not scan storage for
+  unpublished files. Reconcile failed writes with the catalog before manual cleanup.
 - Dry runs perform safety checks without mutation. Ambiguous/noncanonical path
   identities fail closed; mixed Hadoop/native namespaces are not silently normalized.
 - Retention is a grace period, not a reader lease or cross-engine import/cleanup lock.

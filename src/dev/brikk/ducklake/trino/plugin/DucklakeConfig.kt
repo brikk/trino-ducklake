@@ -50,10 +50,6 @@ class DucklakeConfig {
     private var defaultSnapshotTimestamp: Optional<Instant> = Optional.empty()
     private var temporalPartitionEncoding: DucklakeTemporalPartitionEncoding = DucklakeTemporalPartitionEncoding.CALENDAR
     private var temporalPartitionEncodingReadLeniency: Boolean = true
-    private var removeOrphanFilesMinRetention: Duration = Duration.valueOf("7d")
-    private var removeOrphanFilesStorageRootOwnership: DucklakeOrphanStorageRootOwnership =
-            DucklakeOrphanStorageRootOwnership.DISABLED
-    private var removeOrphanFilesS3RouteVerification = DucklakeOrphanS3RouteVerification.UNVERIFIED
     private var maintenanceMinRetention: Duration = Duration.valueOf("7d")
     private var maintenanceAdminUsers: Set<String> = emptySet()
     private var maintenanceAdminGroups: Set<String> = emptySet()
@@ -325,51 +321,6 @@ class DucklakeConfig {
 
     @NotNull
     @MinDuration("0s")
-    fun getRemoveOrphanFilesMinRetention(): Duration {
-        return removeOrphanFilesMinRetention
-    }
-
-    @Config("ducklake.remove-orphan-files.min-retention")
-    @ConfigDescription("Minimum age a file must have before remove_orphan_files may delete it. " +
-            "Floors the procedure's retention_threshold argument so the maintenance op cannot " +
-            "delete files an in-flight (possibly cross-engine) writer just produced. Default 7d.")
-    fun setRemoveOrphanFilesMinRetention(removeOrphanFilesMinRetention: Duration): DucklakeConfig {
-        this.removeOrphanFilesMinRetention = removeOrphanFilesMinRetention
-        return this
-    }
-
-    @NotNull
-    fun getRemoveOrphanFilesStorageRootOwnership(): DucklakeOrphanStorageRootOwnership =
-        removeOrphanFilesStorageRootOwnership
-
-    @Config("ducklake.remove-orphan-files.storage-root-ownership")
-    @ConfigDescription("Storage-root ownership mode for remove_orphan_files: disabled (default, refuses " +
-            "remove_orphan_files) or dedicated (operator attests this catalog exclusively owns a dedicated, " +
-            "non-overlapping storage root; still validated against sibling DuckLake catalogs on the same server).")
-    fun setRemoveOrphanFilesStorageRootOwnership(value: String?): DucklakeConfig {
-        this.removeOrphanFilesStorageRootOwnership = if (value == null) {
-            DucklakeOrphanStorageRootOwnership.DISABLED
-        }
-        else {
-            DucklakeOrphanStorageRootOwnership.fromString(value)
-        }
-        return this
-    }
-
-    @NotNull
-    fun getRemoveOrphanFilesS3RouteVerification(): DucklakeOrphanS3RouteVerification =
-        removeOrphanFilesS3RouteVerification
-
-    @Config("ducklake.remove-orphan-files.s3-route-verification")
-    @ConfigDescription("S3 orphan sweep route policy: unverified (default, refuses S3 sweeps) or isolated " +
-            "(operator attests an explicit fixed S3 endpoint and isolation from inherited endpoint and proxy overrides).")
-    fun setRemoveOrphanFilesS3RouteVerification(value: DucklakeOrphanS3RouteVerification): DucklakeConfig {
-        removeOrphanFilesS3RouteVerification = value
-        return this
-    }
-
-    @NotNull
-    @MinDuration("0s")
     fun getMaintenanceMinRetention(): Duration {
         return maintenanceMinRetention
     }
@@ -388,7 +339,7 @@ class DucklakeConfig {
 
     @Config("ducklake.maintenance.admin-users")
     @ConfigDescription("Comma-separated allowlist of Trino user names authorized to run catalog-wide " +
-            "maintenance procedures (expire_snapshots, cleanup_old_files, remove_orphan_files) in addition to " +
+            "maintenance procedures (expire_snapshots, cleanup_old_files) in addition to " +
             "Trino EXECUTE permission. Empty by default (fail closed); wildcards are rejected.")
     fun setMaintenanceAdminUsers(value: String?): DucklakeConfig {
         this.maintenanceAdminUsers = parseAllowlist(value, "ducklake.maintenance.admin-users")
@@ -400,7 +351,7 @@ class DucklakeConfig {
 
     @Config("ducklake.maintenance.admin-groups")
     @ConfigDescription("Comma-separated allowlist of Trino group names authorized to run catalog-wide " +
-            "maintenance procedures (expire_snapshots, cleanup_old_files, remove_orphan_files) in addition to " +
+            "maintenance procedures (expire_snapshots, cleanup_old_files) in addition to " +
             "Trino EXECUTE permission. Empty by default (fail closed); wildcards are rejected.")
     fun setMaintenanceAdminGroups(value: String?): DucklakeConfig {
         this.maintenanceAdminGroups = parseAllowlist(value, "ducklake.maintenance.admin-groups")
@@ -437,7 +388,7 @@ class DucklakeConfig {
     fun getCleanupBatchSize(): Int = cleanupBatchSize
 
     @Config("ducklake.cleanup.batch-size")
-    @ConfigDescription("Maximum scheduled entries processed per cleanup_old_files call and reference page size for cleanup_old_files and remove_orphan_files (1..1024).")
+    @ConfigDescription("Maximum scheduled entries processed per cleanup_old_files call and reference page size for cleanup_old_files (1..1024).")
     fun setCleanupBatchSize(cleanupBatchSize: Int): DucklakeConfig {
         this.cleanupBatchSize = cleanupBatchSize
         return this
@@ -448,7 +399,7 @@ class DucklakeConfig {
     fun getCleanupMaxReferenceFiles(): Long = cleanupMaxReferenceFiles
 
     @Config("ducklake.cleanup.max-reference-files")
-    @ConfigDescription("Maximum retained references inspected per cleanup_old_files call and aggregate reference/filesystem entries traversed per remove_orphan_files call; " +
+    @ConfigDescription("Maximum retained references inspected per cleanup_old_files call; " +
             "exceeding it fails before deletion or queue cancellation (1..10000000).")
     fun setCleanupMaxReferenceFiles(cleanupMaxReferenceFiles: Long): DucklakeConfig {
         this.cleanupMaxReferenceFiles = cleanupMaxReferenceFiles

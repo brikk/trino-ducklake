@@ -55,7 +55,7 @@ import java.util.concurrent.ConcurrentHashMap
  * Finished worker output deletion on coordinator commit rejection remains intentionally DISABLED
  * (RV-24a OPEN): fragments do not yet carry worker-side exclusive-ownership evidence matched to
  * the exact resolved filesystem route, so coordinator code never infers deletion ownership from a
- * decoded path + fresh filesystem. Uncommitted finished outputs are left for `remove_orphan_files`.
+ * decoded path + fresh filesystem. Uncommitted finished outputs are left for operator reconciliation.
  */
 internal class DucklakeWriteMetadata(
         private val catalog: DucklakeCatalog,
@@ -63,8 +63,7 @@ internal class DucklakeWriteMetadata(
         private val fragmentCodec: JsonCodec<DucklakeWriteFragment>,
         private val deleteFragmentCodec: JsonCodec<DucklakeDeleteFragment>,
         private val pathResolver: DucklakePathResolver,
-        private val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding,
-        private val writeActivity: DucklakeWriteActivity? = null)
+        private val temporalPartitionEncoding: DucklakeTemporalPartitionEncoding)
 {
     /**
      * Tables created by [beginCreateTable] in this transaction whose CTAS data is not known to be
@@ -102,11 +101,15 @@ internal class DucklakeWriteMetadata(
                     tableMetadata.columns.map(ColumnMetadata::getName))
         }
 
-        val ctasActivity = writeActivity.takeIf { validateParquetWriteSchema }
         translateCatalogExceptions {
-            ctasActivity.publishFiles {
-                catalog.createTable(tableName.schemaName, tableName.tableName, columnSpecs, partitionSpec, location, declaredFormat)
-            }
+            catalog.createTable(
+                tableName.schemaName,
+                tableName.tableName,
+                columnSpecs,
+                partitionSpec,
+                location,
+                declaredFormat
+            )
         }
     }
 
@@ -237,7 +240,7 @@ internal class DucklakeWriteMetadata(
         // Finished worker outputs are not deleted on rejection (RV-24a OPEN: no fragment ownership
         // proof matched to the writer route). Accepted, unknown, and post-commit outputs are preserved.
         if (writeFragments.isNotEmpty()) {
-            translateCatalogExceptions { writeActivity.publishFiles { catalog.commitInsert(handle.tableId, writeFragments) } }
+            translateCatalogExceptions { catalog.commitInsert(handle.tableId, writeFragments) }
         }
     }
 
@@ -294,12 +297,12 @@ internal class DucklakeWriteMetadata(
 
         // Only a catalog failure that proves the commit rolled back keeps the empty table droppable.
         // An unknown or acknowledged COMMIT, or any non-catalog failure, may have published the
-        // data and must retain the table. Finished worker files are left for remove_orphan_files
+        // data and must retain the table. Finished worker files are left for operator reconciliation
         // (RV-24a OPEN: no fragment ownership proof matched to the writer route).
         var mayHavePublished = true
         try {
             if (writeFragments.isNotEmpty()) {
-                writeActivity.publishFiles { catalog.commitInsert(handle.tableId, writeFragments) }
+                catalog.commitInsert(handle.tableId, writeFragments)
             }
         }
         catch (e: DucklakeException) {
@@ -478,19 +481,17 @@ internal class DucklakeWriteMetadata(
         // Commit atomically in a single snapshot — critical for UPDATE (delete+insert must be atomic).
         // Finished worker outputs are not deleted on rejection (RV-24a OPEN: no fragment ownership
         // proof matched to the writer route). Accepted, unknown, and post-commit outputs are preserved.
-        translateCatalogExceptions {
-            writeActivity.publishFiles {
-                if (deleteFragments.isNotEmpty() && insertFragments.isNotEmpty()) {
-                    // The planning snapshot makes a different writer's newer deletes conflict.
-                    catalog.commitMerge(tableHandle.tableId, deleteFragments, insertFragments, tableHandle.snapshotId)
-                }
-                else if (deleteFragments.isNotEmpty()) {
-                    catalog.commitDelete(tableHandle.tableId, deleteFragments, tableHandle.snapshotId)
-                }
-                else if (insertFragments.isNotEmpty()) {
-                    catalog.commitInsert(tableHandle.tableId, insertFragments)
-                }
-            }
+        if (deleteFragments.isNotEmpty() && insertFragments.isNotEmpty()) {
+            // The planning snapshot lets the catalog abort (non-retryably) if another writer
+            // committed a delete file for one of our data files after we planned — otherwise our
+            // replacement delete file would supersede theirs without its positions.
+            translateCatalogExceptions { catalog.commitMerge(tableHandle.tableId, deleteFragments, insertFragments, tableHandle.snapshotId) }
+        }
+        else if (deleteFragments.isNotEmpty()) {
+            translateCatalogExceptions { catalog.commitDelete(tableHandle.tableId, deleteFragments, tableHandle.snapshotId) }
+        }
+        else if (insertFragments.isNotEmpty()) {
+            translateCatalogExceptions { catalog.commitInsert(tableHandle.tableId, insertFragments) }
         }
     }
 

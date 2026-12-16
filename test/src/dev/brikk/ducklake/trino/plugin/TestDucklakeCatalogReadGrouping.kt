@@ -455,8 +455,7 @@ class TestDucklakeCatalogReadGrouping {
                 typeConverter,
                 DucklakePathResolver(harness.catalog, DucklakeConfig().setDataPath("memory:///")),
                 FileFormatDataSourceStats(),
-                ParquetReaderConfig(),
-                DucklakeStorageRootRegistry())
+                ParquetReaderConfig())
 
         procedure.addFiles(session, AllowAllAccessControl(), "main", "t", listOf(filePath), false, false, false, "parquet")
 
